@@ -1,0 +1,73 @@
+"""Tests for multi-sheet .xlsx, UTF-8 BOM CSV, and ZIP bundle exports."""
+
+from __future__ import annotations
+
+import io
+import unittest
+import zipfile
+
+from allocator.exporter import (
+    build_comparison_csv_bytes,
+    build_csv_zip_bytes,
+    build_rosters_csv_bytes,
+    build_students_csv_bytes,
+    build_xlsx_bytes,
+    verify_xlsx_bytes,
+)
+from allocator.parsers import read_xlsx_sheets
+from allocator.sample_data import load_sample_cohort
+from allocator.solver import solve_scenarios
+
+
+class TestExporter(unittest.TestCase):
+    def test_xlsx_and_csv_zip_exports(self) -> None:
+        sample = load_sample_cohort(include_order=True)
+        cohort = sample["cohort"]
+        order = sample["order"]
+        # Use a fast 30-student subset for quick unit test execution
+        sub_students = cohort["students"][:30]
+        cfg = {
+            "block_names": ["X1", "X2", "X3"],
+            "allocation_mode": "strict_merit",
+            "subjects_config": [
+                {"subject": s, "min_classes": 1, "max_classes": 1, "max_class_size": 15, "block_rule": "spread", "allowed_blocks": [0, 1, 2]}
+                for s in cohort["subjects"]
+            ],
+        }
+        res = solve_scenarios(sub_students, cohort["subjects"], cfg, order_data=order)
+        sc = res["scenarios"][0]
+
+        xlsx_bytes = build_xlsx_bytes(sc, cohort["subjects"], all_scenarios=res["scenarios"])
+        sheet_counts = verify_xlsx_bytes(xlsx_bytes)
+        sheet_names = [name for name, _ in sheet_counts]
+
+        self.assertIn("Summary", sheet_names)
+        self.assertIn("All Students", sheet_names)
+        self.assertIn("X1 Rosters", sheet_names)
+        self.assertIn("X2 Rosters", sheet_names)
+        self.assertIn("X3 Rosters", sheet_names)
+        self.assertIn("3A", sheet_names)
+
+        # Round-trip parse with our own pure-Python xlsx reader
+        parsed_sheets = dict(read_xlsx_sheets(xlsx_bytes))
+        self.assertEqual(len(parsed_sheets["All Students"]), 31)  # header + 30 students
+        self.assertTrue(any(ord(ch) > 127 for ch in str(parsed_sheets["All Students"][1][4])))
+
+        # CSV UTF-8 BOM checks
+        stu_csv = build_students_csv_bytes(sc, cohort["subjects"])
+        self.assertTrue(stu_csv.startswith(b"\xef\xbb\xbf"))
+        ros_csv = build_rosters_csv_bytes(sc)
+        self.assertTrue(ros_csv.startswith(b"\xef\xbb\xbf"))
+        comp_csv = build_comparison_csv_bytes(res["scenarios"])
+        self.assertTrue(comp_csv.startswith(b"\xef\xbb\xbf"))
+
+        # ZIP bundle check
+        zip_bytes = build_csv_zip_bytes(sc, cohort["subjects"], res["scenarios"])
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            names = zf.namelist()
+            self.assertEqual(len(names), 3)
+            self.assertIn("comparison_summary.csv", names)
+
+
+if __name__ == "__main__":
+    unittest.main()

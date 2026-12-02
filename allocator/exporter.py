@@ -1,0 +1,519 @@
+"""Pure-Python multi-sheet OpenXML (.xlsx) and CSV/ZIP exporter.
+
+Compatible with Apple Numbers and Microsoft Excel, with CJK column-width
+handling and UTF-8 BOM CSV output.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+import xml.etree.ElementTree as ET
+import zipfile
+from typing import Any
+from xml.sax.saxutils import escape
+
+NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+INVALID_SHEET_CHARS_RE = re.compile(r"[:\\/?*\[\]]")
+
+
+def col_letter(idx: int) -> str:
+    """Convert 1-based column index to Excel column letter (1->A, 24->X)."""
+    letters: list[str] = []
+    while idx > 0:
+        idx, rem = divmod(idx - 1, 26)
+        letters.append(chr(65 + rem))
+    return "".join(reversed(letters))
+
+
+def display_width(val: Any) -> int:
+    """Estimate column width accounting for wide CJK characters."""
+    s = str(val)
+    return sum(2 if ord(ch) > 127 else 1 for ch in s)
+
+
+def sanitize_sheet_name(name: str, existing: set[str]) -> str:
+    """Sanitize an Excel worksheet tab name (<= 31 chars, unique, valid chars)."""
+    clean = INVALID_SHEET_CHARS_RE.sub("_", str(name)).strip() or "Sheet"
+    base = clean[:31]
+    cand = base
+    suffix = 2
+    while cand.lower() in existing:
+        tag = f" ({suffix})"
+        cand = f"{base[: 31 - len(tag)]}{tag}"
+        suffix += 1
+    existing.add(cand.lower())
+    return cand
+
+
+def build_worksheet_xml(
+    rows: list[list[Any]],
+    header_rows: set[int] | None = None,
+    bold_rows: set[int] | None = None,
+) -> str:
+    """Render an OpenXML worksheet with inline strings and CJK-aware column widths."""
+    header_rows = header_rows or set()
+    bold_rows = bold_rows or set()
+    max_cols = max((len(r) for r in rows), default=1)
+    col_widths = [8] * max_cols
+    for r in rows:
+        for c_idx, val in enumerate(r):
+            if val is not None and val != "":
+                col_widths[c_idx] = min(46, max(col_widths[c_idx], display_width(val) + 3))
+
+    cols_xml = "".join(
+        f'<col min="{i + 1}" max="{i + 1}" width="{w}" customWidth="1"/>'
+        for i, w in enumerate(col_widths)
+    )
+
+    row_chunks: list[str] = []
+    for r_idx, row in enumerate(rows, start=1):
+        style = 1 if r_idx in header_rows else (2 if r_idx in bold_rows else 0)
+        cells: list[str] = []
+        for c_idx, val in enumerate(row, start=1):
+            if val is None or val == "":
+                continue
+            ref = f"{col_letter(c_idx)}{r_idx}"
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                cells.append(f'<c r="{ref}" s="{style}"><v>{val}</v></c>')
+            else:
+                text = escape(str(val))
+                cells.append(
+                    f'<c r="{ref}" t="inlineStr" s="{style}"><is><t xml:space="preserve">{text}</t></is></c>'
+                )
+        row_chunks.append(f'<row r="{r_idx}">{"".join(cells)}</row>')
+
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        f'<worksheet xmlns="{NS_MAIN}">'
+        f'<cols>{cols_xml}</cols>'
+        f'<sheetData>{"".join(row_chunks)}</sheetData>'
+        '</worksheet>'
+    )
+
+
+def build_styles_xml() -> str:
+    """Minimal OpenXML stylesheet: 0=normal, 1=header fill+bold, 2=bold."""
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        f'<styleSheet xmlns="{NS_MAIN}">'
+        '<fonts count="2">'
+        '<font><sz val="11"/><name val="Calibri"/></font>'
+        '<font><b/><sz val="11"/><name val="Calibri"/></font>'
+        '</fonts>'
+        '<fills count="3">'
+        '<fill><patternFill patternType="none"/></fill>'
+        '<fill><patternFill patternType="gray125"/></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFE4EFE9"/></patternFill></fill>'
+        '</fills>'
+        '<borders count="2">'
+        '<border><left/><right/><top/><bottom/><diagonal/></border>'
+        '<border><left/><right/><top/><bottom style="thin"><color rgb="FFB7CCC1"/></bottom><diagonal/></border>'
+        '</borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        '<cellXfs count="3">'
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>'
+        '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>'
+        '</cellXfs>'
+        '</styleSheet>'
+    )
+
+
+def _format_order_val(merit_rank: int | None, merit_raw: Any, value_type: str | None) -> str:
+    if merit_rank is None:
+        return ""
+    if merit_raw is not None and value_type == "mark":
+        return f"#{merit_rank} ({merit_raw})"
+    if merit_raw is not None and value_type == "rank" and str(merit_raw) != str(merit_rank):
+        return f"#{merit_rank} (raw {merit_raw})"
+    return f"#{merit_rank}"
+
+
+def _student_table_rows(scenario: dict[str, Any], subjects: list[str]) -> tuple[list[str], list[list[Any]]]:
+    block_names = scenario["block_names"]
+    k = scenario["n_blocks"]
+    merit_active = bool(scenario.get("merit_active"))
+    val_type = scenario.get("merit_value_type")
+
+    header: list[str] = ["Class", "#", "ID", "Name", "姓名"]
+    for bn in block_names:
+        header.extend([f"{bn}_Subject", f"{bn}_Rank"])
+        if merit_active:
+            header.append(f"{bn}_Order")
+    header.extend(["Assigned_Ranks", f"Top{k}_Hits", "Rank_Sum", *subjects])
+
+    rows: list[list[Any]] = []
+    for st in scenario["students"]:
+        r: list[Any] = [st["class"], st["num"], st["id"], st["name"], st["chi_name"]]
+        for asgn in st["assignments"]:
+            r.extend([asgn["subject"], asgn["rank_ordinal"]])
+            if merit_active:
+                r.append(_format_order_val(asgn.get("merit_rank"), asgn.get("merit_raw"), val_type))
+        r.extend([st["assigned_ranks_str"], st["topk_hits"], st["rank_sum"], *st["all_ranks"]])
+        rows.append(r)
+    return header, rows
+
+
+def _roster_table_rows(scenario: dict[str, Any]) -> tuple[list[str], list[list[Any]]]:
+    merit_active = bool(scenario.get("merit_active"))
+    val_type = scenario.get("merit_value_type")
+    header = ["Block", "Subject", "Class_Size", "Cap", "Class", "#", "ID", "Name", "姓名", "Preference_Rank", "Allocation_Order"]
+    rows: list[list[Any]] = []
+    for r in scenario["rosters"]:
+        order_str = _format_order_val(r.get("merit_rank"), r.get("merit_raw"), val_type) if merit_active else ""
+        rows.append(
+            [
+                r["block"],
+                r["subject"],
+                r["class_size"],
+                r["cap"],
+                r["class"],
+                r["num"],
+                r["id"],
+                r["name"],
+                r["chi_name"],
+                r["preference_rank_ordinal"],
+                order_str,
+            ]
+        )
+    return header, rows
+
+
+def _build_summary_rows(
+    scenario: dict[str, Any],
+    all_scenarios: list[dict[str, Any]] | None = None,
+) -> tuple[list[list[Any]], set[int], set[int]]:
+    k = scenario["n_blocks"]
+    rc = scenario["rank_counts"]
+    merit_active = bool(scenario.get("merit_active"))
+    val_type = scenario.get("merit_value_type")
+
+    # Class count breakdown
+    cls_counts: dict[str, int] = {}
+    for st in scenario["students"]:
+        cls_counts[st["class"]] = cls_counts.get(st["class"], 0) + 1
+    cls_breakdown = ", ".join(f"{c} ({n})" for c, n in cls_counts.items())
+
+    mode_label = (
+        "Mode 1: Max Cohort Satisfaction + Order Tie-Break"
+        if scenario["allocation_mode"] == "cohort_satisfaction"
+        else "Mode 2: Strict Per-Subject Merit Priority"
+    )
+    topk_parts = " / ".join(str(rc.get(str(r), 0)) for r in range(1, k + 1))
+
+    rows: list[list[Any]] = [
+        [f"Subject Allocation Summary: {scenario['label']}", "", "", "", "", ""],
+        [],
+        ["Metric", "Value", "Details"],
+        ["Scenario", scenario["label"], scenario.get("optimality_note", "")],
+        ["Allocation Mode", mode_label, f"Solved in {scenario['solve_seconds']}s ({scenario['layouts_evaluated']} layouts screened)"],
+        ["Students Allocated", scenario["n_students"], cls_breakdown],
+        ["Offered Classes", scenario["n_classes"], f"Blocks: {', '.join(scenario['block_names'])}"],
+        [
+            f"Full Top-{k} Students",
+            f"{scenario['full_topk_students']} / {scenario['n_students']}",
+            f"{scenario['full_topk_pct']}% receive all {k} electives from their top {k}",
+        ],
+        [
+            f"Students with >= {max(1, k - 1)} Top-{k}",
+            f"{scenario['near_topk_students']} / {scenario['n_students']}",
+            f"{scenario['near_topk_pct']}% receive at least {max(1, k - 1)} top-{k} choices",
+        ],
+        [
+            f"Top-{k} Seats Granted",
+            f"{scenario['topk_seats']} / {scenario['total_seats']}",
+            f"{scenario['topk_seats_pct']}% of {scenario['total_seats']} total elective seats",
+        ],
+        [f"1st..{k}th Choice Seats", topk_parts, "By student preference rank"],
+        [
+            f"{k + 1}th / {k + 2}th / {k + 3}th+ Choice Seats",
+            f"{scenario['rank_k1_seats']} / {scenario['rank_k2_seats']} / {scenario['rank_k3_plus_seats']}",
+            "Non-top-K elective placements",
+        ],
+        ["Total Rank Sum (Mean Rank)", scenario["total_rank_sum"], f"Mean rank = {scenario['mean_rank']}"],
+        [
+            "Justified Envy Count",
+            scenario["justified_envy_count"],
+            "Audited across all block-feasible subject swaps" if merit_active else "Allocation order not provided (mock mode)",
+        ],
+        [],
+        ["Block Timetable & Class Sizes"],
+        ["Block", "Subject", "Enrolled", "Cap", "Utilization", "Cut-off Order"],
+    ]
+    header_rows = {1, 3, 17}
+    bold_rows = {16}
+
+    for bn in scenario["block_names"]:
+        for entry in scenario["blocks"].get(bn, []):
+            cutoff_str = (
+                _format_order_val(entry.get("cutoff_rank"), entry.get("cutoff_raw"), val_type)
+                if merit_active
+                else ""
+            )
+            rows.append(
+                [
+                    bn,
+                    entry["section_label"],
+                    entry["enrolled"],
+                    entry["cap"],
+                    f"{entry['utilization_pct']}%",
+                    cutoff_str,
+                ]
+            )
+
+    if scenario.get("tail_cases"):
+        rows.append([])
+        bold_rows.add(len(rows) + 1)
+        rows.append([f"Students Assigned a {k + 2}th-Choice or Lower Elective ({len(scenario['tail_cases'])})"])
+        header_rows.add(len(rows) + 1)
+        rows.append(["Class", "#", "ID", "Name", "姓名", *scenario["block_names"]])
+        for c in scenario["tail_cases"]:
+            rows.append(
+                [
+                    c["class"],
+                    c["num"],
+                    c["id"],
+                    c["name"],
+                    c["chi_name"],
+                    *[f"{a['subject']} ({a['rank_ordinal']})" for a in c["assignments"]],
+                ]
+            )
+
+    if all_scenarios and len(all_scenarios) > 1:
+        rows.append([])
+        bold_rows.add(len(rows) + 1)
+        rows.append(["Scenario Comparison"])
+        header_rows.add(len(rows) + 1)
+        rows.append(
+            [
+                "Scenario",
+                "Classes",
+                f"Full Top-{k}",
+                f"Top-{k} Seats",
+                f"{k + 1}th / {k + 2}th / {k + 3}th+",
+                "Mean Rank",
+                "Justified Envy",
+            ]
+        )
+        for sc in all_scenarios:
+            rows.append(
+                [
+                    sc["label"],
+                    sc["n_classes"],
+                    f"{sc['full_topk_students']} / {sc['n_students']} ({sc['full_topk_pct']}%)",
+                    f"{sc['topk_seats']} / {sc['total_seats']} ({sc['topk_seats_pct']}%)",
+                    f"{sc['rank_k1_seats']} / {sc['rank_k2_seats']} / {sc['rank_k3_plus_seats']}",
+                    sc["mean_rank"],
+                    sc["justified_envy_count"],
+                ]
+            )
+
+    return rows, header_rows, bold_rows
+
+
+def build_xlsx_bytes(
+    scenario: dict[str, Any],
+    subjects: list[str],
+    all_scenarios: list[dict[str, Any]] | None = None,
+) -> bytes:
+    """Package Summary, per-class sheets, All Students, and per-block Rosters into .xlsx bytes."""
+    used_names: set[str] = set()
+    sheets: list[tuple[str, str]] = []
+
+    sum_rows, sum_headers, sum_bold = _build_summary_rows(scenario, all_scenarios=all_scenarios)
+    sheets.append((sanitize_sheet_name("Summary", used_names), build_worksheet_xml(sum_rows, sum_headers, sum_bold)))
+
+    stu_header, stu_body = _student_table_rows(scenario, subjects)
+    class_order: list[str] = []
+    for st in scenario["students"]:
+        if st["class"] not in class_order:
+            class_order.append(st["class"])
+
+    for cls_name in class_order:
+        cls_rows = [stu_header] + [r for r in stu_body if r[0] == cls_name]
+        sheets.append((sanitize_sheet_name(cls_name, used_names), build_worksheet_xml(cls_rows, {1})))
+
+    sheets.append((sanitize_sheet_name("All Students", used_names), build_worksheet_xml([stu_header] + stu_body, {1})))
+
+    ros_header, ros_body = _roster_table_rows(scenario)
+    for bn in scenario["block_names"]:
+        blk_rows = [ros_header] + [r for r in ros_body if r[0] == bn]
+        sheets.append((sanitize_sheet_name(f"{bn} Rosters", used_names), build_worksheet_xml(blk_rows, {1})))
+
+    sheet_overrides = "".join(
+        f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        for i in range(1, len(sheets) + 1)
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/styles.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        f'{sheet_overrides}'
+        '</Types>'
+    )
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="xl/workbook.xml"/>'
+        '</Relationships>'
+    )
+    wb_sheets = "".join(
+        f'<sheet name="{escape(name)}" sheetId="{i}" r:id="rId{i}"/>'
+        for i, (name, _) in enumerate(sheets, start=1)
+    )
+    workbook_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        f'<workbook xmlns="{NS_MAIN}" xmlns:r="{NS_REL}">'
+        f'<sheets>{wb_sheets}</sheets>'
+        '</workbook>'
+    )
+    wb_rels_items = "".join(
+        f'<Relationship Id="rId{i}" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        f'Target="worksheets/sheet{i}.xml"/>'
+        for i in range(1, len(sheets) + 1)
+    ) + (
+        f'<Relationship Id="rId{len(sheets) + 1}" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" '
+        'Target="styles.xml"/>'
+    )
+    wb_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f'{wb_rels_items}'
+        '</Relationships>'
+    )
+
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", root_rels)
+        zf.writestr("xl/workbook.xml", workbook_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+        zf.writestr("xl/styles.xml", build_styles_xml())
+        for i, (_, xml_str) in enumerate(sheets, start=1):
+            zf.writestr(f"xl/worksheets/sheet{i}.xml", xml_str)
+    return out.getvalue()
+
+
+def verify_xlsx_bytes(data: bytes) -> list[tuple[str, int]]:
+    """Parse every XML part inside .xlsx bytes and return [(sheet_name, row_count), ...]."""
+    out: list[tuple[str, int]] = []
+    with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+        for name in zf.namelist():
+            if name.endswith(".xml") or name.endswith(".rels"):
+                ET.fromstring(zf.read(name))
+        wb = ET.fromstring(zf.read("xl/workbook.xml"))
+        sheet_elems = wb.findall(f".//{{{NS_MAIN}}}sheet")
+        for idx, elem in enumerate(sheet_elems, start=1):
+            ws = ET.fromstring(zf.read(f"xl/worksheets/sheet{idx}.xml"))
+            nrows = len(ws.findall(f".//{{{NS_MAIN}}}row"))
+            out.append((elem.attrib["name"], nrows))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# CSV & ZIP bundle builders (UTF-8 BOM utf-8-sig)
+# ---------------------------------------------------------------------------
+
+
+def _rows_to_csv_bytes(header: list[str], rows: list[list[Any]]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(header)
+    for row in rows:
+        writer.writerow(["" if v is None else v for v in row])
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def build_students_csv_bytes(scenario: dict[str, Any], subjects: list[str]) -> bytes:
+    header, rows = _student_table_rows(scenario, subjects)
+    return _rows_to_csv_bytes(header, rows)
+
+
+def build_rosters_csv_bytes(scenario: dict[str, Any]) -> bytes:
+    header, rows = _roster_table_rows(scenario)
+    return _rows_to_csv_bytes(header, rows)
+
+
+def build_comparison_csv_bytes(scenarios: list[dict[str, Any]]) -> bytes:
+    if not scenarios:
+        return b""
+    first = scenarios[0]
+    k = first["n_blocks"]
+    block_names = first["block_names"]
+    header = [
+        "Scenario",
+        "Allocation_Mode",
+        "Total_Classes",
+        f"Full_Top{k}_Students",
+        f"Full_Top{k}_Pct",
+        f"Top{k}_Seats",
+        f"Top{k}_Seats_Pct",
+        "1st",
+        "2nd",
+        "3rd",
+        f"{k + 1}th",
+        f"{k + 2}th",
+        f"{k + 3}th_Plus",
+        "Total_Rank_Sum",
+        "Mean_Rank",
+        "Justified_Envy",
+        *[f"{bn}_Classes" for bn in block_names],
+    ]
+    rows: list[list[Any]] = []
+    for sc in scenarios:
+        rc = sc["rank_counts"]
+        blk_strs = [
+            " | ".join(f"{item['section_label']}:{item['enrolled']}/{item['cap']}" for item in sc["blocks"].get(bn, []))
+            for bn in block_names
+        ]
+        rows.append(
+            [
+                sc["label"],
+                sc["allocation_mode"],
+                sc["n_classes"],
+                sc["full_topk_students"],
+                sc["full_topk_pct"],
+                sc["topk_seats"],
+                sc["topk_seats_pct"],
+                rc.get("1", 0),
+                rc.get("2", 0),
+                rc.get("3", 0),
+                sc["rank_k1_seats"],
+                sc["rank_k2_seats"],
+                sc["rank_k3_plus_seats"],
+                sc["total_rank_sum"],
+                sc["mean_rank"],
+                sc["justified_envy_count"],
+                *blk_strs,
+            ]
+        )
+    return _rows_to_csv_bytes(header, rows)
+
+
+def build_csv_zip_bytes(
+    scenario: dict[str, Any],
+    subjects: list[str],
+    all_scenarios: list[dict[str, Any]],
+) -> bytes:
+    """Bundle students.csv, rosters.csv, and comparison_summary.csv into one ZIP archive."""
+    out = io.BytesIO()
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", scenario.get("slug", "allocation")).strip("_") or "allocation"
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"{slug}_students.csv", build_students_csv_bytes(scenario, subjects))
+        zf.writestr(f"{slug}_rosters.csv", build_rosters_csv_bytes(scenario))
+        zf.writestr("comparison_summary.csv", build_comparison_csv_bytes(all_scenarios))
+    return out.getvalue()

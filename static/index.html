@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Subject Allocator</title>
+  <meta name="description" content="Exact school subject allocation and block timetabling tool for secondary schools.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Instrument+Sans:wght@400;500&family=Schibsted+Grotesk:wght@700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="container app-header__inner">
+      <a class="brand" href="/" aria-label="Subject Allocator home">
+        <span class="brand__mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="6" height="6" rx="1.5"></rect>
+            <rect x="11" y="3" width="6" height="6" rx="1.5"></rect>
+            <rect x="3" y="11" width="6" height="6" rx="1.5"></rect>
+            <rect x="11" y="11" width="6" height="6" rx="1.5"></rect>
+          </svg>
+        </span>
+        <span class="brand__title">Subject Allocator</span>
+      </a>
+      <div class="header-actions">
+        <span id="cohortStatusBadge" class="cohort-status" role="status" aria-live="polite">No cohort loaded</span>
+        <button id="btnLoadSampleTop" type="button" class="btn">Load sample cohort</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container workspace">
+    <h1 class="visually-hidden">School subject allocation and block timetabling</h1>
+
+    <!-- Global error / validation banner (Error state) -->
+    <div id="globalAlert" class="alert" role="alert" hidden>
+      <div class="alert__body">
+        <span id="globalAlertTitle" class="alert__title">Unable to process request</span>
+        <p id="globalAlertMessage"></p>
+      </div>
+      <button id="btnDismissAlert" type="button" class="btn btn--sm">Dismiss</button>
+    </div>
+
+    <!-- Setup and Configuration Well -->
+    <section class="setup-panel" aria-labelledby="setupHeading">
+      <div class="setup-panel__bar">
+        <div class="setup-panel__heading">
+          <h2 id="setupHeading">Cohort inputs and timetable rules</h2>
+          <p id="setupSummaryLine" class="setup-panel__sub">Upload student subject preferences (.numbers, .xlsx, or .csv) and optional per-subject allocation order.</p>
+        </div>
+        <button id="btnToggleSetup" type="button" class="btn" aria-expanded="true" hidden>Collapse setup</button>
+      </div>
+
+      <div id="setupContent">
+        <div class="setup-grid">
+          <!-- Column 1: Student Subject Choices -->
+          <div class="setup-column">
+            <h3>Student subject choices</h3>
+            <label id="choicesDropzone" class="dropzone" for="choicesFileInput">
+              <span class="dropzone__copy">
+                <span class="dropzone__title">Choose or drop student preferences file</span>
+                <span class="dropzone__hint">Accepts Apple Numbers (.numbers), Excel (.xlsx), or CSV (.csv)</span>
+              </span>
+              <span class="btn btn--sm" aria-hidden="true">Browse</span>
+              <input id="choicesFileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
+            </label>
+            <div id="choicesMeta" class="file-meta" aria-live="polite"></div>
+            <div id="validationBox" class="alert alert--info" hidden>
+              <div class="alert__body">
+                <span id="validationTitle" class="alert__title">Ranking validation notes</span>
+                <p id="validationDetails"></p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Column 2: Per-Subject Student Allocation Order (3 Formats + Blank) -->
+          <div class="setup-column">
+            <h3>Per-subject allocation order (optional)</h3>
+            <label id="orderDropzone" class="dropzone" for="orderFileInput">
+              <span class="dropzone__copy">
+                <span class="dropzone__title">Choose or drop allocation order file</span>
+                <span class="dropzone__hint">Format A (rank/mark matrix), Format B (ordered lists per subject), or leave blank for mock mode</span>
+              </span>
+              <span class="btn btn--sm" aria-hidden="true">Browse</span>
+              <input id="orderFileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
+            </label>
+
+            <div class="inline-controls">
+              <div class="field">
+                <label class="field__label" for="orderFormatSelect">Order format</label>
+                <select id="orderFormatSelect" class="select" name="order_format">
+                  <option value="auto">Auto-detect format</option>
+                  <option value="matrix">Matrix (Student x Subject)</option>
+                  <option value="ordered_lists">Ordered lists per subject</option>
+                </select>
+              </div>
+              <div class="field">
+                <label class="field__label" for="orderValueTypeSelect">Matrix values</label>
+                <select id="orderValueTypeSelect" class="select" name="order_value_type">
+                  <option value="rank">Ranks (1 = highest priority)</option>
+                  <option value="mark">Marks (higher = highest priority)</option>
+                </select>
+              </div>
+              <button id="btnClearOrder" type="button" class="btn" disabled>Clear order</button>
+            </div>
+
+            <details class="disclosure">
+              <summary>Paste allocation order as CSV or tab-separated text</summary>
+              <div class="disclosure__body">
+                <label class="field__label" for="orderPasteInput">Paste table with headers (ID or Class/# + subject columns, or subject columns of student IDs)</label>
+                <textarea id="orderPasteInput" class="textarea" name="order_paste" placeholder="ID,Overall,Phy,Chem,Bio&#10;260001,84.5,91,88,79"></textarea>
+                <div class="inline-controls">
+                  <button id="btnApplyPasteOrder" type="button" class="btn btn--sm">Apply pasted order</button>
+                  <span id="orderPasteHelper" class="field__helper"></span>
+                </div>
+              </div>
+            </details>
+
+            <div id="orderMeta" class="file-meta" aria-live="polite">
+              <span class="tag">Blank mock mode (pure preference optimization)</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Block & Subject Rules (visible once a cohort is loaded) -->
+        <div id="configBand" class="config-band" hidden>
+          <div class="config-toolbar">
+            <div class="config-toolbar__group">
+              <div class="field">
+                <label class="field__label" for="blockCountSelect">Time blocks (electives per student)</label>
+                <select id="blockCountSelect" class="select" name="block_count">
+                  <option value="2">2 blocks</option>
+                  <option value="3" selected>3 blocks</option>
+                  <option value="4">4 blocks</option>
+                  <option value="5">5 blocks</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <span class="field__label">Block names</span>
+                <div id="blockNamesRow" class="block-names-row"></div>
+              </div>
+
+              <div class="field">
+                <label class="field__label" for="defaultCapInput">Default max class size</label>
+                <div class="block-names-row">
+                  <input id="defaultCapInput" class="input input--num" type="number" min="1" max="200" value="32" inputmode="numeric">
+                  <button id="btnApplyDefaultCap" type="button" class="btn">Apply to all</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="field">
+              <span class="field__label">Allocation mode</span>
+              <div class="mode-toggle" role="group" aria-label="Allocation mode">
+                <button id="btnModeCohort" type="button" class="mode-toggle__btn" aria-pressed="true">Cohort satisfaction</button>
+                <button id="btnModeMerit" type="button" class="mode-toggle__btn" aria-pressed="false">Strict merit priority</button>
+              </div>
+            </div>
+          </div>
+
+          <p id="modeDescription" class="mode-hint">
+            Mode 1 finds exact globally optimal timetables for Option A (Max Top-K Hits) and Option B (Min Worst Rank), using per-subject allocation order to break equal preference ties.
+          </p>
+
+          <h3>Offered subjects and live demand</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Subject</th>
+                  <th scope="col" class="num">1st</th>
+                  <th scope="col" class="num">2nd</th>
+                  <th scope="col" class="num">3rd</th>
+                  <th scope="col" class="num" id="thTopK">Top-3</th>
+                  <th scope="col" class="num">4th</th>
+                  <th scope="col" class="num">5th</th>
+                  <th scope="col">Min classes</th>
+                  <th scope="col">Max classes</th>
+                  <th scope="col">Max size</th>
+                  <th scope="col">Block rule</th>
+                  <th scope="col">Allowed blocks</th>
+                </tr>
+              </thead>
+              <tbody id="subjectsConfigBody"></tbody>
+            </table>
+          </div>
+
+          <div class="run-footer">
+            <span id="capacityCheckMeta" class="run-footer__meta" aria-live="polite"></span>
+            <div class="run-footer__actions">
+              <button id="btnResetSuggested" type="button" class="btn">Reset suggested classes</button>
+              <button id="btnRunOptimize" type="button" class="btn btn--primary">Run optimization</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Empty state (App screen state 1) -->
+    <section id="emptyState" class="empty-state" aria-labelledby="emptyHeading">
+      <h2 id="emptyHeading">No timetable scenarios generated yet</h2>
+      <p class="empty-state__desc">
+        Upload your school subject selection spreadsheet above, or load the bundled anonymized 120-student S3 cohort to inspect demand, configure offered classes, and compare exact block timetables.
+      </p>
+      <div class="empty-state__actions">
+        <button id="btnLoadSampleEmpty" type="button" class="btn btn--primary">Load sample cohort</button>
+      </div>
+    </section>
+
+    <!-- Loading / Solving state (App screen state 2) -->
+    <section id="loadingState" class="loading-state" aria-live="polite" hidden>
+      <div class="loading-banner">
+        <span class="btn__spinner" aria-hidden="true"></span>
+        <span id="loadingMessage">Screening candidate block layouts and running exact MILP optimization…</span>
+      </div>
+      <div class="skeleton-grid" aria-hidden="true">
+        <div class="skeleton-block"></div>
+        <div class="skeleton-block"></div>
+        <div class="skeleton-block"></div>
+      </div>
+    </section>
+
+    <!-- Full Results Workspace (App screen state 4: Signature Block Timetable & Scenario Matrix) -->
+    <section id="resultsSection" class="results-section" aria-labelledby="resultsHeading" hidden>
+      <div class="results-topbar">
+        <div>
+          <h2 id="resultsHeading">Optimization results and block timetable</h2>
+          <p id="optimalityNote" class="optimality-note"></p>
+        </div>
+        <div class="export-bar">
+          <button id="btnDownloadXlsx" type="button" class="btn btn--primary">Download Excel (.xlsx)</button>
+          <button id="btnDownloadZip" type="button" class="btn">Download CSV (.zip)</button>
+          <button id="btnDownloadStudentsCsv" type="button" class="btn btn--ghost">Students CSV</button>
+          <button id="btnDownloadRostersCsv" type="button" class="btn btn--ghost">Rosters CSV</button>
+          <button id="btnDownloadComparisonCsv" type="button" class="btn btn--ghost">Comparison CSV</button>
+        </div>
+      </div>
+
+      <!-- Scenario Switcher -->
+      <div id="scenarioStrip" class="scenario-strip" role="group" aria-label="Generated scenarios"></div>
+
+      <!-- View Tabs -->
+      <div class="tab-bar" role="tablist" aria-label="Result views">
+        <button id="tabSummary" type="button" class="tab-btn" role="tab" aria-selected="true" aria-controls="panelSummary" data-tab="summary">Summary and timetable</button>
+        <button id="tabStudents" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panelStudents" data-tab="students">Student allocations</button>
+        <button id="tabRosters" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panelRosters" data-tab="rosters">Class rosters</button>
+      </div>
+
+      <!-- Tab 1: Summary & Block Timetable -->
+      <div id="panelSummary" role="tabpanel" aria-labelledby="tabSummary">
+        <div id="kpiRow" class="kpi-row"></div>
+
+        <div class="sub-panel">
+          <h3>Block timetable and class utilization</h3>
+          <div id="blocksGrid" class="blocks-grid"></div>
+        </div>
+
+        <div class="sub-panel">
+          <h3>Per-subject capacity and cut-off audit</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Subject</th>
+                  <th scope="col" class="num">Enrolled</th>
+                  <th scope="col" class="num">Total cap</th>
+                  <th scope="col" class="num" id="thCutoffDemand">Top-3 demand</th>
+                  <th scope="col">Status</th>
+                  <th scope="col" class="num">Cut-off order</th>
+                </tr>
+              </thead>
+              <tbody id="cutoffsBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="envyAuditPanel" class="sub-panel" hidden>
+          <h3>Justified-envy audit details</h3>
+          <p class="mode-hint">Students below could swap into a higher-preferred subject in a block where a lower-ordered student was seated. Switch to Mode 2 (Strict per-subject merit priority) to enforce zero justified envy.</p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Class</th>
+                  <th scope="col" class="num">#</th>
+                  <th scope="col">ID</th>
+                  <th scope="col">Student</th>
+                  <th scope="col">Desired subject</th>
+                  <th scope="col">Block</th>
+                  <th scope="col" class="num">Student order</th>
+                  <th scope="col" class="num">Admitted cut-off</th>
+                </tr>
+              </thead>
+              <tbody id="envyAuditBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Student Allocations -->
+      <div id="panelStudents" role="tabpanel" aria-labelledby="tabStudents" hidden>
+        <div class="filter-bar">
+          <div class="filter-bar__controls">
+            <div class="field">
+              <label class="field__label" for="filterClassSelect">Class</label>
+              <select id="filterClassSelect" class="select">
+                <option value="all">All classes</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field__label" for="filterRankSelect">Preference filter</label>
+              <select id="filterRankSelect" class="select">
+                <option value="all">All students</option>
+                <option value="miss">Any 4th+ choice</option>
+                <option value="tail">Any 5th+ choice</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field__label" for="searchStudentInput">Search student</label>
+              <input id="searchStudentInput" class="input" type="search" placeholder="Name, ID, or Chinese name">
+            </div>
+          </div>
+          <span id="studentsFilterCount" class="filter-bar__count"></span>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead id="studentsTableHead"></thead>
+            <tbody id="studentsTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab 3: Class Rosters -->
+      <div id="panelRosters" role="tabpanel" aria-labelledby="tabRosters" hidden>
+        <div class="filter-bar">
+          <div class="filter-bar__controls">
+            <div class="field">
+              <label class="field__label" for="rosterBlockSelect">Block</label>
+              <select id="rosterBlockSelect" class="select">
+                <option value="all">All blocks</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field__label" for="rosterSubjectSelect">Subject</label>
+              <select id="rosterSubjectSelect" class="select">
+                <option value="all">All subjects</option>
+              </select>
+            </div>
+          </div>
+          <span id="rostersFilterCount" class="filter-bar__count"></span>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Block</th>
+                <th scope="col">Subject</th>
+                <th scope="col">Class</th>
+                <th scope="col" class="num">#</th>
+                <th scope="col">ID</th>
+                <th scope="col">Name</th>
+                <th scope="col">姓名</th>
+                <th scope="col">Preference rank</th>
+                <th scope="col" class="num">Allocation order</th>
+              </tr>
+            </thead>
+            <tbody id="rostersTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
