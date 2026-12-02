@@ -80,6 +80,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--out-dir", default="allocation_output", help="Output directory for .xlsx, .csv, and summary.json")
     parser.add_argument("--no-option-b", action="store_true", help="Skip Option B (Min Worst Rank) in Mode 1")
+    parser.add_argument(
+        "--exhaustive",
+        action="store_true",
+        help="Run exhaustive global optimality proof across all enumerated block layouts",
+    )
     args = parser.parse_args(argv)
 
     in_path = Path(args.input)
@@ -88,6 +93,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     parsed = parse_student_choices(in_path.read_bytes(), in_path.name)
+    if parsed.get("reduced_load_students") or parsed.get("extra_elective_students"):
+        print(
+            f"External electives detected: {parsed['reduced_load_students']} reduced-load (3rd elective), "
+            f"{parsed['extra_elective_students']} extra (4th elective); "
+            f"{parsed['required_in_school_seats']} total in-school seats at 3 blocks."
+        )
     block_names = [b.strip() for b in args.blocks.split(",") if b.strip()]
     n_blocks = len(block_names)
 
@@ -135,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
         "allocation_mode": args.mode,
         "subjects_config": subj_configs,
         "include_option_b": not args.no_option_b,
+        "exhaustive": bool(args.exhaustive),
     }
     res = solve_scenarios(parsed["students"], parsed["subjects"], config, order_data=order_data)
 

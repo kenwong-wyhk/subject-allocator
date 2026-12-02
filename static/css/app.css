@@ -611,6 +611,26 @@
   flex-wrap: wrap;
 }
 
+.check-option {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  min-height: var(--control-height);
+  padding-inline: var(--space-xs);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--color-ink-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.check-option input {
+  accent-color: var(--color-accent);
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
+
 /* Empty state (App screen state 1) */
 .empty-state {
   padding: var(--space-2xl) var(--space-lg);
@@ -897,6 +917,11 @@
   background: var(--color-surface);
 }
 
+.block-row--external {
+  background: transparent;
+  border: var(--rule-hair) dashed var(--color-rule);
+}
+
 .block-row__top {
   display: flex;
   align-items: baseline;
@@ -986,6 +1011,11 @@
 
 .rank-pill--tail {
   background: var(--color-error-soft);
+  color: var(--color-ink);
+}
+
+.rank-pill--ext {
+  background: var(--color-paper-3);
   color: var(--color-ink);
 }
 

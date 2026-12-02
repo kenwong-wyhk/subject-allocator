@@ -112,6 +112,23 @@ def _clean_id(val: Any) -> str:
     return s
 
 
+def _trim_trailing_empty_rows(grid: list[list[Any]]) -> list[list[Any]]:
+    """Drop completely empty trailing rows from a parsed sheet grid."""
+    end = len(grid)
+    while end > 0 and all(c is None or _clean_str(c) == "" for c in grid[end - 1]):
+        end -= 1
+    return grid[:end]
+
+
+def student_required_electives(student: dict[str, Any], n_blocks: int) -> int:
+    """Return required number of in-school electives k_i for a student (1 <= k_i <= n_blocks)."""
+    explicit = student.get("in_school_electives")
+    if explicit is not None:
+        return max(1, min(n_blocks, int(explicit)))
+    ext_3rd = student.get("external_3rd") or []
+    return max(1, n_blocks - len(ext_3rd))
+
+
 # ---------------------------------------------------------------------------
 # Apple Numbers (.numbers) pure-Python Snappy + Protobuf .iwa reader
 # ---------------------------------------------------------------------------
@@ -387,7 +404,7 @@ def read_numbers_sheets(data: bytes) -> list[tuple[str, list[list[Any]]]]:
                             end = valid_cols[idx + 1][1] if idx + 1 < len(valid_cols) else len(buf)
                             grid[r_idx][c] = _decode_numbers_cell(buf[start:end], str_map, rich_map)
 
-            sheets.append((sheet_name, grid))
+            sheets.append((sheet_name, _trim_trailing_empty_rows(grid)))
             break  # Primary table per sheet
     return sheets
 
@@ -505,7 +522,7 @@ def read_xlsx_sheets(data: bytes) -> list[tuple[str, list[list[Any]]]]:
             for r_num in range(1, max_row + 1):
                 rc = rows_dict.get(r_num, {})
                 grid.append([rc.get(c) for c in range(max_col)])
-            sheets.append((sname, grid))
+            sheets.append((sname, _trim_trailing_empty_rows(grid)))
     return sheets
 
 
@@ -534,7 +551,7 @@ def read_csv_sheets(data: bytes, sheet_name: str = "Sheet1") -> list[tuple[str, 
     rows: list[list[Any]] = []
     for raw_row in reader:
         rows.append([cell.strip() if cell.strip() != "" else None for cell in raw_row])
-    return [(sheet_name, rows)]
+    return [(sheet_name, _trim_trailing_empty_rows(rows))]
 
 
 def read_spreadsheet_sheets(data: bytes, filename: str) -> list[tuple[str, list[list[Any]]]]:
@@ -567,6 +584,25 @@ NUM_HEADERS = {"#", "no", "no.", "num", "number", "class no", "class no.", "clas
 ID_HEADERS = {"id", "student id", "student_id", "regno", "reg no", "reg_no", "strn", "學生編號", "studentid"}
 NAME_HEADERS = {"name", "eng name", "english name", "student name", "full name", "eng_name", "英文姓名"}
 CHI_NAME_HEADERS = {"姓名", "中文姓名", "chi name", "chi_name", "chinese name", "cname"}
+ELECTIVE_COUNT_HEADERS = {
+    "in_school_electives", "in-school electives", "in school electives",
+    "in_school_count", "in-school count", "in school count",
+    "electives_count", "electives count", "elective_count", "elective count",
+    "required_electives", "required electives", "num_electives", "num electives",
+}
+GENERIC_EXTERNAL_HEADERS = {
+    "external", "external_elective", "external elective",
+    "external_electives", "external electives",
+    "external_subject", "external subject",
+    "external_subjects", "external subjects",
+    "other", "other_elective", "other elective", "other_electives", "other electives",
+    "apl", "other learning",
+}
+EXTERNAL_SUBJECT_HINTS = GENERIC_EXTERNAL_HEADERS | {
+    "music", "ers", "pe", "p.e.", "physical education",
+    "ethics and religious studies", "ethics & religious studies",
+    "japanese", "french", "german", "spanish", "korean", "hindi", "urdu",
+}
 IGNORED_HEADERS = {
     "timestamp", "time", "email", "email address", "remarks", "remark", "notes", "note",
     "status", "total", "rank_sum", "rank sum", "top3_hits", "top3 hits", "assigned_ranks",
@@ -574,13 +610,52 @@ IGNORED_HEADERS = {
     "x1_rank", "x2_rank", "x3_rank", "gender", "sex",
 }
 
+EXT_3RD_RE = re.compile(r"\b(?:3rd|third|replace|replacing|replacement)\b", re.IGNORECASE)
+EXT_4TH_RE = re.compile(r"\b(?:4th|5th|fourth|fifth|extra|additional)\b", re.IGNORECASE)
+EXT_GENERIC_SUBJ_RE = re.compile(
+    r"^([A-Za-z0-9.&/\-\u4e00-\u9fff]+(?:\s+[A-Za-z0-9.&/\-\u4e00-\u9fff]+){0,3}?)"
+    r"\s*(?:as\s+(?:a\s+|an\s+)?)?(?:\(?\s*(?:3rd|4th|5th|third|fourth|fifth|replace|extra)\b)",
+    re.IGNORECASE,
+)
+
 
 def _norm_header(val: Any) -> str:
     return re.sub(r"\s+", " ", _clean_str(val)).strip().lower()
 
 
-def _detect_columns(grid: list[list[Any]]) -> tuple[int, dict[str, int], list[tuple[int, str]]]:
-    """Find header row, identity column indices, and subject (col_idx, name) pairs."""
+def _parse_external_cell(col_header: str, cell_val: Any) -> tuple[str | None, str | None]:
+    """Classify an external-elective cell as ('3rd', label), ('4th', label), or (None, None)."""
+    text = _clean_str(cell_val)
+    if not text:
+        return None, None
+    low = text.lower()
+    if low in {"no", "none", "n/a", "na", "-", "--", "false", "0", "nil"} or low.startswith(("no,", "no ")):
+        return None, None
+
+    kind: str | None = None
+    if EXT_3RD_RE.search(low):
+        kind = "3rd"
+    elif EXT_4TH_RE.search(low):
+        kind = "4th"
+    else:
+        return None, None
+
+    hn = _norm_header(col_header)
+    label = col_header.strip()
+    if hn in GENERIC_EXTERNAL_HEADERS:
+        cleaned = re.sub(r"^\s*yes\s*,?\s*", "", text, flags=re.IGNORECASE).strip()
+        m = EXT_GENERIC_SUBJ_RE.match(cleaned)
+        if m:
+            cand = m.group(1).strip(" ,:-()")
+            if cand and cand.lower() not in {"yes", "y", "true", "as", "a", "an", "the", "elective", "subject", "external"}:
+                label = cand
+    return kind, label
+
+
+def _detect_columns(
+    grid: list[list[Any]],
+) -> tuple[int, dict[str, int], list[tuple[int, str]], list[tuple[int, str]]]:
+    """Find header row, identity column indices, in-school subject cols, and external-elective cols."""
     header_idx = -1
     for r_idx, row in enumerate(grid[:15]):
         non_empty = [c for c in row if _clean_str(c)]
@@ -592,7 +667,7 @@ def _detect_columns(grid: list[list[Any]]) -> tuple[int, dict[str, int], list[tu
 
     header_row = grid[header_idx]
     id_cols: dict[str, int] = {}
-    candidate_subj_cols: list[tuple[int, str]] = []
+    candidate_cols: list[tuple[int, str]] = []
 
     for c_idx, raw_h in enumerate(header_row):
         h_str = _clean_str(raw_h)
@@ -609,17 +684,28 @@ def _detect_columns(grid: list[list[Any]]) -> tuple[int, dict[str, int], list[tu
             id_cols["name"] = c_idx
         elif hn in CHI_NAME_HEADERS and "chi_name" not in id_cols:
             id_cols["chi_name"] = c_idx
+        elif hn in ELECTIVE_COUNT_HEADERS and "in_school_count" not in id_cols:
+            id_cols["in_school_count"] = c_idx
         elif hn in IGNORED_HEADERS:
             continue
         else:
-            candidate_subj_cols.append((c_idx, h_str))
+            candidate_cols.append((c_idx, h_str))
 
-    # Filter candidate subject columns: keep columns where data rows hold rank values
-    data_rows = grid[header_idx + 1 :]
+    # Filter candidate columns into in-school preference-rank subject columns vs external-elective columns
+    data_rows = [
+        row
+        for row in grid[header_idx + 1 :]
+        if row and any(c is not None and _clean_str(c) != "" for c in row)
+    ]
+    n_data_rows = len(data_rows)
     subject_cols: list[tuple[int, str]] = []
-    for c_idx, h_str in candidate_subj_cols:
+    external_cols: list[tuple[int, str]] = []
+
+    for c_idx, h_str in candidate_cols:
         non_empty = 0
         rank_like = 0
+        ext_like = 0
+        rank_vals: set[int] = set()
         for row in data_rows:
             if c_idx >= len(row):
                 continue
@@ -628,16 +714,34 @@ def _detect_columns(grid: list[list[Any]]) -> tuple[int, dict[str, int], list[tu
                 continue
             non_empty += 1
             rv = parse_rank_value(val)
-            if rv is not None and 1 <= rv <= max(30, len(candidate_subj_cols) + 5):
+            if rv is not None and 1 <= rv <= max(30, len(candidate_cols) + 5):
                 rank_like += 1
-        if non_empty > 0 and rank_like / non_empty >= 0.5:
+                rank_vals.add(rv)
+            if _parse_external_cell(h_str, val)[0] is not None:
+                ext_like += 1
+
+        hn = _norm_header(h_str)
+        fill_rate = (non_empty / n_data_rows) if n_data_rows > 0 else 0.0
+        is_sparse_external = (
+            (n_data_rows >= 3 and fill_rate < 0.5)
+            or (
+                n_data_rows >= 2
+                and hn in EXTERNAL_SUBJECT_HINTS
+                and non_empty < n_data_rows
+                and bool(rank_vals)
+                and rank_vals.issubset({3, 4, 5})
+            )
+        )
+        if non_empty > 0 and rank_like / non_empty >= 0.5 and not is_sparse_external:
             subject_cols.append((c_idx, h_str))
+        elif ext_like > 0 or hn in EXTERNAL_SUBJECT_HINTS:
+            external_cols.append((c_idx, h_str))
 
     if len(subject_cols) < 2:
         raise ValueError(
             "Could not detect at least 2 subject preference columns containing ranks (e.g. 1st, 2nd, 3rd or 1, 2, 3)."
         )
-    return header_idx, id_cols, subject_cols
+    return header_idx, id_cols, subject_cols, external_cols
 
 
 def suggest_subject_config(
@@ -687,6 +791,8 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
 
     students: list[dict[str, Any]] = []
     subjects: list[str] | None = None
+    external_col_names: list[str] = []
+    seen_ext_cols: set[str] = set()
     validation_issues: list[dict[str, Any]] = []
     skipped_rows: list[dict[str, Any]] = []
     class_counts: dict[str, int] = {}
@@ -699,7 +805,7 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
         if not grid or all(all(c is None or _clean_str(c) == "" for c in row) for row in grid):
             continue
         try:
-            header_idx, id_cols, sheet_subj_cols = _detect_columns(grid)
+            header_idx, id_cols, sheet_subj_cols, sheet_ext_cols = _detect_columns(grid)
         except ValueError as exc:
             if multi_sheet:
                 validation_issues.append(
@@ -707,6 +813,11 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
                 )
                 continue
             raise
+
+        for _, ext_h in sheet_ext_cols:
+            if ext_h.lower() not in seen_ext_cols:
+                seen_ext_cols.add(ext_h.lower())
+                external_col_names.append(ext_h)
 
         sheet_subjects = [name for _, name in sheet_subj_cols]
         if subjects is None:
@@ -823,6 +934,24 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
             # Preserve integer ID when purely numeric for compatibility with Form A exports
             id_out: int | str = int(id_str) if id_str.isdigit() else id_str
 
+            # Parse per-student external electives and optional explicit in-school elective count
+            external_3rd: list[str] = []
+            external_4th: list[str] = []
+            for ext_c_idx, ext_h in sheet_ext_cols:
+                if ext_c_idx >= len(row):
+                    continue
+                kind, label = _parse_external_cell(ext_h, row[ext_c_idx])
+                if kind == "3rd" and label:
+                    external_3rd.append(label)
+                elif kind == "4th" and label:
+                    external_4th.append(label)
+
+            in_school_override: int | None = None
+            if "in_school_count" in id_cols and id_cols["in_school_count"] < len(row):
+                raw_cnt = parse_rank_value(row[id_cols["in_school_count"]])
+                if raw_cnt is not None and raw_cnt >= 1:
+                    in_school_override = raw_cnt
+
             students.append(
                 {
                     "class": cls_val,
@@ -832,6 +961,9 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
                     "name": name_val,
                     "chi_name": chi_val,
                     "ranks": final_ranks,
+                    "external_3rd": external_3rd,
+                    "external_4th": external_4th,
+                    "in_school_electives": in_school_override,
                 }
             )
 
@@ -857,6 +989,24 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
         entry["by_rank"] = by_rank  # type: ignore[assignment]
         demand[subj] = entry
 
+    # Compute external-elective summary (default 3-block baseline)
+    ext_3rd_counts: dict[str, int] = {}
+    ext_4th_counts: dict[str, int] = {}
+    reduced_load_students = 0
+    extra_elective_students = 0
+    required_in_school_seats = 0
+    for st in students:
+        k_default = student_required_electives(st, n_blocks=3)
+        required_in_school_seats += k_default
+        if k_default < 3 or st["external_3rd"]:
+            reduced_load_students += 1
+        if st["external_4th"]:
+            extra_elective_students += 1
+        for label in st["external_3rd"]:
+            ext_3rd_counts[label] = ext_3rd_counts.get(label, 0) + 1
+        for label in st["external_4th"]:
+            ext_4th_counts[label] = ext_4th_counts.get(label, 0) + 1
+
     has_errors = any(item["severity"] == "error" for item in validation_issues)
 
     return {
@@ -867,6 +1017,17 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
         "class_counts": class_counts,
         "demand": demand,
         "students": students,
+        "required_in_school_seats": required_in_school_seats,
+        "reduced_load_students": reduced_load_students,
+        "extra_elective_students": extra_elective_students,
+        "external_summary": {
+            "columns": external_col_names,
+            "required_in_school_seats": required_in_school_seats,
+            "reduced_load_students": reduced_load_students,
+            "extra_elective_students": extra_elective_students,
+            "external_3rd_counts": ext_3rd_counts,
+            "external_4th_counts": ext_4th_counts,
+        },
         "suggested_config": suggest_subject_config(subjects, demand, n_blocks=3, default_cap=32),
         "validation": {
             "valid": not has_errors,
@@ -874,6 +1035,9 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
             "warning_count": sum(1 for item in validation_issues if item["severity"] == "warning"),
             "issues": validation_issues[:50],
             "skipped_rows": len(skipped_rows),
+            "required_in_school_seats": required_in_school_seats,
+            "reduced_load_students": reduced_load_students,
+            "extra_elective_students": extra_elective_students,
         },
     }
 

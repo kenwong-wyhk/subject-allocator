@@ -221,6 +221,45 @@ class TestParsers(unittest.TestCase):
         self.assertFalse(res_blank["active"])
         self.assertEqual(res_blank["detected_format"], "blank")
 
+    def test_external_electives_and_trailing_empty_rows(self) -> None:
+        # CSV with external subject columns, sparse "3rd"/"4th"/"replace"/"extra", explicit count, and trailing empty rows
+        csv_bytes = (
+            "Class,#,ID,Name,姓名,Phy,Chem,Bio,Econ,Music,ERS,PE,External,In_School_Electives\n"
+            '3A,1,301,Alex,陳一,1st,2nd,3rd,4th,"Yes, Music as a 3rd elective",,,,\n'
+            '3A,2,302,Ben,黃二,2nd,1st,3rd,4th,,"3rd",,,\n'
+            '3A,3,303,Chris,李三,1st,3rd,2nd,4th,,,"Yes, PE as a 4th elective",,\n'
+            '3A,4,304,Dan,張四,3rd,2nd,1st,4th,,,,"ApL Design (3rd)",\n'
+            '3A,5,305,Eric,劉五,1st,2nd,4th,3th,,,,,2\n'
+            ",,,,,,,,,,,,,\n"
+            ",,,,,,,,,,,,,\n"
+        ).encode("utf-8")
+        parsed = parse_student_choices(csv_bytes, "ext_test.csv")
+        self.assertEqual(parsed["total_students"], 5)
+        self.assertEqual(parsed["subjects"], ["Phy", "Chem", "Bio", "Econ"])
+        self.assertEqual(parsed["reduced_load_students"], 4)
+        self.assertEqual(parsed["extra_elective_students"], 1)
+        self.assertEqual(parsed["required_in_school_seats"], 4 * 2 + 1 * 3)
+        self.assertEqual(parsed["validation"]["skipped_rows"], 0)
+        self.assertEqual(parsed["students"][0]["external_3rd"], ["Music"])
+        self.assertEqual(parsed["students"][1]["external_3rd"], ["ERS"])
+        self.assertEqual(parsed["students"][2]["external_4th"], ["PE"])
+        self.assertEqual(parsed["students"][3]["external_3rd"], ["ApL Design"])
+        self.assertEqual(parsed["students"][4]["in_school_electives"], 2)
+
+        # Also check trailing empty row handling in .xlsx
+        rows_xlsx = [
+            ["ID", "#", "Name", "姓名", "Phy", "Chem", "Bio", "Econ", "Music"],
+            [1001, 1, "Chan Tai Man", "陳大文", "1st", "2nd", "3rd", "4th", "Yes, Music as a 3rd elective"],
+            [1002, 2, "Wong Siu Ming", "黃小明", 2, 1, 4, 3, None],
+            [None, None, None, None, None, None, None, None, None],
+        ]
+        xlsx_bytes = _make_shared_strings_xlsx([("3A", rows_xlsx)])
+        parsed_xlsx = parse_student_choices(xlsx_bytes, "ext_trailing.xlsx")
+        self.assertEqual(parsed_xlsx["total_students"], 2)
+        self.assertEqual(parsed_xlsx["subjects"], ["Phy", "Chem", "Bio", "Econ"])
+        self.assertEqual(parsed_xlsx["reduced_load_students"], 1)
+        self.assertEqual(parsed_xlsx["required_in_school_seats"], 5)
+
     @unittest.skipUnless(FORM_A_PATH.is_file(), "Real Form A .numbers file not present on this machine")
     def test_real_form_a_numbers_parsing(self) -> None:
         parsed = parse_student_choices(FORM_A_PATH.read_bytes(), FORM_A_PATH.name)
@@ -231,6 +270,10 @@ class TestParsers(unittest.TestCase):
             ["Phy", "Chem", "Bio", "Econ", "BAFS", "Geog", "Hist", "C.Hist", "ICT", "VA"],
         )
         self.assertTrue(parsed["validation"]["valid"])
+        self.assertEqual(parsed["validation"]["skipped_rows"], 0)
+        self.assertEqual(parsed["reduced_load_students"], 8)
+        self.assertEqual(parsed["extra_elective_students"], 9)
+        self.assertEqual(parsed["required_in_school_seats"], 418)
         self.assertEqual(parsed["demand"]["Chem"]["top_3"], 104)
         self.assertEqual(parsed["demand"]["Phy"]["top_3"], 89)
         self.assertEqual(parsed["demand"]["VA"]["top_3"], 6)

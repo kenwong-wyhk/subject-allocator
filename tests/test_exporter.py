@@ -53,9 +53,27 @@ class TestExporter(unittest.TestCase):
         self.assertEqual(len(parsed_sheets["All Students"]), 31)  # header + 30 students
         self.assertTrue(any(ord(ch) > 127 for ch in str(parsed_sheets["All Students"][1][4])))
 
+        # Verify External_Elective column and <Subj> (External) / 3rd (Ext) block labels
+        all_header = parsed_sheets["All Students"][0]
+        self.assertIn("External_Elective", all_header)
+        ext_col_idx = all_header.index("External_Elective")
+        ext_col_vals = [str(row[ext_col_idx] or "") for row in parsed_sheets["All Students"][1:]]
+        self.assertTrue(any("(3rd)" in v for v in ext_col_vals))
+        self.assertTrue(any("(4th)" in v for v in ext_col_vals))
+        all_cells_flat = [str(c or "") for row in parsed_sheets["All Students"][1:] for c in row]
+        self.assertTrue(any("(External)" in c for c in all_cells_flat))
+        self.assertTrue(any(c == "3rd (Ext)" for c in all_cells_flat))
+
+        # Verify Summary sheet includes in-school & external block breakdown
+        summary_flat = [str(c or "") for row in parsed_sheets["Summary"] for c in row]
+        self.assertTrue(any("in-school" in c and "external" in c for c in summary_flat))
+
         # CSV UTF-8 BOM checks
         stu_csv = build_students_csv_bytes(sc, cohort["subjects"])
         self.assertTrue(stu_csv.startswith(b"\xef\xbb\xbf"))
+        self.assertIn(b"External_Elective", stu_csv)
+        self.assertIn(b"(External)", stu_csv)
+        self.assertIn(b"3rd (Ext)", stu_csv)
         ros_csv = build_rosters_csv_bytes(sc)
         self.assertTrue(ros_csv.startswith(b"\xef\xbb\xbf"))
         comp_csv = build_comparison_csv_bytes(res["scenarios"])

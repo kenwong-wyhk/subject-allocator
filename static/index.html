@@ -67,6 +67,7 @@
               <input id="choicesFileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
             </label>
             <div id="choicesMeta" class="file-meta" aria-live="polite"></div>
+            <div id="externalSummaryMeta" class="file-meta" aria-live="polite" hidden></div>
             <div id="validationBox" class="alert alert--info" hidden>
               <div class="alert__body">
                 <span id="validationTitle" class="alert__title">Ranking validation notes</span>
@@ -191,6 +192,10 @@
           <div class="run-footer">
             <span id="capacityCheckMeta" class="run-footer__meta" aria-live="polite"></span>
             <div class="run-footer__actions">
+              <label class="check-option" title="Evaluate all enumerated block layouts with exact lower-bound pruning and deeper Branch-and-Bound to certify global optimality">
+                <input id="exhaustiveProofCheck" type="checkbox">
+                <span>Exhaustive global proof</span>
+              </label>
               <button id="btnResetSuggested" type="button" class="btn">Reset suggested classes</button>
               <button id="btnRunOptimize" type="button" class="btn btn--primary">Run optimization</button>
             </div>

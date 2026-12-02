@@ -103,6 +103,14 @@ function rankOrdinal(n) {
   return `${n}th`;
 }
 
+function studentRequiredElectives(st, k) {
+  if (st && st.in_school_electives !== null && st.in_school_electives !== undefined) {
+    return Math.max(1, Math.min(k, Number(st.in_school_electives)));
+  }
+  const ext3 = st && Array.isArray(st.external_3rd) ? st.external_3rd.length : 0;
+  return Math.max(1, k - ext3);
+}
+
 // ---------------------------------------------------------------------------
 // Cohort & Order loading
 // ---------------------------------------------------------------------------
@@ -133,6 +141,33 @@ function applyCohort(cohortData) {
     ),
   ];
   $("choicesMeta").innerHTML = metaParts.join("");
+
+  // External-elective summary badge
+  const extMetaEl = $("externalSummaryMeta");
+  const extSum = cohortData.external_summary || {};
+  const reducedCnt = Number(extSum.reduced_load_students ?? cohortData.reduced_load_students ?? 0);
+  const extraCnt = Number(extSum.extra_elective_students ?? cohortData.extra_elective_students ?? 0);
+  if (reducedCnt > 0 || extraCnt > 0) {
+    const ext3Subjs = Object.keys(extSum.external_3rd_counts || {}).join("/");
+    const parts = [];
+    if (reducedCnt > 0) {
+      const subjHint = ext3Subjs ? ` (${ext3Subjs} as 3rd)` : "";
+      parts.push(
+        `${reducedCnt} student${reducedCnt === 1 ? "" : "s"} taking 2 in-school electives${subjHint}`
+      );
+    }
+    if (extraCnt > 0) {
+      parts.push(`${extraCnt} taking a 4th external elective`);
+    }
+    const seats3 = extSum.required_in_school_seats ?? cohortData.required_in_school_seats;
+    extMetaEl.innerHTML =
+      `<span class="tag tag--accent">${escapeHtml(parts.join("; "))}</span>` +
+      (seats3 ? `<span class="tag">${seats3} in-school seats required (3 blocks)</span>` : "");
+    extMetaEl.hidden = false;
+  } else {
+    extMetaEl.innerHTML = "";
+    extMetaEl.hidden = true;
+  }
 
   // Validation box
   const val = cohortData.validation;
@@ -440,12 +475,24 @@ function renderSubjectsConfigTable() {
 function updateCapacitySummary() {
   if (!state.cohort) return;
   const k = state.blockNames.length;
-  const needed = state.cohort.total_students * k;
+  const students = state.cohort.students || [];
+  let needed = 0;
+  let reducedCnt = 0;
+  for (const st of students) {
+    const ki = studentRequiredElectives(st, k);
+    needed += ki;
+    if (ki < k) reducedCnt += 1;
+  }
+  const fullCnt = students.length - reducedCnt;
   const minSeats = state.subjectsConfig.reduce((acc, sc) => acc + sc.min_classes * sc.max_class_size, 0);
   const maxSeats = state.subjectsConfig.reduce((acc, sc) => acc + sc.max_classes * sc.max_class_size, 0);
   const combos = state.subjectsConfig.reduce((acc, sc) => acc * (sc.max_classes - sc.min_classes + 1), 1);
   const seatRange = minSeats === maxSeats ? `${minSeats}` : `${minSeats} to ${maxSeats}`;
-  let msg = `Required elective seats: ${needed} (${state.cohort.total_students} x ${k}). Offered seats: ${seatRange}. Class-count combinations: ${combos}.`;
+  const detail =
+    reducedCnt > 0
+      ? `${fullCnt} x ${k} + ${reducedCnt} reduced-load`
+      : `${state.cohort.total_students} x ${k}`;
+  let msg = `Required in-school seats: ${needed} (${detail}). Offered seats: ${seatRange}. Class-count combinations: ${combos}.`;
   if (maxSeats < needed) {
     msg += " Warning: offered seats are below required seats.";
   }
@@ -482,12 +529,16 @@ async function handleRunOptimize() {
   btn.disabled = true;
   btn.innerHTML = `<span class="btn__spinner" aria-hidden="true"></span>Optimizing...`;
 
+  const exhaustive = Boolean($("exhaustiveProofCheck") && $("exhaustiveProofCheck").checked);
+
   $("emptyState").hidden = true;
   $("resultsSection").hidden = true;
   $("loadingState").hidden = false;
   $("loadingMessage").textContent =
     state.allocationMode === "cohort_satisfaction"
-      ? "Screening candidate block layouts and running exact MILP Branch-and-Bound optimization..."
+      ? exhaustive
+        ? "Running exhaustive global optimality proof across all candidate block layouts..."
+        : "Screening candidate block layouts and running exact MILP Branch-and-Bound optimization..."
       : "Evaluating candidate block layouts under strict per-subject merit priority (Deferred Acceptance)...";
 
   try {
@@ -499,6 +550,7 @@ async function handleRunOptimize() {
         allocation_mode: state.allocationMode,
         subjects_config: state.subjectsConfig,
         include_option_b: true,
+        exhaustive,
       },
       order: state.order && state.order.active ? state.order : null,
     };
@@ -630,11 +682,17 @@ function renderActiveScenarioViews(sc) {
   `;
 
   // 2. Signature Block Timetable Columns
+  const blkExtCounts = sc.block_external_counts || {};
   $("blocksGrid").innerHTML = sc.block_names
     .map((bn, bIdx) => {
       const classes = sc.blocks[bn] || [];
       const totalEnrolled = classes.reduce((a, c) => a + c.enrolled, 0);
       const totalCap = classes.reduce((a, c) => a + c.cap, 0);
+      const extCount = Number(blkExtCounts[bn] || 0);
+      const headSummary = sc.has_external_electives
+        ? `${totalEnrolled} in-school · ${extCount} external`
+        : `${classes.length} classes, ${totalEnrolled}/${totalCap} seats`;
+
       const rowsHtml = classes
         .map((c) => {
           const ratio = Math.min(1, c.cap ? c.enrolled / c.cap : 0);
@@ -657,13 +715,25 @@ function renderActiveScenarioViews(sc) {
         })
         .join("");
 
+      const extRowHtml =
+        sc.has_external_electives && extCount > 0
+          ? `
+            <div class="block-row block-row--external">
+              <div class="block-row__top">
+                <span class="block-row__subj">External / Free</span>
+                <span class="block-row__size">${extCount} student${extCount === 1 ? "" : "s"}</span>
+              </div>
+            </div>
+          `
+          : "";
+
       return `
         <div class="block-col block-col--b${bIdx % 5}">
           <div class="block-col__head">
             <span class="block-col__name">${escapeHtml(bn)}</span>
-            <span class="block-col__count">${classes.length} classes, ${totalEnrolled}/${totalCap} seats</span>
+            <span class="block-col__count">${escapeHtml(headSummary)}</span>
           </div>
-          <div class="block-rows">${rowsHtml}</div>
+          <div class="block-rows">${rowsHtml}${extRowHtml}</div>
         </div>
       `;
     })
@@ -735,12 +805,17 @@ function populateStudentFilters(sc) {
   const k = sc.n_blocks;
   const rankSel = $("filterRankSelect");
   const prevRank = rankSel.value;
+  const extOpt = sc.has_external_electives
+    ? `<option value="ext">External elective students</option>`
+    : "";
   rankSel.innerHTML = `
     <option value="all">All students</option>
-    <option value="miss">Any ${rankOrdinal(k + 1)}+ choice</option>
-    <option value="tail">Any ${rankOrdinal(k + 2)}+ choice</option>
+    <option value="miss">Any missed top choice</option>
+    <option value="tail">Any ${rankOrdinal(k + 2)}+ tail choice</option>
+    ${extOpt}
   `;
-  if (["all", "miss", "tail"].includes(prevRank)) rankSel.value = prevRank;
+  const validOpts = sc.has_external_electives ? ["all", "miss", "tail", "ext"] : ["all", "miss", "tail"];
+  if (validOpts.includes(prevRank)) rankSel.value = prevRank;
 }
 
 function renderStudentsTable(sc) {
@@ -751,11 +826,13 @@ function renderStudentsTable(sc) {
   const query = ($("searchStudentInput").value || "").trim().toLowerCase();
 
   const filtered = sc.students.filter((st) => {
+    const stK = st.required_electives || k;
     if (clsFilter !== "all" && st.class !== clsFilter) return false;
-    if (rankFilter === "miss" && st.max_rank < k + 1) return false;
-    if (rankFilter === "tail" && st.max_rank < k + 2) return false;
+    if (rankFilter === "miss" && st.topk_hits >= stK) return false;
+    if (rankFilter === "tail" && st.max_rank < stK + 2) return false;
+    if (rankFilter === "ext" && !st.external_elective && stK >= k) return false;
     if (query) {
-      const hay = `${st.id_str} ${st.name} ${st.chi_name} ${st.class}`.toLowerCase();
+      const hay = `${st.id_str} ${st.name} ${st.chi_name} ${st.class} ${st.external_elective || ""}`.toLowerCase();
       if (!hay.includes(query)) return false;
     }
     return true;
@@ -771,6 +848,7 @@ function renderStudentsTable(sc) {
       <th scope="col">Name</th>
       <th scope="col">姓名</th>
       ${sc.block_names.map((bn) => `<th scope="col">${escapeHtml(bn)}</th>`).join("")}
+      <th scope="col">External elective</th>
       <th scope="col" class="num">Top-${k}</th>
       <th scope="col" class="num">Rank sum</th>
     </tr>
@@ -778,9 +856,20 @@ function renderStudentsTable(sc) {
 
   $("studentsTableBody").innerHTML = filtered
     .map((st) => {
+      const stK = st.required_electives || k;
       const blkCells = st.assignments
         .map((a) => {
-          const pillCls = a.rank <= k ? "rank-pill--top" : a.rank === k + 1 ? "rank-pill--miss" : "rank-pill--tail";
+          if (a.is_external) {
+            return `
+              <td>
+                <span class="subj-cell">
+                  <span>${escapeHtml(a.subject)}</span>
+                  <span class="rank-pill rank-pill--ext">${escapeHtml(a.rank_ordinal)}</span>
+                </span>
+              </td>
+            `;
+          }
+          const pillCls = a.rank <= stK ? "rank-pill--top" : a.rank === stK + 1 ? "rank-pill--miss" : "rank-pill--tail";
           const meritHtml =
             sc.merit_active && a.merit_rank !== null
               ? `<span class="merit-note">${escapeHtml(formatOrderValue(a.merit_rank, a.merit_raw, sc.merit_value_type))}</span>`
@@ -797,6 +886,10 @@ function renderStudentsTable(sc) {
         })
         .join("");
 
+      const extCell = st.external_elective
+        ? `<span class="tag">${escapeHtml(st.external_elective)}</span>`
+        : "";
+
       return `
         <tr>
           <td>${escapeHtml(st.class)}</td>
@@ -805,7 +898,8 @@ function renderStudentsTable(sc) {
           <td>${escapeHtml(st.name)}</td>
           <td>${escapeHtml(st.chi_name)}</td>
           ${blkCells}
-          <td class="num">${st.topk_hits}/${k}</td>
+          <td>${extCell}</td>
+          <td class="num">${st.topk_hits}/${stK}</td>
           <td class="num">${st.rank_sum}</td>
         </tr>
       `;

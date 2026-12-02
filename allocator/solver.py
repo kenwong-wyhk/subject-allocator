@@ -23,19 +23,19 @@ import math
 import time
 from typing import Any
 
-from .parsers import rank_ordinal
+from .parsers import rank_ordinal, student_required_electives
 
 # ---------------------------------------------------------------------------
-# Cost functions (generalized to K blocks; matches Form A exactly for K = 3)
+# Cost functions (generalized to per-student target k_i; matches Form A for K=3)
 # ---------------------------------------------------------------------------
 
 
-def subset_cost_option_a(ranks: list[int], subj_tuple: tuple[int, ...], n_blocks: int) -> int:
-    """Option A (Max Top-K Hits): primary misses, secondary >= (K+3), (K+2), multi-misses, sum."""
-    rs = sorted(ranks[s] for s in subj_tuple)
-    misses = sum(1 for r in rs if r > n_blocks)
-    ge_k3 = sum(10 ** min(6, r - (n_blocks + 2)) for r in rs if r >= n_blocks + 3)
-    eq_k2 = sum(1 for r in rs if r == n_blocks + 2)
+def subset_cost_option_a(ranks: list[int], subj_tuple: tuple[int | None, ...], k_target: int) -> int:
+    """Option A (Max Top-k_i Hits): primary misses, secondary >= (k_i+3), (k_i+2), multi-misses, sum."""
+    rs = sorted(ranks[s] for s in subj_tuple if s is not None)
+    misses = sum(1 for r in rs if r > k_target)
+    ge_k3 = sum(10 ** min(6, r - (k_target + 2)) for r in rs if r >= k_target + 3)
+    eq_k2 = sum(1 for r in rs if r == k_target + 2)
     multi_miss = max(0, misses - 1)
     return (
         misses * 10_000_000
@@ -46,12 +46,12 @@ def subset_cost_option_a(ranks: list[int], subj_tuple: tuple[int, ...], n_blocks
     )
 
 
-def subset_cost_option_b(ranks: list[int], subj_tuple: tuple[int, ...], n_blocks: int) -> int:
-    """Option B (Min Worst Rank / Fairness): steeply penalize >= (K+3) and (K+2) tail placements."""
-    rs = sorted(ranks[s] for s in subj_tuple)
-    misses = sum(1 for r in rs if r > n_blocks)
-    ge_k3 = sum(10 ** min(5, r - (n_blocks + 3)) for r in rs if r >= n_blocks + 3)
-    eq_k2 = sum(1 for r in rs if r == n_blocks + 2)
+def subset_cost_option_b(ranks: list[int], subj_tuple: tuple[int | None, ...], k_target: int) -> int:
+    """Option B (Min Worst Rank / Fairness): steeply penalize >= (k_i+3) and (k_i+2) tail placements."""
+    rs = sorted(ranks[s] for s in subj_tuple if s is not None)
+    misses = sum(1 for r in rs if r > k_target)
+    ge_k3 = sum(10 ** min(5, r - (k_target + 3)) for r in rs if r >= k_target + 3)
+    eq_k2 = sum(1 for r in rs if r == k_target + 2)
     multi_miss = max(0, misses - 1)
     return (
         ge_k3 * 35_000_000
@@ -159,6 +159,8 @@ def enumerate_layouts(
     subject_specs: list[dict[str, Any]],
     demand_scores: list[int],
     max_layouts: int = 1200,
+    min_subset_caps: list[int] | None = None,
+    min_active_subjs: int | None = None,
 ) -> tuple[list[list[list[tuple[int, int]]]], bool]:
     """Enumerate capacity-feasible, symmetry-broken block layouts.
 
@@ -167,8 +169,15 @@ def enumerate_layouts(
     """
     n_subj = len(subject_specs)
     active = [s for s in range(n_subj) if subject_specs[s]["count"] > 0]
-    if len(active) < n_blocks:
+    req_active = n_blocks if min_active_subjs is None else min_active_subjs
+    if len(active) < req_active:
         return [], False
+
+    if min_subset_caps is None:
+        subset_caps = [m * n_students for m in range(n_blocks + 1)]
+    else:
+        subset_caps = list(min_subset_caps)
+    min_per_block = subset_caps[1] if len(subset_caps) > 1 else n_students
 
     # Base symmetry signature for each block: which subjects are allowed in it
     base_sigs: list[tuple[int, ...]] = []
@@ -201,7 +210,7 @@ def enumerate_layouts(
 
     # Initial block capacity check
     for b in range(n_blocks):
-        if suffix_max_cap[0][b] < n_students:
+        if suffix_max_cap[0][b] < min_per_block:
             return [], False
 
     layouts: list[list[list[tuple[int, int]]]] = []
@@ -217,7 +226,15 @@ def enumerate_layouts(
             truncated = True
             return
         if idx == len(active):
-            if all(c >= n_students for c in block_cap):
+            sorted_caps = sorted(block_cap)
+            acc = 0
+            cap_ok = True
+            for m_sz in range(1, n_blocks + 1):
+                acc += sorted_caps[m_sz - 1]
+                if acc < subset_caps[m_sz]:
+                    cap_ok = False
+                    break
+            if cap_ok:
                 layout = [
                     sorted((s, sec) for s, sec in block_occ[b].items() if sec > 0)
                     for b in range(n_blocks)
@@ -228,7 +245,7 @@ def enumerate_layouts(
         # Capacity feasibility prune
         rem_cap = suffix_max_cap[idx]
         for b in range(n_blocks):
-            if block_cap[b] + rem_cap[b] < n_students:
+            if block_cap[b] + rem_cap[b] < min_per_block:
                 return
 
         s = active[idx]
@@ -309,9 +326,13 @@ def build_layout_tuples(
 ) -> tuple[
     list[tuple[int, int, int]],  # cls_list: (block_idx, subj_idx, n_sections)
     list[int],  # cls_caps: effective capacity per (b, s) slot
-    list[list[tuple[int, int, tuple[int, ...], tuple[int, ...]]]],  # stu_opts[i]: (pref_cost, merit_cost, cls_indices, subj_indices)
+    list[list[tuple[int, int, tuple[int, ...], tuple[int | None, ...]]]],  # stu_opts[i]: (pref_cost, merit_cost, cls_indices, block_subj_tup)
 ]:
-    """Build class list, effective capacities, and sorted valid block-tuples per student."""
+    """Build class list, effective capacities, and sorted valid block-tuples per student.
+
+    Students with k_i < n_blocks choose (n_blocks - k_i) free/external block(s) (stored as None
+    in block_subj_tup) and k_i distinct in-school subjects in the remaining blocks (stored in c_tup).
+    """
     n_blocks = len(layout)
     cls_list: list[tuple[int, int, int]] = []
     cls_caps: list[int] = []
@@ -324,24 +345,9 @@ def build_layout_tuples(
             cls_caps.append(subject_caps[s] * sec)
             cls_idx[(b, s)] = idx
 
-    # Build raw distinct-subject tuples across blocks 0..B-1
     block_subjs = [[s for s, _ in layout[b]] for b in range(n_blocks)]
-    raw_tuples: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
-
-    def gen_raw(b: int, chosen_c: list[int], chosen_s: list[int], used: set[int]) -> None:
-        if b == n_blocks:
-            raw_tuples.append((tuple(chosen_c), tuple(chosen_s)))
-            return
-        for s in block_subjs[b]:
-            if s in used:
-                continue
-            used.add(s)
-            chosen_c.append(cls_idx[(b, s)])
-            chosen_s.append(s)
-            gen_raw(b + 1, chosen_c, chosen_s, used)
-            chosen_c.pop()
-            chosen_s.pop()
-            used.remove(s)
+    k_list = [student_required_electives(st, n_blocks) for st in students]
+    unique_ks = sorted(set(k_list))
 
     # Check combinatorial size before enumerating full cartesian product (for 4-5 blocks)
     prod_est = 1
@@ -349,34 +355,60 @@ def build_layout_tuples(
         prod_est *= max(1, len(bs))
 
     if prod_est <= 2500:
-        gen_raw(0, [], [], set())
-        stu_opts = []
+        raw_tuples_by_k: dict[int, list[tuple[tuple[int, ...], tuple[int | None, ...], tuple[int, ...]]]] = {}
+        for k_val in unique_ks:
+            rt: list[tuple[tuple[int, ...], tuple[int | None, ...], tuple[int, ...]]] = []
+            for active_blocks in itertools.combinations(range(n_blocks), k_val):
+                slot_subjs: list[int | None] = [None] * n_blocks
+
+                def gen_raw(pos: int, chosen_c: list[int], chosen_s: list[int], used: set[int]) -> None:
+                    if pos == k_val:
+                        rt.append((tuple(chosen_c), tuple(slot_subjs), tuple(chosen_s)))
+                        return
+                    b = active_blocks[pos]
+                    for s in block_subjs[b]:
+                        if s in used:
+                            continue
+                        used.add(s)
+                        chosen_c.append(cls_idx[(b, s)])
+                        chosen_s.append(s)
+                        slot_subjs[b] = s
+                        gen_raw(pos + 1, chosen_c, chosen_s, used)
+                        slot_subjs[b] = None
+                        chosen_c.pop()
+                        chosen_s.pop()
+                        used.remove(s)
+
+                gen_raw(0, [], [], set())
+            raw_tuples_by_k[k_val] = rt
+
+        stu_opts: list[list[tuple[int, int, tuple[int, ...], tuple[int | None, ...]]]] = []
         for i, st in enumerate(students):
             ranks = st["ranks"]
+            k_i = k_list[i]
             mr = merit_ranks[i] if merit_ranks is not None else None
             opts = [
                 (
-                    cost_fn(ranks, s_tup, n_blocks),
-                    sum(mr[s] for s in s_tup) if mr is not None else 0,
+                    cost_fn(ranks, active_s, k_i),
+                    sum(mr[s] for s in active_s) if mr is not None else 0,
                     c_tup,
-                    s_tup,
+                    blk_s_tup,
                 )
-                for c_tup, s_tup in raw_tuples
+                for c_tup, blk_s_tup, active_s in raw_tuples_by_k[k_i]
             ]
             opts.sort(key=lambda x: (x[0], x[1], x[2]))
             if max_tuples_per_student and len(opts) > max_tuples_per_student:
                 opts = opts[:max_tuples_per_student]
             stu_opts.append(opts)
     else:
-        # For large 4-5 block instances, generate per-student best tuples via branch-and-bound / priority pruning
+        # For large 4-5 block instances, generate per-student best tuples via priority pruning
         keep_limit = max_tuples_per_student or 350
         stu_opts = []
         for i, st in enumerate(students):
             ranks = st["ranks"]
+            k_i = k_list[i]
             mr = merit_ranks[i] if merit_ranks is not None else None
-            # Sort each block's subjects by student's rank
             sorted_b = [sorted(block_subjs[b], key=lambda s: ranks[s]) for b in range(n_blocks)]
-            # Keep top 5 subjects per block + any subject with large capacity to ensure feasibility
             cap_sorted_b = [
                 sorted(block_subjs[b], key=lambda s: cls_caps[cls_idx[(b, s)]], reverse=True)
                 for b in range(n_blocks)
@@ -389,32 +421,37 @@ def build_layout_tuples(
                         keep_s.append(s)
                 pruned_b.append(keep_s)
 
-            opts: list[tuple[int, int, tuple[int, ...], tuple[int, ...]]] = []
+            opts = []
+            for active_blocks in itertools.combinations(range(n_blocks), k_i):
+                slot_subjs = [None] * n_blocks
 
-            def gen_stu(b: int, cc: list[int], cs: list[int], used: set[int]) -> None:
-                if b == n_blocks:
-                    s_tup = tuple(cs)
-                    opts.append(
-                        (
-                            cost_fn(ranks, s_tup, n_blocks),
-                            sum(mr[s] for s in s_tup) if mr is not None else 0,
-                            tuple(cc),
-                            s_tup,
+                def gen_stu(pos: int, cc: list[int], cs: list[int], used: set[int]) -> None:
+                    if pos == k_i:
+                        active_s = tuple(cs)
+                        opts.append(
+                            (
+                                cost_fn(ranks, active_s, k_i),
+                                sum(mr[s] for s in active_s) if mr is not None else 0,
+                                tuple(cc),
+                                tuple(slot_subjs),
+                            )
                         )
-                    )
-                    return
-                for s in pruned_b[b]:
-                    if s in used:
-                        continue
-                    used.add(s)
-                    cc.append(cls_idx[(b, s)])
-                    cs.append(s)
-                    gen_stu(b + 1, cc, cs, used)
-                    cc.pop()
-                    cs.pop()
-                    used.remove(s)
+                        return
+                    b = active_blocks[pos]
+                    for s in pruned_b[b]:
+                        if s in used:
+                            continue
+                        used.add(s)
+                        cc.append(cls_idx[(b, s)])
+                        cs.append(s)
+                        slot_subjs[b] = s
+                        gen_stu(pos + 1, cc, cs, used)
+                        slot_subjs[b] = None
+                        cc.pop()
+                        cs.pop()
+                        used.remove(s)
 
-            gen_stu(0, [], [], set())
+                gen_stu(0, [], [], set())
             opts.sort(key=lambda x: (x[0], x[1], x[2]))
             stu_opts.append(opts[:keep_limit])
 
@@ -427,7 +464,7 @@ def build_layout_tuples(
 
 
 def lagrangian_lower_bound(
-    stu_opts: list[list[tuple[int, int, tuple[int, ...], tuple[int, ...]]]],
+    stu_opts: list[list[tuple[int, int, tuple[int, ...], tuple[int | None, ...]]]],
     cls_caps: list[int],
     n_iters: int = 24,
     initial_scale: float = 25_000_000.0,
@@ -435,75 +472,63 @@ def lagrangian_lower_bound(
 ) -> tuple[float, bool]:
     """Compute a fast, tight Lagrangian dual bound for ranking and screening layouts.
 
+    Handles variable-length student tuples (e.g. mixed k_i = 2 and k_i = 3 students).
     Returns (dual_bound, exact_feasible_found).
     Note: when top_k_scan < len(opts), this is an ultra-fast screening score;
     for a strict mathematical lower bound pass top_k_scan=0 (scan all tuples).
     """
-    n_students = len(stu_opts)
     n_classes = len(cls_caps)
     if any(not opts for opts in stu_opts):
         return float("inf"), False
 
-    n_blocks = len(stu_opts[0][0][2])
+    # Partition students by tuple length so k_i=3 and k_i=2 both run in fast unrolled loops
+    opts3: list[list[tuple[int, int, int, int]]] = []
+    opts2: list[list[tuple[int, int, int]]] = []
+    opts_other: list[list[tuple[int, tuple[int, ...]]]] = []
+    for opts in stu_opts:
+        sliced = opts[:top_k_scan] if top_k_scan else opts
+        k_len = len(sliced[0][2])
+        if k_len == 3:
+            opts3.append([(cost, c_tup[0], c_tup[1], c_tup[2]) for cost, _, c_tup, _ in sliced])
+        elif k_len == 2:
+            opts2.append([(cost, c_tup[0], c_tup[1]) for cost, _, c_tup, _ in sliced])
+        else:
+            opts_other.append([(cost, c_tup) for cost, _, c_tup, _ in sliced])
+
     lambdas = [0.0] * n_classes
     best_lb = -1e30
 
-    if n_blocks == 3:
-        fast_opts3 = [
-            [(cost, c_tup[0], c_tup[1], c_tup[2]) for cost, _, c_tup, _ in (opts[:top_k_scan] if top_k_scan else opts)]
-            for opts in stu_opts
-        ]
-        for it in range(n_iters):
-            loads = [0] * n_classes
-            total_min = 0.0
-            lam = lambdas
-            for opts_i in fast_opts3:
-                best_val = 1e30
-                b0 = b1 = b2 = 0
-                for cost, c0, c1, c2 in opts_i:
-                    val = cost + lam[c0] + lam[c1] + lam[c2]
-                    if val < best_val:
-                        best_val = val
-                        b0, b1, b2 = c0, c1, c2
-                total_min += best_val
-                loads[b0] += 1
-                loads[b1] += 1
-                loads[b2] += 1
-
-            dual_val = total_min - sum(lam[c] * cls_caps[c] for c in range(n_classes))
-            if dual_val > best_lb:
-                best_lb = dual_val
-
-            sq_norm = 0
-            feasible = True
-            for c in range(n_classes):
-                g = loads[c] - cls_caps[c]
-                if g > 0:
-                    feasible = False
-                if g != 0 and (g > 0 or lam[c] > 0.0):
-                    sq_norm += g * g
-
-            if feasible:
-                return best_lb, True
-            if sq_norm == 0:
-                break
-
-            step = initial_scale * (0.86 ** it) / sq_norm
-            for c in range(n_classes):
-                g = loads[c] - cls_caps[c]
-                nv = lam[c] + step * g
-                lam[c] = nv if nv > 0.0 else 0.0
-        return best_lb, False
-
-    fast_opts = [
-        [(cost, c_tup) for cost, _, c_tup, _ in (opts[:top_k_scan] if top_k_scan else opts)]
-        for opts in stu_opts
-    ]
     for it in range(n_iters):
         loads = [0] * n_classes
         total_min = 0.0
         lam = lambdas
-        for opts_i in fast_opts:
+
+        for opts_i in opts3:
+            best_val = 1e30
+            b0 = b1 = b2 = 0
+            for cost, c0, c1, c2 in opts_i:
+                val = cost + lam[c0] + lam[c1] + lam[c2]
+                if val < best_val:
+                    best_val = val
+                    b0, b1, b2 = c0, c1, c2
+            total_min += best_val
+            loads[b0] += 1
+            loads[b1] += 1
+            loads[b2] += 1
+
+        for opts_i in opts2:
+            best_val = 1e30
+            b0 = b1 = 0
+            for cost, c0, c1 in opts_i:
+                val = cost + lam[c0] + lam[c1]
+                if val < best_val:
+                    best_val = val
+                    b0, b1 = c0, c1
+            total_min += best_val
+            loads[b0] += 1
+            loads[b1] += 1
+
+        for opts_i in opts_other:
             best_val = 1e30
             best_c: tuple[int, ...] = ()
             for cost, c_tup in opts_i:
@@ -551,7 +576,7 @@ def lagrangian_lower_bound(
 
 
 def solve_lp_cg(
-    stu_opts: list[list[tuple[int, int, tuple[int, ...], tuple[int, ...]]]],
+    stu_opts: list[list[tuple[int, int, tuple[int, ...], tuple[int | None, ...]]]],
     n_students: int,
     cls_caps: list[int],
     forbidden: set[tuple[int, int]],
@@ -617,7 +642,6 @@ def solve_lp_cg(
     while True:
         pi1 = [0.0] * m
         pi2 = [0.0] * m
-        n_blocks_col = len(stu_opts[0][0][2]) if stu_opts and stu_opts[0] else 3
         zero_pivot_streak = 0
         for _ in range(2000):
             pi1 = [0.0] * m
@@ -642,30 +666,25 @@ def solve_lp_cg(
             enter = -1
 
             if not use_merit_tiebreak:
-                if n_blocks_col == 3:
-                    for j in range(m, len(cols_cost1)):
-                        if j in in_basis:
-                            continue
-                        r0, r1, r2, r3 = cols_rows[j]
-                        rc1 = cols_cost1[j] - (pi1[r0] + pi1[r1] + pi1[r2] + pi1[r3])
-                        if rc1 < best_rc1:
-                            best_rc1 = rc1
-                            enter = j
-                            if use_bland:
-                                break
-                else:
-                    for j in range(m, len(cols_cost1)):
-                        if j in in_basis:
-                            continue
+                for j in range(m, len(cols_cost1)):
+                    if j in in_basis:
+                        continue
+                    rj = cols_rows[j]
+                    ln = len(rj)
+                    if ln == 4:
+                        p_sum = pi1[rj[0]] + pi1[rj[1]] + pi1[rj[2]] + pi1[rj[3]]
+                    elif ln == 3:
+                        p_sum = pi1[rj[0]] + pi1[rj[1]] + pi1[rj[2]]
+                    else:
                         p_sum = 0.0
-                        for r_idx in cols_rows[j]:
+                        for r_idx in rj:
                             p_sum += pi1[r_idx]
-                        rc1 = cols_cost1[j] - p_sum
-                        if rc1 < best_rc1:
-                            best_rc1 = rc1
-                            enter = j
-                            if use_bland:
-                                break
+                    rc1 = cols_cost1[j] - p_sum
+                    if rc1 < best_rc1:
+                        best_rc1 = rc1
+                        enter = j
+                        if use_bland:
+                            break
                 if enter == -1:
                     for j in range(n_students, n_students + n_classes):
                         if j in in_basis:
@@ -834,60 +853,55 @@ def fast_conflict_lower_bound(
 ) -> int:
     """Ultra-fast exact lower bound ignoring class capacities (block clashes only).
 
-    Computes sum_i min_{valid block tuple} cost_fn(ranks_i, tuple) in <1ms per layout.
+    Computes sum_i min_{valid block tuple} cost_fn(ranks_i, tuple, k_i) in <1ms per layout.
     """
     n_blocks = len(layout)
     block_subjs = [[s for s, _ in layout[b]] for b in range(n_blocks)]
+    k_list = [student_required_electives(st, n_blocks) for st in students]
+    unique_ks = sorted(set(k_list))
 
-    # Generate distinct-subject tuples once per layout (or greedy top-per-block for huge 5-block layouts)
+    # Generate distinct-subject k-tuples once per layout (or greedy top-per-block for huge 5-block layouts)
     prod_est = 1
     for bs in block_subjs:
         prod_est *= max(1, len(bs))
 
     if prod_est <= 1200:
-        subj_tuples: list[tuple[int, ...]] = []
-        if n_blocks == 3:
-            b0, b1, b2 = block_subjs
-            subj_tuples = [
-                (s0, s1, s2)
-                for s0 in b0
-                for s1 in b1
-                if s1 != s0
-                for s2 in b2
-                if s2 != s0 and s2 != s1
-            ]
-        elif n_blocks == 2:
-            b0, b1 = block_subjs
-            subj_tuples = [(s0, s1) for s0 in b0 for s1 in b1 if s1 != s0]
-        else:
-            def gen_s(b: int, cur: list[int], used: set[int]) -> None:
-                if b == n_blocks:
-                    subj_tuples.append(tuple(cur))
-                    return
-                for s in block_subjs[b]:
-                    if s not in used:
-                        used.add(s)
-                        cur.append(s)
-                        gen_s(b + 1, cur, used)
-                        cur.pop()
-                        used.remove(s)
-            gen_s(0, [], set())
+        subj_tuples_by_k: dict[int, list[tuple[int, ...]]] = {}
+        for k_val in unique_ks:
+            seen_sets: set[tuple[int, ...]] = set()
+            for active_blocks in itertools.combinations(range(n_blocks), k_val):
+                def gen_s(pos: int, cur: list[int], used: set[int]) -> None:
+                    if pos == k_val:
+                        seen_sets.add(tuple(sorted(cur)))
+                        return
+                    b = active_blocks[pos]
+                    for s in block_subjs[b]:
+                        if s not in used:
+                            used.add(s)
+                            cur.append(s)
+                            gen_s(pos + 1, cur, used)
+                            cur.pop()
+                            used.remove(s)
 
-        if not subj_tuples:
-            return 10**18
+                gen_s(0, [], set())
+            subj_tuples_by_k[k_val] = list(seen_sets)
+            if not subj_tuples_by_k[k_val]:
+                return 10**18
 
         total = 0
-        # Fast pre-check: check if student's top-K subjects fit directly
         block_sets = [set(bs) for bs in block_subjs]
-        for st in students:
+        block_combos_by_k = {
+            k_val: list(itertools.combinations(range(n_blocks), k_val)) for k_val in unique_ks
+        }
+
+        for i, st in enumerate(students):
             ranks = st["ranks"]
-            best_c = 10**18
-            # Quick check for zero-miss exact top-K match (common for ~85% of students!)
-            top_k_subjs = [s for s, r in enumerate(ranks) if r <= n_blocks]
-            if len(top_k_subjs) == n_blocks:
-                # Check if any permutation of top_k_subjs maps into blocks 0..K-1
+            k_i = k_list[i]
+            # Quick check for zero-miss exact top-k_i match (common for ~85% of students!)
+            top_k_subjs = [s for s, r in enumerate(ranks) if r <= k_i]
+            if len(top_k_subjs) == k_i:
                 matched = False
-                if n_blocks == 3:
+                if k_i == 3 and n_blocks == 3:
                     a, b, c = top_k_subjs
                     bs0, bs1, bs2 = block_sets
                     matched = (
@@ -895,16 +909,29 @@ def fast_conflict_lower_bound(
                         or (b in bs0 and ((a in bs1 and c in bs2) or (c in bs1 and a in bs2)))
                         or (c in bs0 and ((a in bs1 and b in bs2) or (b in bs1 and a in bs2)))
                     )
-                else:
-                    for perm in itertools.permutations(top_k_subjs):
-                        if all(perm[bi] in block_sets[bi] for bi in range(n_blocks)):
+                elif k_i == 2:
+                    a, b = top_k_subjs
+                    for b0, b1 in block_combos_by_k[2]:
+                        if (a in block_sets[b0] and b in block_sets[b1]) or (
+                            b in block_sets[b0] and a in block_sets[b1]
+                        ):
                             matched = True
                             break
+                else:
+                    for b_comb in block_combos_by_k[k_i]:
+                        for perm in itertools.permutations(top_k_subjs):
+                            if all(perm[pos] in block_sets[b_comb[pos]] for pos in range(k_i)):
+                                matched = True
+                                break
+                        if matched:
+                            break
                 if matched:
-                    total += cost_fn(ranks, tuple(top_k_subjs), n_blocks)
+                    total += cost_fn(ranks, tuple(top_k_subjs), k_i)
                     continue
-            for tup in subj_tuples:
-                c = cost_fn(ranks, tup, n_blocks)
+
+            best_c = 10**18
+            for tup in subj_tuples_by_k[k_i]:
+                c = cost_fn(ranks, tup, k_i)
                 if c < best_c:
                     best_c = c
             total += best_c
@@ -912,27 +939,30 @@ def fast_conflict_lower_bound(
 
     # Fallback for large 4-5 block instances: per-student top-4 per block
     total = 0
-    for st in students:
+    for i, st in enumerate(students):
         ranks = st["ranks"]
+        k_i = k_list[i]
         pruned = [sorted(bs, key=lambda s: ranks[s])[:4] for bs in block_subjs]
         best_c = 10**18
 
-        def rec(b: int, cur: list[int], used: set[int]) -> None:
-            nonlocal best_c
-            if b == n_blocks:
-                c = cost_fn(ranks, tuple(cur), n_blocks)
-                if c < best_c:
-                    best_c = c
-                return
-            for s in pruned[b]:
-                if s not in used:
-                    used.add(s)
-                    cur.append(s)
-                    rec(b + 1, cur, used)
-                    cur.pop()
-                    used.remove(s)
+        for active_blocks in itertools.combinations(range(n_blocks), k_i):
+            def rec(pos: int, cur: list[int], used: set[int]) -> None:
+                nonlocal best_c
+                if pos == k_i:
+                    c = cost_fn(ranks, tuple(cur), k_i)
+                    if c < best_c:
+                        best_c = c
+                    return
+                b = active_blocks[pos]
+                for s in pruned[b]:
+                    if s not in used:
+                        used.add(s)
+                        cur.append(s)
+                        rec(pos + 1, cur, used)
+                        cur.pop()
+                        used.remove(s)
 
-        rec(0, [], set())
+            rec(0, [], set())
         total += best_c
     return total
 
@@ -1007,7 +1037,7 @@ def solve_layout_exact(
 
 def _find_envy_pairs(
     students: list[dict[str, Any]],
-    assign_subjs: list[tuple[int, ...]],
+    assign_subjs: list[tuple[int | None, ...]],
     assign_classes: list[tuple[int, ...]],
     cls_list: list[tuple[int, int, int]],
     cls_caps: list[int],
@@ -1039,29 +1069,35 @@ def _find_envy_pairs(
         subj_to_cls.setdefault(s, []).append((b, c_idx))
 
     def can_schedule_others(other_subjs: list[int], free_blocks: list[int]) -> bool:
-        """Check if len(other_subjs) distinct subjects can be matched 1-to-1 into free_blocks."""
-        if not other_subjs:
+        """Check if len(other_subjs) distinct subjects can be matched into free_blocks (allowing unused free slots)."""
+        m_subjs = len(other_subjs)
+        if m_subjs == 0:
             return True
-        if len(other_subjs) == 1:
-            return other_subjs[0] in block_subj_set[free_blocks[0]]
-        if len(other_subjs) == 2:
+        if m_subjs > len(free_blocks):
+            return False
+        if m_subjs == 1:
+            s0 = other_subjs[0]
+            return any(s0 in block_subj_set[b] for b in free_blocks)
+        if m_subjs == 2 and len(free_blocks) == 2:
             s0, s1 = other_subjs
             b0, b1 = free_blocks
             return (s0 in block_subj_set[b0] and s1 in block_subj_set[b1]) or (
                 s0 in block_subj_set[b1] and s1 in block_subj_set[b0]
             )
-        # General small backtracking for B <= 5
-        for perm in itertools.permutations(free_blocks):
-            if all(other_subjs[k] in block_subj_set[perm[k]] for k in range(len(other_subjs))):
+        # General small backtracking for B <= 5 with optional free/external slots
+        for perm in itertools.permutations(free_blocks, m_subjs):
+            if all(other_subjs[k] in block_subj_set[perm[k]] for k in range(m_subjs)):
                 return True
         return False
 
     envy_cases: list[dict[str, Any]] = []
     for i, st in enumerate(students):
         ranks = st["ranks"]
-        cur_subjs = assign_subjs[i]
-        cur_set = set(cur_subjs)
-        worst_assigned_rank = max(ranks[s] for s in cur_subjs)
+        cur_active = [s for s in assign_subjs[i] if s is not None]
+        if not cur_active:
+            continue
+        cur_set = set(cur_active)
+        worst_assigned_rank = max(ranks[s] for s in cur_active)
 
         for s, bc_list in subj_to_cls.items():
             if s in cur_set:
@@ -1081,10 +1117,10 @@ def _find_envy_pairs(
                 # Verify a block-feasible swap exists: drop some s_out with ranks[s_out] > r_s
                 other_blocks = [ob for ob in range(n_blocks) if ob != b]
                 can_swap = False
-                for drop_pos, s_out in enumerate(cur_subjs):
+                for drop_pos, s_out in enumerate(cur_active):
                     if ranks[s_out] <= r_s:
                         continue
-                    others = [cur_subjs[k] for k in range(n_blocks) if k != drop_pos]
+                    others = [cur_active[k] for k in range(len(cur_active)) if k != drop_pos]
                     if can_schedule_others(others, other_blocks):
                         can_swap = True
                         break
@@ -1325,7 +1361,7 @@ def package_scenario_result(
     students: list[dict[str, Any]],
     layout: list[list[tuple[int, int]]],
     assign: dict[int, int],
-    stu_opts: list[list[tuple[int, int, tuple[int, ...], tuple[int, ...]]]],
+    stu_opts: list[list[tuple[int, int, tuple[int, ...], tuple[int | None, ...]]]],
     cls_list: list[tuple[int, int, int]],
     cls_caps: list[int],
     merit_ranks: list[list[int]] | None,
@@ -1354,45 +1390,90 @@ def package_scenario_result(
 
     class_rosters: dict[int, list[tuple[int, int]]] = {c_idx: [] for c_idx in range(len(cls_list))}
     rank_counts: dict[str, int] = {str(r): 0 for r in range(1, n_subj + 1)}
+    block_external_counts: dict[str, int] = {bn: 0 for bn in block_names}
     full_topk_students = 0
     near_topk_students = 0
     total_rank_sum = 0
+    total_seats = 0
+    topk_seats = 0
+    reduced_load_students = 0
+    extra_elective_students = 0
     student_rows: list[dict[str, Any]] = []
     tail_cases: list[dict[str, Any]] = []
 
     for i, st in enumerate(students):
         c_tup = assign_classes[i]
-        s_tup = assign_subjs[i]
+        block_subj_tup = assign_subjs[i]
         ranks = st["ranks"]
-        r_list = [ranks[s] for s in s_tup]
-        for c_idx, r_val in zip(c_tup, r_list):
-            class_rosters[c_idx].append((i, r_val))
-            rank_counts[str(r_val)] = rank_counts.get(str(r_val), 0) + 1
+        k_i = student_required_electives(st, n_blocks)
+        total_seats += k_i
+
+        ext_3rd = list(st.get("external_3rd") or [])
+        ext_4th = list(st.get("external_4th") or [])
+        if k_i < n_blocks or ext_3rd:
+            reduced_load_students += 1
+        if ext_4th:
+            extra_elective_students += 1
+
+        ext_parts = [f"{s} (3rd)" for s in ext_3rd] + [f"{s} (4th)" for s in ext_4th]
+        if not ext_parts and k_i < n_blocks:
+            ext_parts.append(f"External ({n_blocks - k_i} slot)")
+        external_label = ", ".join(ext_parts)
+
+        r_list: list[int] = []
+        block_assignments: list[dict[str, Any]] = []
+        c_pos = 0
+        ext_pos = 0
+        for b_idx, s_idx in enumerate(block_subj_tup):
+            b_name = block_names[b_idx]
+            if s_idx is not None:
+                c_idx = c_tup[c_pos]
+                c_pos += 1
+                r_val = ranks[s_idx]
+                r_list.append(r_val)
+                class_rosters[c_idx].append((i, r_val))
+                rank_counts[str(r_val)] = rank_counts.get(str(r_val), 0) + 1
+                subj_name = subjects[s_idx]
+                m_rank = merit_ranks[i][s_idx] if (merit_active and merit_ranks is not None) else None
+                m_raw = merit_raw.get(st["id_str"], {}).get(subj_name) if (merit_active and merit_raw) else None
+                block_assignments.append(
+                    {
+                        "block": b_name,
+                        "subject": subj_name,
+                        "rank": r_val,
+                        "rank_ordinal": rank_ordinal(r_val),
+                        "merit_rank": m_rank,
+                        "merit_raw": m_raw,
+                        "is_external": False,
+                    }
+                )
+            else:
+                block_external_counts[b_name] += 1
+                ext_subj = ext_3rd[ext_pos] if ext_pos < len(ext_3rd) else "External"
+                ext_pos += 1
+                disp_subj = f"{ext_subj} (External)" if ext_subj != "External" else "External"
+                block_assignments.append(
+                    {
+                        "block": b_name,
+                        "subject": disp_subj,
+                        "rank": None,
+                        "rank_ordinal": "3rd (Ext)",
+                        "merit_rank": None,
+                        "merit_raw": None,
+                        "is_external": True,
+                        "external_subject": ext_subj,
+                    }
+                )
 
         sorted_rs = sorted(r_list)
-        topk_hits = sum(1 for r in sorted_rs if r <= n_blocks)
-        if topk_hits == n_blocks:
+        topk_hits = sum(1 for r in sorted_rs if r <= k_i)
+        topk_seats += topk_hits
+        if topk_hits == k_i:
             full_topk_students += 1
-        if topk_hits >= max(1, n_blocks - 1):
+        if topk_hits >= max(1, k_i - 1):
             near_topk_students += 1
         rsum = sum(sorted_rs)
         total_rank_sum += rsum
-
-        block_assignments = []
-        for b_idx, s_idx in enumerate(s_tup):
-            subj_name = subjects[s_idx]
-            m_rank = merit_ranks[i][s_idx] if (merit_active and merit_ranks is not None) else None
-            m_raw = merit_raw.get(st["id_str"], {}).get(subj_name) if (merit_active and merit_raw) else None
-            block_assignments.append(
-                {
-                    "block": block_names[b_idx],
-                    "subject": subj_name,
-                    "rank": ranks[s_idx],
-                    "rank_ordinal": rank_ordinal(ranks[s_idx]),
-                    "merit_rank": m_rank,
-                    "merit_raw": m_raw,
-                }
-            )
 
         row_obj = {
             "class": st["class"],
@@ -1401,16 +1482,20 @@ def package_scenario_result(
             "id_str": st["id_str"],
             "name": st["name"],
             "chi_name": st["chi_name"],
+            "required_electives": k_i,
+            "external_3rd": ext_3rd,
+            "external_4th": ext_4th,
+            "external_elective": external_label,
             "assignments": block_assignments,
             "assigned_ranks_str": " / ".join(rank_ordinal(r) for r in sorted_rs),
             "topk_hits": topk_hits,
             "rank_sum": rsum,
-            "max_rank": max(sorted_rs),
+            "max_rank": max(sorted_rs) if sorted_rs else 0,
             "all_ranks": [rank_ordinal(r) for r in ranks],
         }
         student_rows.append(row_obj)
 
-        if max(sorted_rs) >= n_blocks + 2:
+        if any(r >= k_i + 2 for r in sorted_rs):
             tail_cases.append(row_obj)
 
     # Build per-block summaries, per-subject cutoffs, and roster lists (splitting multi-section slots evenly)
@@ -1515,8 +1600,8 @@ def package_scenario_result(
                 if s_idx in assign_subjs[stu_i] and merit_ranks[stu_i][s_idx] == cutoff_r:
                     cutoff_raw_val = merit_raw.get(students[stu_i]["id_str"], {}).get(s_name)
                     break
-        # Count oversubscribed top-K demand
-        topk_dem = sum(1 for st in students if st["ranks"][s_idx] <= n_blocks)
+        # Count oversubscribed top-k_i demand
+        topk_dem = sum(1 for st in students if st["ranks"][s_idx] <= student_required_electives(st, n_blocks))
         subject_cutoffs.append(
             {
                 "subject": s_name,
@@ -1530,8 +1615,6 @@ def package_scenario_result(
             }
         )
 
-    total_seats = n_blocks * n_students
-    topk_seats = sum(rank_counts.get(str(r), 0) for r in range(1, n_blocks + 1))
     rank_k1 = rank_counts.get(str(n_blocks + 1), 0)
     rank_k2 = rank_counts.get(str(n_blocks + 2), 0)
     rank_k3_plus = sum(rank_counts.get(str(r), 0) for r in range(n_blocks + 3, n_subj + 1))
@@ -1562,6 +1645,10 @@ def package_scenario_result(
         "n_students": n_students,
         "n_classes": total_sections,
         "total_seats": total_seats,
+        "reduced_load_students": reduced_load_students,
+        "extra_elective_students": extra_elective_students,
+        "has_external_electives": reduced_load_students > 0 or extra_elective_students > 0,
+        "block_external_counts": block_external_counts,
         "exact_opt": exact_opt,
         "bb_nodes": bb_nodes,
         "solve_seconds": round(solve_seconds, 2),
@@ -1660,7 +1747,16 @@ def solve_scenarios(
         raise ValueError(f"Unsupported allocation_mode: {allocation_mode}")
 
     include_option_b = bool(config.get("include_option_b", True))
+    exhaustive = bool(config.get("exhaustive", False))
     time_budget = float(config.get("time_budget_seconds", 25.0))
+
+    k_list = [student_required_electives(st, n_blocks) for st in students]
+    needed_seats = sum(k_list)
+    min_active_subjs = max(k_list) if k_list else n_blocks
+    min_subset_caps = [
+        sum(max(0, k_i - (n_blocks - m_sz)) for k_i in k_list) for m_sz in range(n_blocks + 1)
+    ]
+    min_per_block = min_subset_caps[1] if len(min_subset_caps) > 1 else n_students
 
     # Normalize per-subject settings
     cfg_by_subj = {item["subject"]: item for item in config.get("subjects_config", [])}
@@ -1703,7 +1799,7 @@ def solve_scenarios(
         )
 
     varying_indices = [idx for idx, sp in enumerate(norm_specs) if sp["min_classes"] < sp["max_classes"]]
-    demand_scores = [sum(1 for st in students if st["ranks"][s] <= n_blocks) for s in range(n_subj)]
+    demand_scores = [sum(1 for i, st in enumerate(students) if st["ranks"][s] <= k_list[i]) for s in range(n_subj)]
     subject_caps = [sp["cap"] for sp in norm_specs]
 
     order_ranks = order_data.get("order_ranks") if order_data and order_data.get("active") else None
@@ -1727,18 +1823,17 @@ def solve_scenarios(
             slug_prefix = "plan"
 
         total_seats_offered = sum(counts_tuple[i] * subject_caps[i] for i in range(n_subj))
-        needed_seats = n_students * n_blocks
         active_subjs = sum(1 for c in counts_tuple if c > 0)
 
-        if active_subjs < n_blocks:
+        if active_subjs < min_active_subjs:
             infeasible_notes.append(
-                f"{var_tag}: only {active_subjs} subjects offered, fewer than {n_blocks} blocks required per student."
+                f"{var_tag}: only {active_subjs} subjects offered, fewer than {min_active_subjs} electives required per student."
             )
             continue
         if total_seats_offered < needed_seats:
             infeasible_notes.append(
                 f"{var_tag}: total seat capacity ({total_seats_offered}) is below required student-elective seats "
-                f"({n_students} × {n_blocks} = {needed_seats}). Increase class counts or max class size."
+                f"({needed_seats}). Increase class counts or max class size."
             )
             continue
 
@@ -1757,12 +1852,14 @@ def solve_scenarios(
             n_students=n_students,
             subject_specs=specs_for_run,
             demand_scores=demand_scores,
-            max_layouts=1200,
+            max_layouts=5000 if exhaustive else 1200,
+            min_subset_caps=min_subset_caps,
+            min_active_subjs=min_active_subjs,
         )
         if not layouts:
             infeasible_notes.append(
-                f"{var_tag}: no valid block layout can place at least {n_students} seats in every block "
-                f"under the chosen block rules and caps."
+                f"{var_tag}: no valid block layout can place at least {min_per_block} seats in every block "
+                f"and {needed_seats} total seats under the chosen block rules and caps."
             )
             continue
 
@@ -1781,9 +1878,9 @@ def solve_scenarios(
                 ]
                 conflict_ranked.sort(key=lambda x: x[0])
 
-                # Stage 2: Fast capacity-aware Lagrangian screening across up to 320 layouts
-                # (captures both block clashes AND class-capacity bottlenecks)
-                stage2_pool = conflict_ranked[: min(320, len(conflict_ranked))]
+                # Stage 2: Capacity-aware Lagrangian screening
+                # (all enumerated layouts when exhaustive=True; up to 320 otherwise)
+                stage2_pool = conflict_ranked if exhaustive else conflict_ranked[: min(320, len(conflict_ranked))]
                 lag_scale = 120_000_000.0 if opt_code == "B" else 80_000_000.0
                 screened: list[tuple[int, float, int]] = []
                 for clb, l_idx in stage2_pool:
@@ -1817,8 +1914,13 @@ def solve_scenarios(
                         if matched_prev:
                             warm_cands.append(sc_by_idx.get(l_idx, (0, 0.0, l_idx)))
 
-                by_lag = sorted(screened, key=lambda x: x[1])[:14]
-                by_conflict = screened[:8]
+                if exhaustive:
+                    by_lag = sorted(screened, key=lambda x: x[1])
+                    by_conflict = screened
+                else:
+                    by_lag = sorted(screened, key=lambda x: x[1])[:14]
+                    by_conflict = screened[:8]
+
                 ordered_cands: list[tuple[int, float, int]] = []
                 seen_lidx: set[int] = set()
                 for item in warm_cands:
@@ -1833,20 +1935,42 @@ def solve_scenarios(
                         seen_lidx.add(by_conflict[pair_idx][2])
                         ordered_cands.append(by_conflict[pair_idx])
 
-                # Stage 3: Exact CG Revised Simplex + Branch-and-Bound MILP on top candidates
+                # Stage 3: Exact CG Revised Simplex + Branch-and-Bound MILP
                 best_pref = 10**18
                 best_exact_pack = None
                 exact_checked = 0
+                pruned_by_lb = 0
                 stale_streak = 0
-                proven_global = not truncated and len(layouts) <= len(ordered_cands)
+                all_exact_closed = True
+                bb_node_limit = 80 if exhaustive else 18
                 per_opt_deadline = t_opt + max(4.5, time_budget / max(1, combo_count * len(option_specs)))
 
                 for clb, lb, l_idx in ordered_cands:
-                    if exact_checked >= 10 and best_exact_pack is not None:
-                        if stale_streak >= 6 or time.time() > per_opt_deadline:
-                            break
+                    if not exhaustive:
+                        if exact_checked >= 10 and best_exact_pack is not None:
+                            if stale_streak >= 6 or time.time() > per_opt_deadline:
+                                all_exact_closed = False
+                                break
+
+                    # Mathematical exact lower-bound prune via conflict bound
+                    if best_pref < 10**18 and clb >= best_pref:
+                        pruned_by_lb += 1
+                        continue
 
                     layout = layouts[l_idx]
+                    prebuilt = None
+                    if exhaustive and best_pref < 10**18:
+                        # Strict mathematical Lagrangian lower bound across ALL tuples before MILP
+                        prebuilt = build_layout_tuples(
+                            students, layout, subject_caps, cost_fn, merit_ranks=None, max_tuples_per_student=None
+                        )
+                        strict_lb, _ = lagrangian_lower_bound(
+                            prebuilt[2], prebuilt[1], n_iters=24, initial_scale=lag_scale, top_k_scan=0
+                        )
+                        if math.ceil(strict_lb - 1e-6) >= best_pref:
+                            pruned_by_lb += 1
+                            continue
+
                     exact_checked += 1
                     obj_pair, assign, stu_opts, cls_list, cls_caps, nodes = solve_layout_exact(
                         students=students,
@@ -1856,14 +1980,23 @@ def solve_scenarios(
                         merit_ranks=None,
                         use_merit_tiebreak=False,
                         upper_bound=(best_pref, 10**18) if best_pref < 10**18 else None,
-                        max_nodes=18,
+                        max_nodes=bb_node_limit,
+                        prebuilt=prebuilt,
                     )
+                    if nodes >= bb_node_limit:
+                        all_exact_closed = False
                     if assign is not None and obj_pair[0] < best_pref:
                         best_pref = obj_pair[0]
                         best_exact_pack = (layout, assign, stu_opts, cls_list, cls_caps, nodes, obj_pair[0])
                         stale_streak = 0
                     else:
                         stale_streak += 1
+
+                proven_global = (
+                    not truncated
+                    and all_exact_closed
+                    and (exhaustive or len(layouts) <= len(ordered_cands))
+                )
 
                 if best_exact_pack is None:
                     infeasible_notes.append(f"{var_tag} {opt_title}: no feasible integer assignment found.")
@@ -1884,7 +2017,7 @@ def solve_scenarios(
                         cost_fn=cost_fn,
                         merit_ranks=merit_mat,
                         use_merit_tiebreak=True,
-                        max_nodes=8,
+                        max_nodes=24 if exhaustive else 8,
                     )
                     if tie_assign is not None and tie_pair[0] <= win_pref:
                         win_assign = tie_assign
@@ -1897,11 +2030,15 @@ def solve_scenarios(
                 full_label = (
                     f"{var_tag} ({opt_title})" if varying_indices else opt_title
                 )
-                opt_note = (
-                    "Exact global optimum (Lagrangian screen + MILP Branch-and-Bound)"
-                    if proven_global
-                    else f"Exact MILP on top {exact_checked} of {len(layouts)} layouts"
-                )
+                if proven_global and exhaustive:
+                    opt_note = (
+                        f"Certified global optimum (exhaustive exact proof across all {len(layouts)} layouts: "
+                        f"{exact_checked} MILP, {pruned_by_lb} pruned by exact LB)"
+                    )
+                elif proven_global:
+                    opt_note = "Exact global optimum (Lagrangian screen + MILP Branch-and-Bound)"
+                else:
+                    opt_note = f"Exact MILP on top {exact_checked} of {len(layouts)} layouts"
                 if merit_active:
                     opt_note += " with per-subject allocation-order tie-break"
 
@@ -1937,7 +2074,7 @@ def solve_scenarios(
             t_m2 = time.time()
             best_key = (10**9, 10**18, 10**18)  # (envy_count, pref_cost, merit_cost)
             best_m2_pack = None
-            eval_limit = min(len(layouts), 48)
+            eval_limit = len(layouts) if exhaustive else min(len(layouts), 48)
             m2_deadline = t_m2 + max(5.0, time_budget / max(1, combo_count))
 
             # Fast pre-ranking by block-conflict lower bound (<0.2s)
@@ -1950,7 +2087,7 @@ def solve_scenarios(
 
             evaluated = 0
             for l_idx in cand_indices:
-                if evaluated >= 25 and time.time() > m2_deadline and best_m2_pack is not None:
+                if not exhaustive and evaluated >= 25 and time.time() > m2_deadline and best_m2_pack is not None:
                     break
                 layout = layouts[l_idx]
                 evaluated += 1

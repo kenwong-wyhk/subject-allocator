@@ -144,7 +144,7 @@ def _student_table_rows(scenario: dict[str, Any], subjects: list[str]) -> tuple[
         header.extend([f"{bn}_Subject", f"{bn}_Rank"])
         if merit_active:
             header.append(f"{bn}_Order")
-    header.extend(["Assigned_Ranks", f"Top{k}_Hits", "Rank_Sum", *subjects])
+    header.extend(["External_Elective", "Assigned_Ranks", f"Top{k}_Hits", "Rank_Sum", *subjects])
 
     rows: list[list[Any]] = []
     for st in scenario["students"]:
@@ -153,7 +153,7 @@ def _student_table_rows(scenario: dict[str, Any], subjects: list[str]) -> tuple[
             r.extend([asgn["subject"], asgn["rank_ordinal"]])
             if merit_active:
                 r.append(_format_order_val(asgn.get("merit_rank"), asgn.get("merit_raw"), val_type))
-        r.extend([st["assigned_ranks_str"], st["topk_hits"], st["rank_sum"], *st["all_ranks"]])
+        r.extend([st.get("external_elective", ""), st["assigned_ranks_str"], st["topk_hits"], st["rank_sum"], *st["all_ranks"]])
         rows.append(r)
     return header, rows
 
@@ -213,42 +213,62 @@ def _build_summary_rows(
         ["Allocation Mode", mode_label, f"Solved in {scenario['solve_seconds']}s ({scenario['layouts_evaluated']} layouts screened)"],
         ["Students Allocated", scenario["n_students"], cls_breakdown],
         ["Offered Classes", scenario["n_classes"], f"Blocks: {', '.join(scenario['block_names'])}"],
-        [
-            f"Full Top-{k} Students",
-            f"{scenario['full_topk_students']} / {scenario['n_students']}",
-            f"{scenario['full_topk_pct']}% receive all {k} electives from their top {k}",
-        ],
-        [
-            f"Students with >= {max(1, k - 1)} Top-{k}",
-            f"{scenario['near_topk_students']} / {scenario['n_students']}",
-            f"{scenario['near_topk_pct']}% receive at least {max(1, k - 1)} top-{k} choices",
-        ],
-        [
-            f"Top-{k} Seats Granted",
-            f"{scenario['topk_seats']} / {scenario['total_seats']}",
-            f"{scenario['topk_seats_pct']}% of {scenario['total_seats']} total elective seats",
-        ],
-        [f"1st..{k}th Choice Seats", topk_parts, "By student preference rank"],
-        [
-            f"{k + 1}th / {k + 2}th / {k + 3}th+ Choice Seats",
-            f"{scenario['rank_k1_seats']} / {scenario['rank_k2_seats']} / {scenario['rank_k3_plus_seats']}",
-            "Non-top-K elective placements",
-        ],
-        ["Total Rank Sum (Mean Rank)", scenario["total_rank_sum"], f"Mean rank = {scenario['mean_rank']}"],
-        [
-            "Justified Envy Count",
-            scenario["justified_envy_count"],
-            "Audited across all block-feasible subject swaps" if merit_active else "Allocation order not provided (mock mode)",
-        ],
-        [],
-        ["Block Timetable & Class Sizes"],
-        ["Block", "Subject", "Enrolled", "Cap", "Utilization", "Cut-off Order"],
     ]
-    header_rows = {1, 3, 17}
-    bold_rows = {16}
+    if scenario.get("has_external_electives"):
+        rows.append(
+            [
+                "External Electives",
+                f"{scenario.get('reduced_load_students', 0)} reduced-load / {scenario.get('extra_elective_students', 0)} 4th-elective",
+                f"{scenario['total_seats']} total in-school elective seats required",
+            ]
+        )
 
+    rows.extend(
+        [
+            [
+                f"Full Top-{k} Students",
+                f"{scenario['full_topk_students']} / {scenario['n_students']}",
+                f"{scenario['full_topk_pct']}% receive all required in-school electives from their top choices",
+            ],
+            [
+                f"Students with >= {max(1, k - 1)} Top-{k}",
+                f"{scenario['near_topk_students']} / {scenario['n_students']}",
+                f"{scenario['near_topk_pct']}% receive at least {max(1, k - 1)} top choices",
+            ],
+            [
+                f"Top-{k} Seats Granted",
+                f"{scenario['topk_seats']} / {scenario['total_seats']}",
+                f"{scenario['topk_seats_pct']}% of {scenario['total_seats']} total in-school elective seats",
+            ],
+            [f"1st..{k}th Choice Seats", topk_parts, "By student preference rank"],
+            [
+                f"{k + 1}th / {k + 2}th / {k + 3}th+ Choice Seats",
+                f"{scenario['rank_k1_seats']} / {scenario['rank_k2_seats']} / {scenario['rank_k3_plus_seats']}",
+                "Non-top-K elective placements",
+            ],
+            ["Total Rank Sum (Mean Rank)", scenario["total_rank_sum"], f"Mean rank = {scenario['mean_rank']}"],
+            [
+                "Justified Envy Count",
+                scenario["justified_envy_count"],
+                "Audited across all block-feasible subject swaps" if merit_active else "Allocation order not provided (mock mode)",
+            ],
+            [],
+        ]
+    )
+
+    header_rows = {1, 3}
+    bold_rows: set[int] = set()
+    bold_rows.add(len(rows) + 1)
+    rows.append(["Block Timetable & Class Sizes"])
+    header_rows.add(len(rows) + 1)
+    rows.append(["Block", "Subject", "Enrolled", "Cap", "Utilization / Breakdown", "Cut-off Order"])
+
+    block_ext_counts = scenario.get("block_external_counts") or {}
     for bn in scenario["block_names"]:
-        for entry in scenario["blocks"].get(bn, []):
+        entries = scenario["blocks"].get(bn, [])
+        block_in_school = sum(e["enrolled"] for e in entries)
+        block_ext = int(block_ext_counts.get(bn, 0))
+        for entry in entries:
             cutoff_str = (
                 _format_order_val(entry.get("cutoff_rank"), entry.get("cutoff_raw"), val_type)
                 if merit_active
@@ -262,6 +282,18 @@ def _build_summary_rows(
                     entry["cap"],
                     f"{entry['utilization_pct']}%",
                     cutoff_str,
+                ]
+            )
+        if scenario.get("has_external_electives"):
+            bold_rows.add(len(rows) + 1)
+            rows.append(
+                [
+                    bn,
+                    "External / Free",
+                    block_ext,
+                    "-",
+                    f"{block_in_school} in-school · {block_ext} external",
+                    "",
                 ]
             )
 

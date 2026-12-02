@@ -15,6 +15,7 @@ from typing import Any
 from .parsers import parse_allocation_order, parse_student_choices, rank_ordinal
 
 SAMPLE_SUBJECTS = ["Phy", "Chem", "Bio", "Econ", "BAFS", "Geog", "Hist", "C.Hist", "ICT", "VA"]
+SAMPLE_EXTERNAL_SUBJECTS = ["Music", "ERS", "PE"]
 SAMPLE_CLASSES = ["3A", "3B", "3C", "3D"]
 
 SURNAMES_EN = [
@@ -67,7 +68,7 @@ def generate_sample_csvs(seed: int = 2627, students_per_class: int = 30) -> tupl
 
     choices_buf = io.StringIO()
     cw = csv.writer(choices_buf)
-    cw.writerow(["Class", "#", "ID", "Name", "姓名", *SAMPLE_SUBJECTS])
+    cw.writerow(["Class", "#", "ID", "Name", "姓名", *SAMPLE_SUBJECTS, *SAMPLE_EXTERNAL_SUBJECTS])
 
     order_buf = io.StringIO()
     ow = csv.writer(order_buf)
@@ -89,7 +90,23 @@ def generate_sample_csvs(seed: int = 2627, students_per_class: int = 30) -> tupl
             for rank_pos, (_, s_idx) in enumerate(scored, start=1):
                 ranks[s_idx] = rank_pos
 
-            cw.writerow([cls_name, num, stu_id, eng_name, chi_name, *[rank_ordinal(r) for r in ranks]])
+            # Assign a realistic small subset of external 3rd-elective and 4th-elective students
+            ext_cells = ["", "", ""]  # Music, ERS, PE
+            rem = stu_counter % 40
+            if rem == 3:
+                ext_cells[1] = "Yes, ERS as a 3rd elective"
+            elif rem == 15:
+                ext_cells[0] = "Yes, Music as a 3rd elective"
+            elif rem == 29:
+                ext_cells[2] = "Yes, PE as a 3rd elective"
+            elif rem == 7:
+                ext_cells[0] = "Yes, Music as a 4th elective"
+            elif rem == 21:
+                ext_cells[1] = "Yes, ERS as a 4th elective"
+            elif rem == 35:
+                ext_cells[2] = "Yes, PE as a 4th elective"
+
+            cw.writerow([cls_name, num, stu_id, eng_name, chi_name, *[rank_ordinal(r) for r in ranks], *ext_cells])
 
             # Synthetic marks (45..98) correlated slightly with preference affinity
             base_ability = rng.gauss(72.0, 10.5)

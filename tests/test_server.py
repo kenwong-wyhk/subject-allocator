@@ -48,6 +48,7 @@ class TestHttpServer(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("text/html", ctype)
         self.assertIn(b"Subject Allocator", body)
+        self.assertIn(b"exhaustiveProofCheck", body)
 
         status, css, ctype = self._get("/css/app.css")
         self.assertEqual(status, 200)
@@ -148,6 +149,8 @@ class TestHttpServer(unittest.TestCase):
         self.assertEqual(status, 200)
         data = json.loads(body)
         self.assertEqual(data["cohort"]["total_students"], 120)
+        self.assertGreater(data["cohort"]["reduced_load_students"], 0)
+        self.assertGreater(data["cohort"]["extra_elective_students"], 0)
         self.assertTrue(data["order"]["active"])
 
 

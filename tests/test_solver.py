@@ -63,6 +63,9 @@ class TestSolver(unittest.TestCase):
         sample = load_sample_cohort(include_order=True)
         cohort = sample["cohort"]
         order = sample["order"]
+        # Sample cohort has both k_i = 2 (external 3rd) and k_i = 3 students
+        self.assertGreater(cohort["reduced_load_students"], 0)
+        self.assertGreater(cohort["extra_elective_students"], 0)
         cfg = {
             "block_names": ["X1", "X2", "X3"],
             "allocation_mode": "strict_merit",
@@ -73,14 +76,55 @@ class TestSolver(unittest.TestCase):
         for sc in res["scenarios"]:
             self.assertEqual(sc["justified_envy_count"], 0)
             self.assertEqual(len(sc["students"]), cohort["total_students"])
-            # Verify no duplicate subjects per student and no class over capacity
+            self.assertEqual(sc["total_seats"], cohort["required_in_school_seats"])
+            # Verify no duplicate subjects per student, exact in-school count, and no class over capacity
             for st in sc["students"]:
-                subjs = [a["subject"] for a in st["assignments"]]
-                self.assertEqual(len(set(subjs)), 3)
+                in_school = [a["subject"] for a in st["assignments"] if not a["is_external"]]
+                ext_slots = [a for a in st["assignments"] if a["is_external"]]
+                self.assertEqual(len(set(in_school)), st["required_electives"])
+                self.assertEqual(len(in_school) + len(ext_slots), 3)
             for bn, entries in sc["blocks"].items():
-                self.assertEqual(sum(e["enrolled"] for e in entries), cohort["total_students"])
+                ext_cnt = sc["block_external_counts"][bn]
+                self.assertEqual(sum(e["enrolled"] for e in entries) + ext_cnt, cohort["total_students"])
                 for e in entries:
                     self.assertLessEqual(e["enrolled"], e["cap"])
+
+    def test_exhaustive_global_proof_option(self) -> None:
+        # Small cohort with mixed k_i = 2 and k_i = 3 students; verify exhaustive=True certifies global optimum
+        csv_bytes = (
+            "Class,#,ID,Name,姓名,Phy,Chem,Bio,Econ,BAFS,Music\n"
+            '3A,1,1,Stu1,甲,1st,2nd,3rd,4th,5th,\n'
+            '3A,2,2,Stu2,乙,1st,2nd,3rd,4th,5th,\n'
+            '3A,3,3,Stu3,丙,2nd,1st,3rd,4th,5th,"Yes, Music as a 3rd elective"\n'
+            '3A,4,4,Stu4,丁,3rd,2nd,1st,4th,5th,\n'
+            '3A,5,5,Stu5,戊,4th,3rd,1st,2nd,5th,\n'
+            '3A,6,6,Stu6,己,5th,4th,2nd,1st,3rd,"Yes, Music as a 4th elective"\n'
+        ).encode("utf-8")
+        cohort = parse_student_choices(csv_bytes, "small_ext.csv")
+        cfg = {
+            "block_names": ["X1", "X2", "X3"],
+            "allocation_mode": "cohort_satisfaction",
+            "include_option_b": False,
+            "exhaustive": True,
+            "subjects_config": [
+                {"subject": "Phy", "min_classes": 2, "max_classes": 2, "max_class_size": 4, "block_rule": "spread", "allowed_blocks": [0, 1, 2]},
+                {"subject": "Chem", "min_classes": 1, "max_classes": 1, "max_class_size": 4, "block_rule": "spread", "allowed_blocks": [0, 1, 2]},
+                {"subject": "Bio", "min_classes": 1, "max_classes": 1, "max_class_size": 4, "block_rule": "spread", "allowed_blocks": [0, 1, 2]},
+                {"subject": "Econ", "min_classes": 1, "max_classes": 1, "max_class_size": 4, "block_rule": "spread", "allowed_blocks": [0, 1, 2]},
+                {"subject": "BAFS", "min_classes": 1, "max_classes": 1, "max_class_size": 4, "block_rule": "spread", "allowed_blocks": [0, 1, 2]},
+            ],
+        }
+        res = solve_scenarios(cohort["students"], cohort["subjects"], cfg)
+        sc = res["scenarios"][0]
+        self.assertIn("Certified global optimum", sc["optimality_note"])
+        self.assertEqual(sc["total_seats"], 17)
+        stu3 = next(s for s in sc["students"] if s["id_str"] == "3")
+        self.assertEqual(stu3["required_electives"], 2)
+        self.assertEqual(stu3["external_elective"], "Music (3rd)")
+        ext_blocks = [a for a in stu3["assignments"] if a["is_external"]]
+        self.assertEqual(len(ext_blocks), 1)
+        self.assertEqual(ext_blocks[0]["subject"], "Music (External)")
+        self.assertEqual(ext_blocks[0]["rank_ordinal"], "3rd (Ext)")
 
     def test_four_blocks_and_any_block_rule(self) -> None:
         sample = load_sample_cohort(include_order=False)
@@ -116,7 +160,9 @@ class TestSolver(unittest.TestCase):
         self.assertEqual(sc["n_blocks"], 4)
         self.assertEqual(sc["n_students"], 40)
         for st in sc["students"]:
-            self.assertEqual(len({a["subject"] for a in st["assignments"]}), 4)
+            in_school = [a["subject"] for a in st["assignments"] if not a["is_external"]]
+            self.assertEqual(len(set(in_school)), st["required_electives"])
+            self.assertEqual(len(st["assignments"]), 4)
 
     def test_infeasible_capacity_raises_clear_error(self) -> None:
         sample = load_sample_cohort(include_order=False)
@@ -136,6 +182,11 @@ class TestSolver(unittest.TestCase):
     @unittest.skipUnless(FORM_A_PATH.is_file(), "Real Form A .numbers file not present on this machine")
     def test_exact_reproduction_form_a_numbers(self) -> None:
         parsed = parse_student_choices(FORM_A_PATH.read_bytes(), FORM_A_PATH.name)
+        self.assertEqual(parsed["total_students"], 142)
+        self.assertEqual(parsed["reduced_load_students"], 8)
+        self.assertEqual(parsed["extra_elective_students"], 9)
+        self.assertEqual(parsed["required_in_school_seats"], 418)
+
         cfg = {
             "block_names": ["X1", "X2", "X3"],
             "allocation_mode": "cohort_satisfaction",
@@ -144,27 +195,35 @@ class TestSolver(unittest.TestCase):
         res = solve_scenarios(parsed["students"], parsed["subjects"], cfg)
         by_slug = {sc["slug"]: sc for sc in res["scenarios"]}
 
-        # VA=0 Option A: 393/426 top-3, 109/142 full top-3
+        # VA=0 Option A: 390/418 top-k_i seats, 114/142 full top-k_i students
         va0_a = by_slug["va0_max_topk"]
-        self.assertEqual(va0_a["topk_seats"], 393)
-        self.assertEqual(va0_a["full_topk_students"], 109)
+        self.assertEqual(va0_a["total_seats"], 418)
+        self.assertEqual(va0_a["topk_seats"], 390)
+        self.assertEqual(va0_a["full_topk_students"], 114)
 
-        # VA=1 Option A: 399/426 top-3, 115/142 full top-3
+        # VA=1 Option A: 396/418 top-k_i seats, 120/142 full top-k_i students
         va1_a = by_slug["va1_max_topk"]
-        self.assertEqual(va1_a["topk_seats"], 399)
-        self.assertEqual(va1_a["full_topk_students"], 115)
+        self.assertEqual(va1_a["total_seats"], 418)
+        self.assertEqual(va1_a["topk_seats"], 396)
+        self.assertEqual(va1_a["full_topk_students"], 120)
 
-        # VA=0 Option B: 392/426 top-3, 0 in 6th+
+        # VA=0 Option B: 390/418 top-k_i seats, 114/142 full top-k_i, 0 in 6th+, 2 in 5th, rank sum 868
         va0_b = by_slug["va0_min_worst"]
-        self.assertEqual(va0_b["topk_seats"], 392)
+        self.assertEqual(va0_b["total_seats"], 418)
+        self.assertEqual(va0_b["topk_seats"], 390)
+        self.assertEqual(va0_b["full_topk_students"], 114)
         self.assertEqual(va0_b["rank_k3_plus_seats"], 0)
+        self.assertEqual(va0_b["rank_k2_seats"], 2)
+        self.assertEqual(va0_b["total_rank_sum"], 868)
 
-        # VA=1 Option B: 398/426 top-3, 114/142 full top-3, 0 in 6th+, 1 in 5th
+        # VA=1 Option B: 396/418 top-k_i seats, 120/142 full top-k_i, 0 in 6th+, 1 in 5th, rank sum 857
         va1_b = by_slug["va1_min_worst"]
-        self.assertEqual(va1_b["topk_seats"], 398)
-        self.assertEqual(va1_b["full_topk_students"], 114)
+        self.assertEqual(va1_b["total_seats"], 418)
+        self.assertEqual(va1_b["topk_seats"], 396)
+        self.assertEqual(va1_b["full_topk_students"], 120)
         self.assertEqual(va1_b["rank_k3_plus_seats"], 0)
         self.assertEqual(va1_b["rank_k2_seats"], 1)
+        self.assertEqual(va1_b["total_rank_sum"], 857)
 
 
 if __name__ == "__main__":
