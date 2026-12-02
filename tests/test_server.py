@@ -49,6 +49,7 @@ class TestHttpServer(unittest.TestCase):
         self.assertIn("text/html", ctype)
         self.assertIn(b"Subject Allocator", body)
         self.assertIn(b"exhaustiveProofCheck", body)
+        self.assertIn(b"scoringTargetSelect", body)
 
         status, css, ctype = self._get("/css/app.css")
         self.assertEqual(status, 200)

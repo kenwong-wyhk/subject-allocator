@@ -8,7 +8,13 @@ from pathlib import Path
 
 from allocator.parsers import parse_allocation_order, parse_student_choices
 from allocator.sample_data import load_sample_cohort
-from allocator.solver import solve_scenarios
+from allocator.solver import (
+    shift_ranks_for_offered_subjects,
+    solve_layout_exact,
+    solve_scenarios,
+    subset_cost_flat_top3_linear,
+    subset_cost_linear,
+)
 
 FORM_A_PATH = Path(
     "/Users/teacher/Library/CloudStorage/GoogleDrive-kenwong@wahyan.edu.hk"
@@ -179,6 +185,101 @@ class TestSolver(unittest.TestCase):
             solve_scenarios(cohort["students"], cohort["subjects"], cfg)
         self.assertIn("infeasible", str(ctx.exception).lower())
 
+    def test_unoffered_subject_rank_shift_single_and_multiple(self) -> None:
+        # 5 subjects: Phy, Chem, Bio, Econ, VA
+        # Drop VA (0 classes) -> remaining 4 subjects form contiguous 1..4 ranks per student
+        # Drop both Bio and VA (0 classes) -> remaining 3 subjects form contiguous 1..3 ranks per student
+        csv_bytes = (
+            "Class,#,ID,Name,姓名,Phy,Chem,Bio,Econ,VA\n"
+            "3A,1,1,Stu1,甲,2nd,3rd,4th,5th,1st\n"
+            "3A,2,2,Stu2,乙,1st,5th,2nd,4th,3rd\n"
+            "3A,3,3,Stu3,丙,1st,2nd,3rd,4th,5th\n"
+        ).encode("utf-8")
+        cohort = parse_student_choices(csv_bytes, "shift.csv")
+
+        # Drop 1 subject (VA=0)
+        s1, off1, excl1, _ = shift_ranks_for_offered_subjects(
+            cohort["students"], cohort["subjects"], (1, 1, 1, 1, 0)
+        )
+        self.assertEqual(off1, ["Phy", "Chem", "Bio", "Econ"])
+        self.assertEqual(excl1, ["VA"])
+        # Stu1 had VA=1st -> Phy..Econ shift from 2,3,4,5 to 1,2,3,4
+        self.assertEqual(s1[0]["ranks"], [1, 2, 3, 4])
+        # Stu2 had VA=3rd -> 1,2 stay 1,2; 4,5 shift to 3,4
+        self.assertEqual(s1[1]["ranks"], [1, 4, 2, 3])
+        # Stu3 had VA=5th -> 1..4 unchanged
+        self.assertEqual(s1[2]["ranks"], [1, 2, 3, 4])
+
+        # Drop 2 subjects (Bio=0, VA=0)
+        s2, off2, excl2, _ = shift_ranks_for_offered_subjects(
+            cohort["students"], cohort["subjects"], (1, 1, 0, 1, 0)
+        )
+        self.assertEqual(off2, ["Phy", "Chem", "Econ"])
+        self.assertEqual(excl2, ["Bio", "VA"])
+        self.assertEqual(s2[0]["ranks"], [1, 2, 3])
+        self.assertEqual(s2[1]["ranks"], [1, 3, 2])
+        self.assertEqual(s2[2]["ranks"], [1, 2, 3])
+
+        # Keep all subjects (>=1 class) -> unchanged
+        s_all, off_all, excl_all, _ = shift_ranks_for_offered_subjects(
+            cohort["students"], cohort["subjects"], (1, 1, 1, 1, 1)
+        )
+        self.assertEqual(off_all, cohort["subjects"])
+        self.assertEqual(excl_all, [])
+        self.assertEqual(s_all[0]["ranks"], [2, 3, 4, 5, 1])
+
+    def test_scoring_targets_linear_vs_flat_top3_linear_synthetic(self) -> None:
+        # 6 students, 3 blocks, 6 subjects (drop last subject VA=0 -> 5 offered subjects)
+        # Verify single-target selection ("linear", "flat_top3_linear") and side-by-side ("both")
+        csv_bytes = (
+            "Class,#,ID,Name,姓名,Phy,Chem,Bio,Econ,BAFS,VA\n"
+            "3A,1,1,Stu1,甲,2nd,3rd,4th,5th,6th,1st\n"
+            "3A,2,2,Stu2,乙,1st,2nd,3rd,4th,5th,6th\n"
+            "3A,3,3,Stu3,丙,1st,2nd,4th,3rd,5th,6th\n"
+            "3A,4,4,Stu4,丁,1st,3rd,2nd,4th,5th,6th\n"
+            "3A,5,5,Stu5,戊,2nd,1st,3rd,5th,4th,6th\n"
+            "3A,6,6,Stu6,己,3rd,2nd,1st,4th,5th,6th\n"
+        ).encode("utf-8")
+        cohort = parse_student_choices(csv_bytes, "targets.csv")
+        base_subjs = [
+            {"subject": "Phy", "min_classes": 2, "max_classes": 2, "max_class_size": 3, "block_rule": "spread", "allowed_blocks": [0, 1, 2]},
+            {"subject": "Chem", "min_classes": 1, "max_classes": 1, "max_class_size": 4, "block_rule": "spread", "allowed_blocks": [0, 1, 2]},
+            {"subject": "Bio", "min_classes": 1, "max_classes": 1, "max_class_size": 4, "block_rule": "spread", "allowed_blocks": [0, 1, 2]},
+            {"subject": "Econ", "min_classes": 1, "max_classes": 1, "max_class_size": 4, "block_rule": "spread", "allowed_blocks": [0, 1, 2]},
+            {"subject": "BAFS", "min_classes": 1, "max_classes": 1, "max_class_size": 4, "block_rule": "spread", "allowed_blocks": [0, 1, 2]},
+            {"subject": "VA", "min_classes": 0, "max_classes": 0, "max_class_size": 4, "block_rule": "spread", "allowed_blocks": [0, 1, 2]},
+        ]
+
+        res_both = solve_scenarios(
+            cohort["students"],
+            cohort["subjects"],
+            {"block_names": ["X1", "X2", "X3"], "allocation_mode": "cohort_satisfaction", "scoring_target": "both", "subjects_config": base_subjs},
+        )
+        self.assertEqual([s["scoring_target"] for s in res_both["scenarios"]], ["linear", "flat_top3_linear"])
+        for sc in res_both["scenarios"]:
+            self.assertEqual(sc["m_offered"], 5)
+            self.assertEqual(sc["excluded_subjects"], ["VA"])
+            self.assertTrue(sc["ranks_shifted"])
+            # Stu1 had VA=1st, so after shifting, Stu1's shifted ranks for Phy..BAFS are 1st..5th
+            stu1 = next(st for st in sc["students"] if st["id_str"] == "1")
+            self.assertEqual(stu1["all_ranks"], ["1st", "2nd", "3rd", "4th", "5th"])
+
+        res_lin = solve_scenarios(
+            cohort["students"],
+            cohort["subjects"],
+            {"block_names": ["X1", "X2", "X3"], "allocation_mode": "cohort_satisfaction", "scoring_target": "linear", "subjects_config": base_subjs},
+        )
+        self.assertEqual(len(res_lin["scenarios"]), 1)
+        self.assertEqual(res_lin["scenarios"][0]["scoring_target"], "linear")
+
+        res_flat = solve_scenarios(
+            cohort["students"],
+            cohort["subjects"],
+            {"block_names": ["X1", "X2", "X3"], "allocation_mode": "cohort_satisfaction", "scoring_target": "flat_top3_linear", "subjects_config": base_subjs},
+        )
+        self.assertEqual(len(res_flat["scenarios"]), 1)
+        self.assertEqual(res_flat["scenarios"][0]["scoring_target"], "flat_top3_linear")
+
     @unittest.skipUnless(FORM_A_PATH.is_file(), "Real Form A .numbers file not present on this machine")
     def test_exact_reproduction_form_a_numbers(self) -> None:
         parsed = parse_student_choices(FORM_A_PATH.read_bytes(), FORM_A_PATH.name)
@@ -187,43 +288,78 @@ class TestSolver(unittest.TestCase):
         self.assertEqual(parsed["extra_elective_students"], 9)
         self.assertEqual(parsed["required_in_school_seats"], 418)
 
+        # VA=0 (M_offered=9, shifted 1..9 ranks) with both scoring targets
+        va0_subjs_cfg = [
+            {**c, "min_classes": 0, "max_classes": 0} if c["subject"] == "VA" else c
+            for c in parsed["suggested_config"]
+        ]
         cfg = {
             "block_names": ["X1", "X2", "X3"],
             "allocation_mode": "cohort_satisfaction",
-            "subjects_config": parsed["suggested_config"],
+            "scoring_target": "both",
+            "subjects_config": va0_subjs_cfg,
         }
         res = solve_scenarios(parsed["students"], parsed["subjects"], cfg)
-        by_slug = {sc["slug"]: sc for sc in res["scenarios"]}
+        by_target = {sc["scoring_target"]: sc for sc in res["scenarios"]}
+        self.assertEqual(set(by_target.keys()), {"linear", "flat_top3_linear"})
 
-        # VA=0 Option A: 390/418 top-k_i seats, 114/142 full top-k_i students
-        va0_a = by_slug["va0_max_topk"]
-        self.assertEqual(va0_a["total_seats"], 418)
-        self.assertEqual(va0_a["topk_seats"], 390)
-        self.assertEqual(va0_a["full_topk_students"], 114)
+        # Linear across all ranks: total_rank_sum == 854, top3_seats == 394 (1st: 142, 2nd: 140, 3rd: 112, 4th: 24, 5th+: 0)
+        lin = by_target["linear"]
+        self.assertEqual(lin["m_offered"], 9)
+        self.assertEqual(lin["excluded_subjects"], ["VA"])
+        self.assertTrue(lin["ranks_shifted"])
+        self.assertEqual(lin["total_seats"], 418)
+        self.assertEqual(lin["total_rank_sum"], 854)
+        self.assertEqual(lin["top3_seats"], 394)
+        self.assertEqual(lin["topk_seats"], 394)
+        self.assertEqual(lin["rank_counts"].get("1"), 142)
+        self.assertEqual(lin["rank_counts"].get("2"), 140)
+        self.assertEqual(lin["rank_counts"].get("3"), 112)
+        self.assertEqual(lin["rank_counts"].get("4"), 24)
+        self.assertEqual(lin["rank_k2_seats"] + lin["rank_k3_plus_seats"], 0)
+        self.assertEqual(sorted(len(entries) for entries in lin["blocks"].values()), [5, 5, 5])
+        for st in lin["students"]:
+            self.assertEqual(len(st["all_ranks"]), 9)
+            self.assertEqual(set(st["all_ranks"]), {"1st", "2nd", "3rd", "4th", "5th", "6th", "7th", "8th", "9th"})
 
-        # VA=1 Option A: 396/418 top-k_i seats, 120/142 full top-k_i students
-        va1_a = by_slug["va1_max_topk"]
-        self.assertEqual(va1_a["total_seats"], 418)
-        self.assertEqual(va1_a["topk_seats"], 396)
-        self.assertEqual(va1_a["full_topk_students"], 120)
+        # Flat Top-3 + Linear Tail: penalty_gt3 == 22, total_rank_sum == 856, top3_seats == 396 (1st: 140, 2nd: 140, 3rd: 116, 4th: 22, 5th+: 0)
+        flat = by_target["flat_top3_linear"]
+        self.assertEqual(flat["m_offered"], 9)
+        self.assertEqual(flat["excluded_subjects"], ["VA"])
+        self.assertTrue(flat["ranks_shifted"])
+        self.assertEqual(flat["total_seats"], 418)
+        self.assertEqual(flat["penalty_gt3"], 22)
+        self.assertEqual(flat["total_rank_sum"], 856)
+        self.assertEqual(flat["top3_seats"], 396)
+        self.assertEqual(flat["topk_seats"], 396)
+        self.assertEqual(flat["rank_counts"].get("1"), 140)
+        self.assertEqual(flat["rank_counts"].get("2"), 140)
+        self.assertEqual(flat["rank_counts"].get("3"), 116)
+        self.assertEqual(flat["rank_counts"].get("4"), 22)
+        self.assertEqual(flat["rank_k2_seats"] + flat["rank_k3_plus_seats"], 0)
+        self.assertEqual(sorted(len(entries) for entries in flat["blocks"].values()), [5, 5, 5])
 
-        # VA=0 Option B: 390/418 top-k_i seats, 114/142 full top-k_i, 0 in 6th+, 2 in 5th, rank sum 868
-        va0_b = by_slug["va0_min_worst"]
-        self.assertEqual(va0_b["total_seats"], 418)
-        self.assertEqual(va0_b["topk_seats"], 390)
-        self.assertEqual(va0_b["full_topk_students"], 114)
-        self.assertEqual(va0_b["rank_k3_plus_seats"], 0)
-        self.assertEqual(va0_b["rank_k2_seats"], 2)
-        self.assertEqual(va0_b["total_rank_sum"], 868)
-
-        # VA=1 Option B: 396/418 top-k_i seats, 120/142 full top-k_i, 0 in 6th+, 1 in 5th, rank sum 857
-        va1_b = by_slug["va1_min_worst"]
-        self.assertEqual(va1_b["total_seats"], 418)
-        self.assertEqual(va1_b["topk_seats"], 396)
-        self.assertEqual(va1_b["full_topk_students"], 120)
-        self.assertEqual(va1_b["rank_k3_plus_seats"], 0)
-        self.assertEqual(va1_b["rank_k2_seats"], 1)
-        self.assertEqual(va1_b["total_rank_sum"], 857)
+        # Also directly verify the reference 5-5-5 layout achieves both exact optima
+        counts_va0 = [c["min_classes"] for c in va0_subjs_cfg]
+        shifted_stu, off_subjs, _, _ = shift_ranks_for_offered_subjects(
+            parsed["students"], parsed["subjects"], counts_va0
+        )
+        s2i = {s: i for i, s in enumerate(off_subjs)}
+        ref_layout = [
+            [(s2i[s], 1) for s in ["Phy", "Chem", "Bio", "Econ", "C.Hist"]],
+            [(s2i[s], 1) for s in ["Phy", "Chem", "Bio", "Geog", "ICT"]],
+            [(s2i[s], 1) for s in ["Phy", "Chem", "Econ", "BAFS", "Hist"]],
+        ]
+        lin_obj, lin_asgn, lin_opts, _, _, _ = solve_layout_exact(
+            shifted_stu, ref_layout, [32] * 9, subset_cost_linear, max_nodes=40
+        )
+        self.assertIsNotNone(lin_asgn)
+        self.assertEqual(lin_obj[0], 8540024)
+        flat_obj, flat_asgn, flat_opts, _, _, _ = solve_layout_exact(
+            shifted_stu, ref_layout, [32] * 9, subset_cost_flat_top3_linear, max_nodes=40
+        )
+        self.assertIsNotNone(flat_asgn)
+        self.assertEqual(flat_obj[0], 220856)
 
 
 if __name__ == "__main__":

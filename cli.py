@@ -64,6 +64,14 @@ def main(argv: list[str] | None = None) -> int:
         default="cohort_satisfaction",
         help="Allocation mode (default: cohort_satisfaction)",
     )
+    parser.add_argument(
+        "--scoring",
+        "--target",
+        dest="scoring",
+        choices=["both", "linear", "flat_top3_linear"],
+        default="both",
+        help="Satisfaction scoring target: 'both' (compare side-by-side), 'linear', or 'flat_top3_linear' (default: both)",
+    )
     parser.add_argument("--blocks", default="X1,X2,X3", help="Comma-separated block names (2 to 5, default: X1,X2,X3)")
     parser.add_argument("--cap", type=int, default=32, help="Default max class size (default: 32)")
     parser.add_argument(
@@ -79,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Override max class size per subject, e.g. --subject-cap Phy=30",
     )
     parser.add_argument("--out-dir", default="allocation_output", help="Output directory for .xlsx, .csv, and summary.json")
-    parser.add_argument("--no-option-b", action="store_true", help="Skip Option B (Min Worst Rank) in Mode 1")
+    parser.add_argument("--no-option-b", action="store_true", help="Deprecated alias: run only 'linear' target when --scoring is default")
     parser.add_argument(
         "--exhaustive",
         action="store_true",
@@ -141,11 +149,12 @@ def main(argv: list[str] | None = None) -> int:
             f"{order_data['total_matched_students']}/{parsed['total_students']} students matched."
         )
 
+    scoring_target = "linear" if (args.no_option_b and args.scoring == "both") else args.scoring
     config = {
         "block_names": block_names,
         "allocation_mode": args.mode,
+        "scoring_target": scoring_target,
         "subjects_config": subj_configs,
-        "include_option_b": not args.no_option_b,
         "exhaustive": bool(args.exhaustive),
     }
     res = solve_scenarios(parsed["students"], parsed["subjects"], config, order_data=order_data)
@@ -158,12 +167,13 @@ def main(argv: list[str] | None = None) -> int:
         (out_dir / f"{slug}.xlsx").write_bytes(build_xlsx_bytes(sc, parsed["subjects"], all_scenarios=res["scenarios"]))
         (out_dir / f"{slug}_students.csv").write_bytes(build_students_csv_bytes(sc, parsed["subjects"]))
         (out_dir / f"{slug}_rosters.csv").write_bytes(build_rosters_csv_bytes(sc))
+        excl_tag = f" [excl: {','.join(sc['excluded_subjects'])}]" if sc.get("excluded_subjects") else ""
         print(
-            f"  {sc['label']}: Top-{n_blocks} {sc['topk_seats']}/{sc['total_seats']} ({sc['topk_seats_pct']}%), "
-            f"Full Top-{n_blocks} {sc['full_topk_students']}/{sc['n_students']} ({sc['full_topk_pct']}%), "
+            f"  {sc['label']}{excl_tag}: Top-{n_blocks} {sc['topk_seats']}/{sc['total_seats']} ({sc['topk_seats_pct']}%), "
+            f"RankSum={sc['total_rank_sum']}, Pen>{n_blocks}={sc.get('penalty_gt_k', 0)}, "
+            f"Pts={sc.get('scoring_points')}/{sc.get('scoring_points_max')}, "
             f"{n_blocks+1}th={sc['rank_k1_seats']} {n_blocks+2}th={sc['rank_k2_seats']} "
-            f"{n_blocks+3}th+={sc['rank_k3_plus_seats']}, Mean={sc['mean_rank']}, "
-            f"Envy={sc['justified_envy_count']} ({sc['solve_seconds']}s)"
+            f"{n_blocks+3}th+={sc['rank_k3_plus_seats']}, Envy={sc['justified_envy_count']} ({sc['solve_seconds']}s)"
         )
 
     (out_dir / "comparison_summary.csv").write_bytes(build_comparison_csv_bytes(res["scenarios"]))

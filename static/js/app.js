@@ -8,6 +8,7 @@ const state = {
   orderRawFile: null,   // { filename, base64 } or { filename, text } so changing format/type re-parses cleanly
   blockNames: ["X1", "X2", "X3"],
   allocationMode: "cohort_satisfaction", // "cohort_satisfaction" | "strict_merit"
+  scoringTarget: "both",                 // "both" | "linear" | "flat_top3_linear"
   subjectsConfig: [],
   results: null,        // Response from /api/solve
   activeScenarioSlug: null,
@@ -193,6 +194,7 @@ function applyCohort(cohortData) {
   renderOrderMeta();
   renderBlockNameInputs();
   renderSubjectsConfigTable();
+  updateScoringTargetLabels();
   updateCapacitySummary();
 }
 
@@ -379,6 +381,7 @@ function handleBlockCountChange() {
   }
   renderBlockNameInputs();
   renderSubjectsConfigTable();
+  updateScoringTargetLabels();
   updateCapacitySummary();
 }
 
@@ -499,14 +502,46 @@ function updateCapacitySummary() {
   $("capacityCheckMeta").textContent = msg;
 }
 
+function updateScoringTargetLabels() {
+  const k = state.blockNames.length;
+  const sel = $("scoringTargetSelect");
+  if (!sel) return;
+  const flatOpt = sel.querySelector('option[value="flat_top3_linear"]');
+  if (flatOpt) {
+    flatOpt.textContent = `Flat Top-${k} + Linear Tail`;
+  }
+  updateModeDescription();
+}
+
+function updateModeDescription() {
+  const k = state.blockNames.length;
+  const shiftNote = " Any subject set to 0 classes is automatically excluded and remaining student ranks shift up to 1..M.";
+  if (state.allocationMode === "strict_merit") {
+    $("modeDescription").textContent =
+      "Mode 2 enforces strict per-subject merit priority (zero justified envy) via block-feasible Deferred Acceptance, choosing the block layout with highest cohort satisfaction." +
+      shiftNote;
+    return;
+  }
+  if (state.scoringTarget === "linear") {
+    $("modeDescription").textContent =
+      `Linear across all ranks: points per seat = M + 1 - r (minimizes total rank sum with >Top-${k} tail tie-break and optional allocation-order tie-break).` +
+      shiftNote;
+  } else if (state.scoringTarget === "flat_top3_linear") {
+    $("modeDescription").textContent =
+      `Flat Top-${k} + Linear Tail: equal points across Top-${k}, then -1 per step (minimizes >Top-${k} tail penalty with linear rank-sum tie-break and optional allocation-order tie-break).` +
+      shiftNote;
+  } else {
+    $("modeDescription").textContent =
+      `Mode 1 compares both Linear across all ranks (minimize rank sum) and Flat Top-${k} + Linear Tail (minimize >Top-${k} penalty with rank-sum tie-break) side-by-side.` +
+      shiftNote;
+  }
+}
+
 function setAllocationMode(mode) {
   state.allocationMode = mode;
   $("btnModeCohort").setAttribute("aria-pressed", String(mode === "cohort_satisfaction"));
   $("btnModeMerit").setAttribute("aria-pressed", String(mode === "strict_merit"));
-  $("modeDescription").textContent =
-    mode === "cohort_satisfaction"
-      ? "Mode 1 finds exact globally optimal timetables for Option A (Max Top-K Hits) and Option B (Min Worst Rank), using per-subject allocation order to break equal preference ties."
-      : "Mode 2 enforces strict per-subject merit priority (zero justified envy) via block-feasible Deferred Acceptance, choosing the block layout with highest cohort satisfaction.";
+  updateModeDescription();
 }
 
 function setSetupCollapsed(collapsed) {
@@ -548,8 +583,8 @@ async function handleRunOptimize() {
       config: {
         block_names: state.blockNames,
         allocation_mode: state.allocationMode,
+        scoring_target: state.scoringTarget,
         subjects_config: state.subjectsConfig,
-        include_option_b: true,
         exhaustive,
       },
       order: state.order && state.order.active ? state.order : null,
@@ -617,15 +652,19 @@ function renderScenarioStrip() {
   strip.innerHTML = scenarios
     .map((sc) => {
       const active = sc.slug === state.activeScenarioSlug;
+      const pen = sc.penalty_gt_k ?? sc.penalty_gt3 ?? 0;
+      const excl = (sc.excluded_subjects || []).length
+        ? ` · ${sc.excluded_subjects.join(",")} excl (1..${sc.m_offered})`
+        : "";
       return `
         <button type="button" class="scenario-btn" data-slug="${escapeHtml(sc.slug)}" aria-pressed="${active}">
           <span class="scenario-btn__title">${escapeHtml(sc.label)}</span>
           <span class="scenario-btn__metrics">
             <span>Top-${k}: ${sc.topk_seats}/${sc.total_seats} (${sc.topk_seats_pct}%)</span>
-            <span>Full: ${sc.full_topk_students}/${sc.n_students}</span>
+            <span>Sum: ${sc.total_rank_sum}</span>
           </span>
           <span class="scenario-btn__sub">
-            ${k + 1}th ${sc.rank_k1_seats} / ${k + 2}th ${sc.rank_k2_seats} / ${k + 3}th+ ${sc.rank_k3_plus_seats} / Mean ${sc.mean_rank} / Envy ${sc.justified_envy_count}
+            Pen &gt;${k}: ${pen} · ${k + 1}th ${sc.rank_k1_seats} · ${k + 2}th+ ${sc.rank_k2_seats + sc.rank_k3_plus_seats} · Envy ${sc.justified_envy_count}${escapeHtml(excl)}
           </span>
         </button>
       `;
@@ -642,12 +681,67 @@ function renderScenarioStrip() {
   });
 }
 
+function renderComparisonTable(activeSc) {
+  const panel = $("comparisonPanel");
+  const scenarios = (state.results && state.results.scenarios) || [];
+  if (scenarios.length <= 1) {
+    panel.hidden = true;
+    return;
+  }
+  const k = activeSc.n_blocks;
+  $("thCompTopK").textContent = `Top-${k} seats`;
+  $("thCompTail").textContent = `${k + 1}th / ${k + 2}th+`;
+  $("thCompPen").textContent = `Penalty (>${k})`;
+
+  $("comparisonBody").innerHTML = scenarios
+    .map((sc) => {
+      const rc = sc.rank_counts || {};
+      const topBreakdown = `${rc["1"] || 0} / ${rc["2"] || 0} / ${rc["3"] || 0}`;
+      const tailBreakdown = `${sc.rank_k1_seats} / ${sc.rank_k2_seats + sc.rank_k3_plus_seats}`;
+      const pen = sc.penalty_gt_k ?? sc.penalty_gt3 ?? 0;
+      const pts =
+        sc.scoring_points !== undefined && sc.scoring_points_max !== undefined
+          ? `${sc.scoring_points}/${sc.scoring_points_max}`
+          : "";
+      const rowCls = sc.slug === activeSc.slug ? ' class="is-active-row"' : "";
+      const exclNote = (sc.excluded_subjects || []).length
+        ? ` <span class="merit-note">(${escapeHtml(sc.excluded_subjects.join(","))} excl)</span>`
+        : "";
+      return `
+        <tr${rowCls} data-comp-slug="${escapeHtml(sc.slug)}">
+          <td class="subj-name">${escapeHtml(sc.label)}${exclNote}</td>
+          <td>${escapeHtml(sc.scoring_target_label || sc.scoring_target || "")}</td>
+          <td class="num">${sc.n_classes}</td>
+          <td class="num">${sc.topk_seats}/${sc.total_seats}</td>
+          <td class="num">${topBreakdown}</td>
+          <td class="num">${tailBreakdown}</td>
+          <td class="num">${pen}</td>
+          <td class="num">${sc.total_rank_sum}</td>
+          <td class="num">${escapeHtml(pts)}</td>
+          <td class="num">${sc.justified_envy_count}</td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  panel.hidden = false;
+}
+
 function renderActiveScenarioViews(sc) {
   if (!sc) return;
   const k = sc.n_blocks;
+  const rc = sc.rank_counts || {};
+  const pen = sc.penalty_gt_k ?? sc.penalty_gt3 ?? 0;
   $("optimalityNote").textContent = `${sc.optimality_note} (solved in ${sc.solve_seconds}s across ${sc.layouts_evaluated} candidate layouts).`;
 
   // 1. KPI stat row
+  const topBreakdown = Array.from({ length: Math.min(k, 3) }, (_, idx) => `${rankOrdinal(idx + 1)} ${rc[String(idx + 1)] || 0}`).join(" · ");
+  const ptsVal =
+    sc.scoring_points !== undefined && sc.scoring_points_max !== undefined
+      ? `${sc.scoring_points}/${sc.scoring_points_max}`
+      : `${sc.first_choice_seats}`;
+  const ptsDetail = sc.scoring_target_label || `${sc.topk_seats_pct}% granted`;
+
   $("kpiRow").innerHTML = `
     <div class="kpi-item">
       <span class="kpi-item__label">Full top-${k} students</span>
@@ -657,22 +751,22 @@ function renderActiveScenarioViews(sc) {
     <div class="kpi-item">
       <span class="kpi-item__label">Top-${k} seats</span>
       <span class="kpi-item__value">${sc.topk_seats}/${sc.total_seats}</span>
-      <span class="kpi-item__detail">${sc.topk_seats_pct}% granted</span>
+      <span class="kpi-item__detail">${topBreakdown}</span>
     </div>
     <div class="kpi-item">
-      <span class="kpi-item__label">1st-choice seats</span>
-      <span class="kpi-item__value">${sc.first_choice_seats}</span>
-      <span class="kpi-item__detail">${((100 * sc.first_choice_seats) / sc.n_students).toFixed(1)}% of students</span>
+      <span class="kpi-item__label">Total rank sum</span>
+      <span class="kpi-item__value">${sc.total_rank_sum}</span>
+      <span class="kpi-item__detail">Mean rank ${sc.mean_rank}</span>
     </div>
     <div class="kpi-item">
-      <span class="kpi-item__label">${k + 1}th / ${k + 2}th / ${k + 3}th+ seats</span>
-      <span class="kpi-item__value">${sc.rank_k1_seats} / ${sc.rank_k2_seats} / ${sc.rank_k3_plus_seats}</span>
-      <span class="kpi-item__detail">Non-top-${k} placements</span>
+      <span class="kpi-item__label">Tail penalty (&gt;${k})</span>
+      <span class="kpi-item__value">${pen}</span>
+      <span class="kpi-item__detail">${k + 1}th ${sc.rank_k1_seats} · ${k + 2}th ${sc.rank_k2_seats} · ${k + 3}th+ ${sc.rank_k3_plus_seats}</span>
     </div>
     <div class="kpi-item">
-      <span class="kpi-item__label">Mean rank</span>
-      <span class="kpi-item__value">${sc.mean_rank}</span>
-      <span class="kpi-item__detail">Total rank sum ${sc.total_rank_sum}</span>
+      <span class="kpi-item__label">Scoring points</span>
+      <span class="kpi-item__value">${escapeHtml(ptsVal)}</span>
+      <span class="kpi-item__detail">${escapeHtml(ptsDetail)}</span>
     </div>
     <div class="kpi-item">
       <span class="kpi-item__label">Justified envy</span>
@@ -680,6 +774,9 @@ function renderActiveScenarioViews(sc) {
       <span class="kpi-item__detail">${sc.merit_active ? "Audited per subject" : "No order file"}</span>
     </div>
   `;
+
+  // 1b. Side-by-side target/scenario comparison table
+  renderComparisonTable(sc);
 
   // 2. Signature Block Timetable Columns
   const blkExtCounts = sc.block_external_counts || {};
@@ -828,8 +925,8 @@ function renderStudentsTable(sc) {
   const filtered = sc.students.filter((st) => {
     const stK = st.required_electives || k;
     if (clsFilter !== "all" && st.class !== clsFilter) return false;
-    if (rankFilter === "miss" && st.topk_hits >= stK) return false;
-    if (rankFilter === "tail" && st.max_rank < stK + 2) return false;
+    if (rankFilter === "miss" && st.max_rank < k + 1) return false;
+    if (rankFilter === "tail" && st.max_rank < k + 2) return false;
     if (rankFilter === "ext" && !st.external_elective && stK >= k) return false;
     if (query) {
       const hay = `${st.id_str} ${st.name} ${st.chi_name} ${st.class} ${st.external_elective || ""}`.toLowerCase();
@@ -837,6 +934,16 @@ function renderStudentsTable(sc) {
     }
     return true;
   });
+
+  const shiftEl = $("studentsShiftNote");
+  if (shiftEl) {
+    if (sc.ranks_shifted && (sc.excluded_subjects || []).length) {
+      shiftEl.textContent = `Unoffered subject(s) excluded (${sc.excluded_subjects.join(", ")}): preference ranks shown below are automatically shifted up to 1..${sc.m_offered}.`;
+      shiftEl.hidden = false;
+    } else {
+      shiftEl.hidden = true;
+    }
+  }
 
   $("studentsFilterCount").textContent = `Showing ${filtered.length} of ${sc.n_students} students`;
 
@@ -869,7 +976,7 @@ function renderStudentsTable(sc) {
               </td>
             `;
           }
-          const pillCls = a.rank <= stK ? "rank-pill--top" : a.rank === stK + 1 ? "rank-pill--miss" : "rank-pill--tail";
+          const pillCls = a.rank <= k ? "rank-pill--top" : a.rank === k + 1 ? "rank-pill--miss" : "rank-pill--tail";
           const meritHtml =
             sc.merit_active && a.merit_rank !== null
               ? `<span class="merit-note">${escapeHtml(formatOrderValue(a.merit_rank, a.merit_raw, sc.merit_value_type))}</span>`
@@ -1077,6 +1184,10 @@ function init() {
 
   $("btnModeCohort").addEventListener("click", () => setAllocationMode("cohort_satisfaction"));
   $("btnModeMerit").addEventListener("click", () => setAllocationMode("strict_merit"));
+  $("scoringTargetSelect").addEventListener("change", (e) => {
+    state.scoringTarget = e.target.value;
+    updateModeDescription();
+  });
   $("btnRunOptimize").addEventListener("click", handleRunOptimize);
 
   document.querySelectorAll(".tab-btn[data-tab]").forEach((btn) => {

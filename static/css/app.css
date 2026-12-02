@@ -560,6 +560,10 @@
   border-bottom: 0;
 }
 
+.data-table tbody tr.is-active-row {
+  background: var(--color-paper-2);
+}
+
 .data-table .subj-name {
   font-weight: 500;
   white-space: nowrap;

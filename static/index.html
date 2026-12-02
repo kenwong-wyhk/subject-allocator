@@ -153,17 +153,28 @@
               </div>
             </div>
 
-            <div class="field">
-              <span class="field__label">Allocation mode</span>
-              <div class="mode-toggle" role="group" aria-label="Allocation mode">
-                <button id="btnModeCohort" type="button" class="mode-toggle__btn" aria-pressed="true">Cohort satisfaction</button>
-                <button id="btnModeMerit" type="button" class="mode-toggle__btn" aria-pressed="false">Strict merit priority</button>
+            <div class="config-toolbar__group">
+              <div class="field">
+                <label class="field__label" for="scoringTargetSelect">Scoring target</label>
+                <select id="scoringTargetSelect" class="select" name="scoring_target">
+                  <option value="both" selected>Compare both targets</option>
+                  <option value="linear">Linear across all ranks</option>
+                  <option value="flat_top3_linear">Flat Top-3 + Linear Tail</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <span class="field__label">Allocation mode</span>
+                <div class="mode-toggle" role="group" aria-label="Allocation mode">
+                  <button id="btnModeCohort" type="button" class="mode-toggle__btn" aria-pressed="true">Cohort satisfaction</button>
+                  <button id="btnModeMerit" type="button" class="mode-toggle__btn" aria-pressed="false">Strict merit priority</button>
+                </div>
               </div>
             </div>
           </div>
 
           <p id="modeDescription" class="mode-hint">
-            Mode 1 finds exact globally optimal timetables for Option A (Max Top-K Hits) and Option B (Min Worst Rank), using per-subject allocation order to break equal preference ties.
+            Mode 1 finds exact optimal timetables comparing Linear across all ranks (minimize rank sum) and Flat Top-3 + Linear Tail (minimize &gt;Top-3 tail penalty with linear rank-sum tie-break). Any subject set to 0 classes is automatically excluded and remaining student ranks shift up to 1..M.
           </p>
 
           <h3>Offered subjects and live demand</h3>
@@ -258,6 +269,29 @@
       <div id="panelSummary" role="tabpanel" aria-labelledby="tabSummary">
         <div id="kpiRow" class="kpi-row"></div>
 
+        <div id="comparisonPanel" class="sub-panel" hidden>
+          <h3>Side-by-side target and scenario comparison</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Scenario</th>
+                  <th scope="col">Scoring target</th>
+                  <th scope="col" class="num">Classes</th>
+                  <th scope="col" class="num" id="thCompTopK">Top-3 seats</th>
+                  <th scope="col" class="num">1st / 2nd / 3rd</th>
+                  <th scope="col" class="num" id="thCompTail">4th / 5th+</th>
+                  <th scope="col" class="num" id="thCompPen">Penalty (&gt;3)</th>
+                  <th scope="col" class="num">Rank sum</th>
+                  <th scope="col" class="num">Points</th>
+                  <th scope="col" class="num">Envy</th>
+                </tr>
+              </thead>
+              <tbody id="comparisonBody"></tbody>
+            </table>
+          </div>
+        </div>
+
         <div class="sub-panel">
           <h3>Block timetable and class utilization</h3>
           <div id="blocksGrid" class="blocks-grid"></div>
@@ -330,6 +364,8 @@
           </div>
           <span id="studentsFilterCount" class="filter-bar__count"></span>
         </div>
+
+        <p id="studentsShiftNote" class="mode-hint" hidden></p>
 
         <div class="table-wrap">
           <table class="data-table">

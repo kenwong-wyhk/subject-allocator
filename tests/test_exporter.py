@@ -86,6 +86,44 @@ class TestExporter(unittest.TestCase):
             self.assertEqual(len(names), 3)
             self.assertIn("comparison_summary.csv", names)
 
+    def test_export_with_unoffered_subject_shifted_ranks(self) -> None:
+        sample = load_sample_cohort(include_order=False)
+        cohort = sample["cohort"]
+        sub_students = cohort["students"][:24]
+        cfg = {
+            "block_names": ["X1", "X2", "X3"],
+            "allocation_mode": "cohort_satisfaction",
+            "scoring_target": "both",
+            "subjects_config": [
+                {
+                    "subject": s,
+                    "min_classes": 0 if s == "VA" else 1,
+                    "max_classes": 0 if s == "VA" else 1,
+                    "max_class_size": 15,
+                    "block_rule": "spread",
+                    "allowed_blocks": [0, 1, 2],
+                }
+                for s in cohort["subjects"]
+            ],
+        }
+        res = solve_scenarios(sub_students, cohort["subjects"], cfg)
+        self.assertEqual(len(res["scenarios"]), 2)
+        sc = res["scenarios"][0]
+        xlsx_bytes = build_xlsx_bytes(sc, cohort["subjects"], all_scenarios=res["scenarios"])
+        parsed_sheets = dict(read_xlsx_sheets(xlsx_bytes))
+        header = parsed_sheets["All Students"][0]
+        self.assertNotIn("VA", header)
+        self.assertIn("Phy", header)
+        self.assertIn("ICT", header)
+        summary_flat = [str(c or "") for row in parsed_sheets["Summary"] for c in row]
+        self.assertTrue(any("Unoffered Subjects Excluded" in c for c in summary_flat))
+        self.assertTrue(any("Scoring Target" in c for c in summary_flat))
+        comp_csv = build_comparison_csv_bytes(res["scenarios"]).decode("utf-8-sig")
+        self.assertIn("Scoring_Target", comp_csv)
+        self.assertIn("Penalty_Gt3", comp_csv)
+        self.assertIn("linear", comp_csv)
+        self.assertIn("flat_top3_linear", comp_csv)
+
 
 if __name__ == "__main__":
     unittest.main()
