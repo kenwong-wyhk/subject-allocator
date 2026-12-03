@@ -33,6 +33,18 @@ python3 cli.py choices.xlsx \
   --out-dir ./allocation_output
 ```
 
+Stage 2 Post-Result Subject Appeals (Drop & Add):
+```bash
+python3 cli.py --stage appeals \
+  --round1 Subject_Allocation_linear.xlsx \
+  --appeals appeals.csv \
+  --order subject_marks.csv \
+  --block-swaps allow \
+  --appeal-priority merit_priority \
+  --out-xlsx ./stage2_appeals.xlsx \
+  --out-zip ./stage2_appeals_csv.zip
+```
+
 ## Capabilities
 - **Student Subject Choices**: Parses multi-sheet or single-sheet `.numbers` (Snappy `.iwa`), `.xlsx` (`sharedStrings.xml` and `inlineStr`), and `.csv` / `.tsv` (UTF-8 / UTF-8-BOM), auto-detecting student identity columns (`Class`, `#`, `ID`, `Name`, `姓名`) and ordinal/numeric subject preference columns, with live demand summaries and validation checks.
 - **Per-Subject Allocation Order**: Supports Format A (`Student × Subject` rank or mark matrix with optional `Overall` fallback), Format B (ordered student ID lists per subject), and Format C (blank mock mode).
@@ -41,6 +53,7 @@ python3 cli.py choices.xlsx \
   1. **Mode 1 — Max Cohort Satisfaction + Per-Subject Order Tie-Break**: Canonical symmetry-breaking layout enumeration, block-conflict + Lagrangian dual screening, and exact Column-Generation Revised Simplex + Branch-and-Bound MILP for both **Option A (Max Top-K Hits)** and **Option B (Min Worst Rank / Fairness)**, with exact lexicographic merit tie-breaking.
   2. **Mode 2 — Strict Per-Subject Merit Priority (Zero Justified Envy)**: Block-feasible Student-Proposing Deferred Acceptance with vacancy/envy repair across candidate layouts, guaranteeing zero justified envy while maximizing cohort satisfaction.
 - **Formatted Exports**: Multi-sheet `.xlsx` workbooks (`Summary`, per-class tabs, `All Students`, `X1..XK Rosters`) with CJK column-width calculation, plus UTF-8 BOM `.csv` and `.zip` bundles.
+- **Stage 2 Post-Result Appeals (Drop & Add)**: Continue live from any solved Stage 1 scenario or reload saved Round 1 `.xlsx` / `students.csv` exports (preserving `Free` external-3rd blocks and shifted ranks). Build appeals interactively or import from `.numbers` / `.xlsx` / `.csv` / pasted text, toggle non-appealing student protection (`Allow silent block swaps` vs `Strict block lock`) and contested-seat priority (`Max granted appeals` vs `Subject merit priority` with zero justified envy among appellants), enforce `Force Approve` / `Force Reject` overrides with conflict diagnostics, and export Stage 2 `.xlsx` (`Appeal_Summary`, `Appeal_Audit`, `Timetable_Changes`, `All_Students_Final`, per-class tabs, `Block_Rosters_Final`) and CSV `.zip` bundles.
 
 ## Running Tests
 ```bash

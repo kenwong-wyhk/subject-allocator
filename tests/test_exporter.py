@@ -6,15 +6,20 @@ import io
 import unittest
 import zipfile
 
+from allocator.appeals import solve_appeals
 from allocator.exporter import (
     build_comparison_csv_bytes,
     build_csv_zip_bytes,
     build_rosters_csv_bytes,
+    build_stage2_audit_csv_bytes,
+    build_stage2_changes_csv_bytes,
+    build_stage2_csv_zip_bytes,
+    build_stage2_xlsx_bytes,
     build_students_csv_bytes,
     build_xlsx_bytes,
     verify_xlsx_bytes,
 )
-from allocator.parsers import read_xlsx_sheets
+from allocator.parsers import baseline_from_stage1_scenario, parse_round1_result, read_xlsx_sheets
 from allocator.sample_data import load_sample_cohort
 from allocator.solver import solve_scenarios
 
@@ -123,6 +128,71 @@ class TestExporter(unittest.TestCase):
         self.assertIn("Penalty_Gt3", comp_csv)
         self.assertIn("linear", comp_csv)
         self.assertIn("flat_top3_linear", comp_csv)
+
+    def test_stage2_xlsx_and_csv_zip_exports(self) -> None:
+        sample = load_sample_cohort(include_order=True)
+        cohort = sample["cohort"]
+        order = sample["order"]
+        sub_students = cohort["students"][:28]
+        cfg = {
+            "block_names": ["X1", "X2", "X3"],
+            "allocation_mode": "cohort_satisfaction",
+            "scoring_target": "linear",
+            "subjects_config": [
+                {"subject": s, "min_classes": 1, "max_classes": 1, "max_class_size": 14, "block_rule": "spread", "allowed_blocks": [0, 1, 2]}
+                for s in cohort["subjects"]
+            ],
+        }
+        r1 = solve_scenarios(sub_students, cohort["subjects"], cfg, order_data=order)
+        sc = r1["scenarios"][0]
+        bl = baseline_from_stage1_scenario(sc, order_data=order, cohort_data=cohort)
+
+        # Pick 2 synthetic appeals from the solved baseline
+        appeals = []
+        for st in bl["students"][:2]:
+            held = [a["subject"] for a in st["round1_assignments"] if not a["is_external"]]
+            add_s = next(s for s in bl["subjects"] if s not in held)
+            appeals.append({"student_id": st["id_str"], "drop_subject": held[-1], "add_subject": add_s, "note": "Export test"})
+
+        res2 = solve_appeals(bl, appeals, block_swap_mode="allow_block_swaps", appeal_priority_mode="max_appeals")
+
+        xlsx_bytes = build_stage2_xlsx_bytes(res2)
+        sheet_counts = verify_xlsx_bytes(xlsx_bytes)
+        sheet_names = [n for n, _ in sheet_counts]
+
+        self.assertIn("Appeal_Summary", sheet_names)
+        self.assertIn("Appeal_Audit", sheet_names)
+        self.assertIn("Timetable_Changes", sheet_names)
+        self.assertIn("All_Students_Final", sheet_names)
+        self.assertIn("Block_Rosters_Final", sheet_names)
+        self.assertIn("3A", sheet_names)
+
+        # Round-trip re-parse All_Students_Final as a fresh Round 1 baseline
+        reloaded = parse_round1_result(xlsx_bytes, "Stage2_Appeals.xlsx")
+        self.assertEqual(reloaded["total_students"], 28)
+        self.assertEqual(reloaded["block_names"], ["X1", "X2", "X3"])
+
+        # CSV UTF-8 BOM & ZIP archive checks
+        aud_csv = build_stage2_audit_csv_bytes(res2)
+        self.assertTrue(aud_csv.startswith(b"\xef\xbb\xbf"))
+        self.assertIn(b"Appeal_ID", aud_csv)
+        chg_csv = build_stage2_changes_csv_bytes(res2)
+        self.assertTrue(chg_csv.startswith(b"\xef\xbb\xbf"))
+        self.assertIn(b"Change_Type", chg_csv)
+
+        zip_bytes = build_stage2_csv_zip_bytes(res2)
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            names = set(zf.namelist())
+            self.assertEqual(
+                names,
+                {
+                    "appeal_audit.csv",
+                    "timetable_changes.csv",
+                    "class_enrollment.csv",
+                    "all_students_final.csv",
+                    "block_rosters_final.csv",
+                },
+            )
 
 
 if __name__ == "__main__":

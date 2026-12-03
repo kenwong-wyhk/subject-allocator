@@ -12,7 +12,15 @@ import io
 import random
 from typing import Any
 
-from .parsers import parse_allocation_order, parse_student_choices, rank_ordinal
+from .parsers import (
+    ADD_EXTERNAL_3RD,
+    DROP_NONE,
+    baseline_from_stage1_scenario,
+    parse_allocation_order,
+    parse_student_choices,
+    rank_ordinal,
+    validate_appeals,
+)
 
 SAMPLE_SUBJECTS = ["Phy", "Chem", "Bio", "Econ", "BAFS", "Geog", "Hist", "C.Hist", "ICT", "VA"]
 SAMPLE_EXTERNAL_SUBJECTS = ["Music", "ERS", "PE"]
@@ -143,3 +151,193 @@ def load_sample_cohort(include_order: bool = True) -> dict[str, Any]:
         else parse_allocation_order(None, "", cohort["students"], cohort["subjects"], format_hint="blank")
     )
     return {"cohort": cohort, "order": order_info}
+
+
+_SAMPLE_STAGE2_CACHE: dict[str, Any] | None = None
+
+
+def generate_sample_appeals_for_baseline(baseline: dict[str, Any]) -> list[dict[str, Any]]:
+    """Deterministically generate a realistic set of Stage 2 appeals for any loaded Round 1 baseline.
+
+    Includes direct fills, contested full-class requests, mutual swaps, a backup add, and
+    external-3rd transitions (zero real student PII).
+    """
+    students = baseline.get("students") or []
+    subjects = baseline.get("subjects") or []
+    n_blocks = int(baseline.get("n_blocks") or len(baseline.get("block_names") or []))
+    if not students or len(subjects) < 3:
+        return []
+
+    subj_enr: dict[str, int] = {s: 0 for s in subjects}
+    subj_cap: dict[str, int] = {s: 0 for s in subjects}
+    for bc in baseline.get("block_classes") or []:
+        s = bc["subject"]
+        subj_enr[s] = subj_enr.get(s, 0) + int(bc["enrolled"])
+        subj_cap[s] = subj_cap.get(s, 0) + int(bc["cap"])
+
+    full_subjs = [s for s in subjects if subj_cap.get(s, 0) > 0 and subj_enr.get(s, 0) >= subj_cap.get(s, 0)]
+    open_subjs = [s for s in subjects if subj_cap.get(s, 0) - subj_enr.get(s, 0) >= 2]
+    if not full_subjs:
+        full_subjs = sorted(subjects, key=lambda s: subj_cap.get(s, 0) - subj_enr.get(s, 0))[:2]
+    if not open_subjs:
+        open_subjs = [s for s in subjects if s not in full_subjs] or subjects[-2:]
+
+    used_ids: set[str] = set()
+    raw_appeals: list[dict[str, Any]] = []
+
+    def r1_in_school(st: dict[str, Any]) -> list[str]:
+        return [a["subject"] for a in st["round1_assignments"] if not a.get("is_external")]
+
+    def worst_assigned(st: dict[str, Any]) -> str:
+        in_s = [a for a in st["round1_assignments"] if not a.get("is_external")]
+        in_s.sort(key=lambda a: (a.get("rank") or 99), reverse=True)
+        return in_s[0]["subject"]
+
+    def best_unassigned(st: dict[str, Any], pool: list[str] | None = None) -> str | None:
+        held = set(r1_in_school(st))
+        cands = [s for s in (pool or subjects) if s not in held]
+        if not cands:
+            return None
+        ranks = st.get("ranks")
+        if ranks and len(ranks) == len(subjects):
+            cands.sort(key=lambda s: ranks[subjects.index(s)])
+        return cands[0]
+
+    def add_req(st: dict[str, Any], drop_s: str, add_s: str, backup_s: str | None = None, note: str = "") -> None:
+        used_ids.add(st["id_str"])
+        raw_appeals.append(
+            {
+                "appeal_id": f"AP-{len(raw_appeals) + 1:03d}",
+                "student_id": st["id_str"],
+                "drop_subject": drop_s,
+                "add_subject": add_s,
+                "backup_add": backup_s,
+                "override": "auto",
+                "note": note,
+            }
+        )
+
+    # 1. Mutual swap pair across two tight/full subjects (A: S1->S2, B: S2->S1)
+    if len(full_subjs) >= 2:
+        s_a, s_b = full_subjs[0], full_subjs[1]
+        cand_a = next((st for st in students if st["id_str"] not in used_ids and s_a in r1_in_school(st) and s_b not in r1_in_school(st)), None)
+        cand_b = next((st for st in students if st["id_str"] not in used_ids and st is not cand_a and s_b in r1_in_school(st) and s_a not in r1_in_school(st)), None)
+        if cand_a and cand_b:
+            add_req(cand_a, s_a, s_b, note="Seeking mutual swap into target stream")
+            add_req(cand_b, s_b, s_a, note="Seeking mutual swap into target stream")
+
+    # 2. Contested requests into primary full subject (including one with Backup Add and one chain partner)
+    if full_subjs:
+        hot = full_subjs[0]
+        # Pick 3 students not holding `hot` who rank `hot` highly
+        hot_cands = [
+            st for st in students
+            if st["id_str"] not in used_ids and hot not in r1_in_school(st) and len(r1_in_school(st)) >= 2
+        ]
+        if hot_cands and hot_cands[0].get("ranks"):
+            h_idx = subjects.index(hot)
+            hot_cands.sort(key=lambda st: st["ranks"][h_idx])
+        for idx_c, st in enumerate(hot_cands[:3]):
+            d_s = worst_assigned(st)
+            bak = best_unassigned(st, [s for s in open_subjs if s != hot]) if idx_c == 1 else None
+            note = (
+                "Missed top choice in Round 1"
+                if idx_c == 0
+                else ("Primary request with backup choice" if idx_c == 1 else "Contested appeal for oversubscribed subject")
+            )
+            add_req(st, d_s, hot, backup_s=bak, note=note)
+
+    # 3. Direct vacancy fills (students who received a 4th+ choice dropping it for an open preferred subject)
+    direct_added = 0
+    for st in students:
+        if direct_added >= 3:
+            break
+        if st["id_str"] in used_ids:
+            continue
+        in_s = [a for a in st["round1_assignments"] if not a.get("is_external")]
+        if not in_s:
+            continue
+        worst_a = max(in_s, key=lambda a: a.get("rank") or 0)
+        if (worst_a.get("rank") or 0) <= n_blocks and direct_added >= 1:
+            continue
+        cand_open = best_unassigned(st, open_subjs)
+        if cand_open and cand_open != worst_a["subject"]:
+            add_req(st, worst_a["subject"], cand_open, note="Switch from lower-ranked Round 1 subject to open elective")
+            direct_added += 1
+
+    # 4. External-3rd transition: reduced-load student adding a 3rd in-school subject
+    ext_stu = next(
+        (st for st in students if st["id_str"] not in used_ids and int(st.get("required_electives", n_blocks)) < n_blocks),
+        None,
+    )
+    if ext_stu is not None:
+        add_s = best_unassigned(ext_stu, open_subjs) or best_unassigned(ext_stu)
+        if add_s:
+            add_req(ext_stu, DROP_NONE, add_s, note="Discontinuing external 3rd to take 3rd in-school elective")
+
+    # 5. External-3rd transition: full-load student dropping 3rd in-school subject to take External 3rd
+    if full_subjs:
+        drop_ext_stu = next(
+            (
+                st for st in students
+                if st["id_str"] not in used_ids
+                and int(st.get("required_electives", n_blocks)) >= n_blocks
+                and full_subjs[0] in r1_in_school(st)
+            ),
+            None,
+        )
+        if drop_ext_stu is not None:
+            add_req(
+                drop_ext_stu,
+                full_subjs[0],
+                ADD_EXTERNAL_3RD,
+                note="Enrolled in external DSE elective (frees 1 in-school seat)",
+            )
+
+    validated = validate_appeals(raw_appeals, baseline)
+    return validated["appeals"]
+
+
+def load_sample_stage2_appeals() -> dict[str, Any]:
+    """Build (and cache) a complete Stage 2 sample baseline + sample appeals on the synthetic 120-student cohort."""
+    global _SAMPLE_STAGE2_CACHE
+    if _SAMPLE_STAGE2_CACHE is not None:
+        # Return shallow copy of appeals list so callers can mutate freely
+        return {
+            "baseline": _SAMPLE_STAGE2_CACHE["baseline"],
+            "appeals": [dict(a) for a in _SAMPLE_STAGE2_CACHE["appeals"]],
+        }
+
+    from .solver import solve_scenarios
+
+    sample = load_sample_cohort(include_order=True)
+    cohort = sample["cohort"]
+    order = sample["order"]
+
+    # Fixed single-combo fast Round 1 solve (drop lowest-demand VA -> 9 offered subjects, 1..9 shifted ranks)
+    subjs_cfg = []
+    for c in cohort["suggested_config"]:
+        if c["subject"] == "VA":
+            subjs_cfg.append({**c, "min_classes": 0, "max_classes": 0})
+        else:
+            mc = max(1, c["max_classes"])
+            subjs_cfg.append({**c, "min_classes": mc, "max_classes": mc})
+
+    cfg = {
+        "block_names": ["X1", "X2", "X3"],
+        "allocation_mode": "cohort_satisfaction",
+        "scoring_target": "linear",
+        "subjects_config": subjs_cfg,
+    }
+    res = solve_scenarios(cohort["students"], cohort["subjects"], cfg, order_data=order)
+    sc = res["scenarios"][0]
+    baseline = baseline_from_stage1_scenario(sc, order_data=order, cohort_data=cohort)
+    baseline["source"] = "sample"
+    baseline["scenario_label"] = "Sample S3 Cohort (Round 1 Baseline)"
+    appeals = generate_sample_appeals_for_baseline(baseline)
+
+    _SAMPLE_STAGE2_CACHE = {"baseline": baseline, "appeals": appeals}
+    return {
+        "baseline": baseline,
+        "appeals": [dict(a) for a in appeals],
+    }

@@ -2,19 +2,38 @@
  * Subject Allocator frontend application (vanilla ES module, zero dependencies).
  */
 
+const DROP_NONE = "__NONE__";
+const ADD_EXTERNAL_3RD = "__EXTERNAL_3RD__";
+
 const state = {
-  cohort: null,         // Parsed cohort from /api/parse or /api/sample
-  order: null,          // Parsed allocation order from /api/parse-order or /api/sample
-  orderRawFile: null,   // { filename, base64 } or { filename, text } so changing format/type re-parses cleanly
+  activeStage: "initial", // "initial" | "appeals"
+  cohort: null,           // Parsed cohort from /api/parse or /api/sample
+  order: null,            // Parsed allocation order from /api/parse-order or /api/sample
+  orderRawFile: null,     // { filename, base64 } or { filename, text } so changing format/type re-parses cleanly
   blockNames: ["X1", "X2", "X3"],
   allocationMode: "cohort_satisfaction", // "cohort_satisfaction" | "strict_merit"
   scoringTarget: "both",                 // "both" | "linear" | "flat_top3_linear"
   subjectsConfig: [],
-  results: null,        // Response from /api/solve
+  results: null,          // Response from /api/solve
   activeScenarioSlug: null,
   activeTab: "summary",
   setupCollapsed: false,
   solving: false,
+  stage2: {
+    baseline: null,
+    orderRawFile: null,
+    capsOverride: {},
+    blockSwapMode: "allow_block_swaps", // "allow_block_swaps" | "strict_lock"
+    appealPriorityMode: "max_appeals",  // "max_appeals" | "merit_priority"
+    appeals: [],
+    editingIdx: null,
+    results: null,
+    activeTab: "audit",                 // "audit" | "changes" | "enrollment" | "students"
+    auditFilter: "all",                 // "all" | "granted" | "declined"
+    changesFilter: "all",               // "all" | "appeal_subject_change" | "silent_block_reslot"
+    setupCollapsed: false,
+    solving: false,
+  },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -47,7 +66,10 @@ async function apiJson(url, options = {}) {
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.error || `Request failed with status ${resp.status}`);
+    const err = new Error(data.error || `Request failed with status ${resp.status}`);
+    err.status = resp.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }
@@ -64,6 +86,7 @@ function clearAlert() {
 
 function syncUrlState() {
   const url = new URL(window.location.href);
+  url.searchParams.set("stage", state.activeStage);
   if (state.activeTab) {
     url.searchParams.set("tab", state.activeTab);
   }
@@ -72,19 +95,61 @@ function syncUrlState() {
   } else {
     url.searchParams.delete("scenario");
   }
+  if (state.stage2.activeTab) {
+    url.searchParams.set("s2tab", state.stage2.activeTab);
+  }
   window.history.replaceState({}, "", url.toString());
 }
 
 function readInitialUrlState() {
   const params = new URLSearchParams(window.location.search);
+  const stg = params.get("stage");
+  if (stg === "appeals" || stg === "initial") {
+    state.activeStage = stg;
+  }
   const tab = params.get("tab");
   if (tab === "summary" || tab === "students" || tab === "rosters") {
     state.activeTab = tab;
+  }
+  const s2tab = params.get("s2tab");
+  if (s2tab === "audit" || s2tab === "changes" || s2tab === "enrollment" || s2tab === "students") {
+    state.stage2.activeTab = s2tab;
   }
   const scen = params.get("scenario");
   if (scen) {
     state.activeScenarioSlug = scen;
   }
+}
+
+function updateHeaderStatus() {
+  const badge = $("cohortStatusBadge");
+  const topSampleBtn = $("btnLoadSampleTop");
+  if (state.activeStage === "appeals") {
+    const b = state.stage2.baseline;
+    if (b) {
+      badge.textContent = `Stage 2: ${b.total_students} students · ${state.stage2.appeals.length} appeal${state.stage2.appeals.length === 1 ? "" : "s"}`;
+    } else {
+      badge.textContent = "Stage 2: No Round 1 baseline";
+    }
+    topSampleBtn.textContent = "Load sample appeals";
+  } else {
+    if (state.cohort) {
+      badge.textContent = `${state.cohort.total_students} students (${state.cohort.subjects.length} subjects)`;
+    } else {
+      badge.textContent = "No cohort loaded";
+    }
+    topSampleBtn.textContent = "Load sample cohort";
+  }
+}
+
+function setActiveStage(stageName, shouldSync = true) {
+  state.activeStage = stageName === "appeals" ? "appeals" : "initial";
+  $("stage1Workspace").hidden = state.activeStage !== "initial";
+  $("stage2Workspace").hidden = state.activeStage !== "appeals";
+  $("btnStage1").setAttribute("aria-pressed", String(state.activeStage === "initial"));
+  $("btnStage2").setAttribute("aria-pressed", String(state.activeStage === "appeals"));
+  updateHeaderStatus();
+  if (shouldSync) syncUrlState();
 }
 
 function formatOrderValue(rank, raw, valueType) {
@@ -657,16 +722,21 @@ function renderScenarioStrip() {
         ? ` · ${sc.excluded_subjects.join(",")} excl (1..${sc.m_offered})`
         : "";
       return `
-        <button type="button" class="scenario-btn" data-slug="${escapeHtml(sc.slug)}" aria-pressed="${active}">
-          <span class="scenario-btn__title">${escapeHtml(sc.label)}</span>
-          <span class="scenario-btn__metrics">
-            <span>Top-${k}: ${sc.topk_seats}/${sc.total_seats} (${sc.topk_seats_pct}%)</span>
-            <span>Sum: ${sc.total_rank_sum}</span>
-          </span>
-          <span class="scenario-btn__sub">
-            Pen &gt;${k}: ${pen} · ${k + 1}th ${sc.rank_k1_seats} · ${k + 2}th+ ${sc.rank_k2_seats + sc.rank_k3_plus_seats} · Envy ${sc.justified_envy_count}${escapeHtml(excl)}
-          </span>
-        </button>
+        <div class="scenario-card" data-active="${active}">
+          <button type="button" class="scenario-btn" data-slug="${escapeHtml(sc.slug)}" aria-pressed="${active}">
+            <span class="scenario-btn__title">${escapeHtml(sc.label)}</span>
+            <span class="scenario-btn__metrics">
+              <span>Top-${k}: ${sc.topk_seats}/${sc.total_seats} (${sc.topk_seats_pct}%)</span>
+              <span>Sum: ${sc.total_rank_sum}</span>
+            </span>
+            <span class="scenario-btn__sub">
+              Pen &gt;${k}: ${pen} · ${k + 1}th ${sc.rank_k1_seats} · ${k + 2}th+ ${sc.rank_k2_seats + sc.rank_k3_plus_seats} · Envy ${sc.justified_envy_count}${escapeHtml(excl)}
+            </span>
+          </button>
+          <div class="scenario-card__footer">
+            <button type="button" class="btn btn--sm" data-proceed-slug="${escapeHtml(sc.slug)}">Proceed to Stage 2 · Appeals</button>
+          </div>
+        </div>
       `;
     })
     .join("");
@@ -677,6 +747,12 @@ function renderScenarioStrip() {
       renderScenarioStrip();
       renderActiveScenarioViews(getActiveScenario());
       syncUrlState();
+    });
+  });
+
+  strip.querySelectorAll("button[data-proceed-slug]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      proceedToStage2FromScenario(btn.dataset.proceedSlug);
     });
   });
 }
@@ -1132,13 +1208,1136 @@ function wireDropzone(zoneEl, inputEl, onFile) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Stage 2: Post-Result Appeals Workspace Logic
+// ---------------------------------------------------------------------------
+
+function formatAppealSubjectDisplay(val) {
+  if (!val) return "";
+  if (val === DROP_NONE) return "None (add 3rd in-school)";
+  if (val === ADD_EXTERNAL_3RD) return "External 3rd (free block)";
+  return String(val);
+}
+
+function getS2StudentById(idStr) {
+  const b = state.stage2.baseline;
+  if (!b) return null;
+  return (b.students || []).find((s) => s.id_str === String(idStr)) || null;
+}
+
+function getS2MeritInfo(studentId, subjectName) {
+  const b = state.stage2.baseline;
+  if (!b || !b.merit_active || !subjectName || subjectName === ADD_EXTERNAL_3RD || subjectName === DROP_NONE) {
+    return null;
+  }
+  const order = b.order;
+  const rank = order && order.order_ranks && order.order_ranks[studentId] ? order.order_ranks[studentId][subjectName] : null;
+  const raw = order && order.order_raw && order.order_raw[studentId] ? order.order_raw[studentId][subjectName] : null;
+  const cut = (b.subject_cutoffs && b.subject_cutoffs[subjectName]) || null;
+  const cutoffRank = cut ? cut.cutoff_rank : null;
+  const cutoffRaw = cut ? cut.cutoff_raw : null;
+  let met = null;
+  if (rank !== null && rank !== undefined) {
+    if (cut && !cut.oversubscribed && cutoffRank === null) met = true;
+    else if (cutoffRank !== null && cutoffRank !== undefined) {
+      met = rank <= cutoffRank || !(cut && cut.oversubscribed);
+    }
+  }
+  return { rank, raw, cutoffRank, cutoffRaw, met, valueType: b.merit_value_type };
+}
+
+function setS2SetupCollapsed(collapsed) {
+  state.stage2.setupCollapsed = collapsed;
+  $("s2SetupContent").hidden = collapsed;
+  $("btnS2ToggleSetup").setAttribute("aria-expanded", String(!collapsed));
+  $("btnS2ToggleSetup").textContent = collapsed ? "Edit appeals & rules" : "Collapse setup";
+}
+
+function setS2BlockSwapMode(mode) {
+  state.stage2.blockSwapMode = mode === "strict_lock" ? "strict_lock" : "allow_block_swaps";
+  $("btnS2SwapAllow").setAttribute("aria-pressed", String(state.stage2.blockSwapMode === "allow_block_swaps"));
+  $("btnS2SwapStrict").setAttribute("aria-pressed", String(state.stage2.blockSwapMode === "strict_lock"));
+  $("s2SwapHint").textContent =
+    state.stage2.blockSwapMode === "allow_block_swaps"
+      ? "100% of non-appealing students keep their exact Round 1 subjects; silent period shifts across multi-class sections are minimized and used only when needed to grant additional appeals."
+      : "Non-appealing students are strictly locked to their exact Round 1 (block -> subject) slots (0 silent block shifts). Only granted appeals can change blocks/subjects via open seats or mutual swaps.";
+}
+
+function setS2AppealPriorityMode(mode) {
+  state.stage2.appealPriorityMode = mode === "merit_priority" ? "merit_priority" : "max_appeals";
+  $("btnS2PrioMax").setAttribute("aria-pressed", String(state.stage2.appealPriorityMode === "max_appeals"));
+  $("btnS2PrioMerit").setAttribute("aria-pressed", String(state.stage2.appealPriorityMode === "merit_priority"));
+  $("s2PrioHint").textContent =
+    state.stage2.appealPriorityMode === "max_appeals"
+      ? "Maximizes total granted appeals (primary over backup), breaking ties by subject allocation order, preference improvement, and minimal block shifts."
+      : "Ranks contested seats by per-subject allocation order on the requested Add subject (falling back to preference improvement if no order is loaded), allowing non-competing swap chains with zero justified envy among appellants.";
+}
+
+async function proceedToStage2FromScenario(slug) {
+  if (!state.results || !state.results.scenarios.length) return;
+  const sc = state.results.scenarios.find((s) => s.slug === slug) || getActiveScenario();
+  if (!sc) return;
+  clearAlert();
+  try {
+    const data = await apiJson("/api/stage2/baseline-from-scenario", {
+      method: "POST",
+      body: JSON.stringify({
+        scenario: sc,
+        order: state.order && state.order.active ? state.order : null,
+        cohort: state.cohort,
+      }),
+    });
+    applyStage2Baseline(data.baseline, []);
+    setActiveStage("appeals", true);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  } catch (err) {
+    showAlert("Could not carry scenario to Stage 2", err.message);
+  }
+}
+
+function applyStage2Baseline(baseline, initialAppeals = null) {
+  state.stage2.baseline = baseline;
+  state.stage2.capsOverride = {};
+  state.stage2.results = null;
+  state.stage2.editingIdx = null;
+  if (initialAppeals !== null) {
+    state.stage2.appeals = initialAppeals;
+  }
+
+  const srcLabels = {
+    stage1_live: "Live from Stage 1",
+    file_upload: "Reloaded Round 1 file",
+    sample: "Bundled sample cohort",
+  };
+  const srcTag = srcLabels[baseline.source] || baseline.source;
+
+  $("s2SetupSummaryLine").textContent =
+    `${baseline.scenario_label || baseline.filename}: ${baseline.total_students} students across ${baseline.block_names.join(", ")} (${baseline.subjects.length} offered subjects).`;
+
+  const metaTags = [
+    `<span class="tag tag--accent">${escapeHtml(srcTag)}</span>`,
+    `<span class="tag">${escapeHtml(baseline.scenario_label || baseline.filename)}</span>`,
+    `<span class="tag">${baseline.total_students} students</span>`,
+    `<span class="tag">Blocks: ${escapeHtml(baseline.block_names.join(", "))}</span>`,
+    `<span class="tag">${baseline.subjects.length} offered subjects</span>`,
+  ];
+  if (baseline.has_external_electives) {
+    metaTags.push(
+      `<span class="tag">${baseline.reduced_load_students} reduced-load (external 3rd)</span>`
+    );
+  }
+  metaTags.push(
+    baseline.has_preference_ranks
+      ? `<span class="tag">Full 1..${baseline.subjects.length} ranks loaded</span>`
+      : `<span class="tag">Assigned ranks only (attach choices for full ranks)</span>`
+  );
+  metaTags.push(
+    baseline.merit_active
+      ? `<span class="tag tag--accent">Allocation order active</span>`
+      : `<span class="tag">No allocation order (preference tie-break)</span>`
+  );
+  $("s2BaselineMeta").innerHTML = metaTags.join("");
+
+  const warns = baseline.warnings || [];
+  if (warns.length > 0) {
+    $("s2BaselineWarnings").hidden = false;
+    $("s2BaselineWarningsBody").textContent = warns.join(" ");
+  } else {
+    $("s2BaselineWarnings").hidden = true;
+  }
+
+  renderS2OrderMeta();
+  renderS2CapsTable();
+  $("s2CapsDisclosure").hidden = false;
+  $("s2AppealsBand").hidden = false;
+  $("s2EmptyState").hidden = true;
+  $("s2ResultsSection").hidden = true;
+  $("btnS2ToggleSetup").hidden = true;
+  setS2SetupCollapsed(false);
+
+  cancelS2Edit();
+  renderS2StudentPicker();
+  renderS2QueueTable();
+  updateHeaderStatus();
+}
+
+function renderS2OrderMeta() {
+  const b = state.stage2.baseline;
+  const el = $("s2OrderMeta");
+  const clearBtn = $("btnS2ClearOrder");
+  if (!b || !b.order || !b.order.active) {
+    el.innerHTML = `<span class="tag">No Stage 2 allocation order attached</span>`;
+    clearBtn.disabled = true;
+    return;
+  }
+  clearBtn.disabled = false;
+  const ord = b.order;
+  el.innerHTML = `
+    <span class="tag tag--accent">${escapeHtml(ord.filename || "Allocation order")}</span>
+    <span class="tag">${escapeHtml(ord.detected_format)}</span>
+    <span class="tag">${ord.total_matched_students}/${b.total_students} matched</span>
+  `;
+}
+
+function renderS2CapsTable() {
+  const b = state.stage2.baseline;
+  if (!b) return;
+  const tbody = $("s2CapsBody");
+  tbody.innerHTML = (b.block_classes || [])
+    .map((bc) => {
+      const key = `${bc.block}::${bc.subject}`;
+      const curCap = state.stage2.capsOverride[key] ?? bc.cap;
+      const lbl = bc.sections > 1 ? `${bc.subject} (${bc.sections} classes)` : bc.subject;
+      return `
+        <tr>
+          <td>${escapeHtml(bc.block)}</td>
+          <td class="subj-name">${escapeHtml(lbl)}</td>
+          <td class="num">${bc.enrolled}</td>
+          <td class="num">
+            <input type="number" class="input input--num" min="1" max="300" value="${curCap}"
+              aria-label="${escapeHtml(bc.block)} ${escapeHtml(bc.subject)} max size"
+              data-cap-key="${escapeHtml(key)}" data-default-cap="${bc.cap}">
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  tbody.querySelectorAll("input[data-cap-key]").forEach((inp) => {
+    inp.addEventListener("change", () => {
+      const key = inp.dataset.capKey;
+      const defCap = Number(inp.dataset.defaultCap);
+      const val = Math.max(1, parseInt(inp.value, 10) || defCap);
+      inp.value = String(val);
+      if (val === defCap) {
+        delete state.stage2.capsOverride[key];
+      } else {
+        state.stage2.capsOverride[key] = val;
+      }
+    });
+  });
+}
+
+function renderS2StudentPicker(preferredId = null) {
+  const b = state.stage2.baseline;
+  if (!b) return;
+  const q = ($("s2StudentSearch").value || "").trim().toLowerCase();
+  const sel = $("s2StudentSelect");
+  const prevId = preferredId || sel.value;
+
+  const matches = (b.students || []).filter((st) => {
+    if (!q) return true;
+    const hay = `${st.class} #${st.num} ${st.class}-${st.num} ${st.id_str} ${st.name} ${st.chi_name}`.toLowerCase();
+    return hay.includes(q);
+  });
+
+  if (!matches.length) {
+    sel.innerHTML = `<option value="">No matching students</option>`;
+    $("s2StudentTimetable").innerHTML = `<span class="merit-note">No students match your filter.</span>`;
+    return;
+  }
+
+  sel.innerHTML = matches
+    .map((st) => {
+      const chi = st.chi_name ? ` ${st.chi_name}` : "";
+      const extTag = st.required_electives < b.n_blocks ? " [Ext 3rd]" : "";
+      return `<option value="${escapeHtml(st.id_str)}">${escapeHtml(`${st.class} #${st.num} · ${st.id_str} · ${st.name}${chi}${extTag}`)}</option>`;
+    })
+    .join("");
+
+  if (prevId && matches.some((st) => st.id_str === prevId)) {
+    sel.value = prevId;
+  }
+  renderS2SelectedStudentDetails();
+}
+
+function renderS2SelectedStudentDetails(preset = null) {
+  const b = state.stage2.baseline;
+  if (!b) return;
+  const stuId = $("s2StudentSelect").value;
+  const st = getS2StudentById(stuId);
+  if (!st) return;
+
+  // Render Round 1 timetable strip
+  const slotTags = st.round1_assignments
+    .map((a) => {
+      if (a.is_external) {
+        return `<span class="tag">${escapeHtml(a.block)}: ${escapeHtml(a.subject)} (3rd Ext)</span>`;
+      }
+      const rk = a.rank_ordinal ? ` (${a.rank_ordinal})` : "";
+      const mr = b.merit_active && a.merit_rank !== null && a.merit_rank !== undefined
+        ? ` · ${formatOrderValue(a.merit_rank, a.merit_raw, b.merit_value_type)}`
+        : "";
+      return `<span class="tag tag--accent">${escapeHtml(a.block)}: ${escapeHtml(a.subject + rk + mr)}</span>`;
+    })
+    .join("");
+
+  const ext4 = (st.external_4th || []).length
+    ? `<span class="tag">4th Ext: ${escapeHtml(st.external_4th.join(", "))}</span>`
+    : "";
+  $("s2StudentTimetable").innerHTML = `<span class="field__label">Round 1:</span> ${slotTags} ${ext4}`;
+
+  const r1InSchool = st.round1_assignments.filter((a) => !a.is_external).map((a) => a.subject);
+  const r1Set = new Set(r1InSchool);
+  const hasFreeBlock = r1InSchool.length < b.n_blocks;
+
+  // Populate Drop 1 & Drop 2
+  const dropOptions = r1InSchool.map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`);
+  if (hasFreeBlock) {
+    dropOptions.push(`<option value="${DROP_NONE}">None (add 3rd in-school)</option>`);
+  }
+  $("s2DropSelect").innerHTML = dropOptions.join("");
+  $("s2Drop2Select").innerHTML = `<option value="">— None —</option>` + dropOptions.join("");
+
+  // Populate Add 1, Backup Add, and Add 2 (annotate with shifted rank & merit vs R1 cut-off)
+  const availSubjs = b.subjects.filter((s) => !r1Set.has(s));
+  const addOptionHtml = (s) => {
+    const hints = [];
+    if (st.ranks && st.ranks.length === b.subjects.length) {
+      const idx = b.subjects.indexOf(s);
+      if (idx >= 0) hints.push(rankOrdinal(st.ranks[idx]));
+    }
+    const mi = getS2MeritInfo(st.id_str, s);
+    if (mi && mi.rank !== null && mi.rank !== undefined) {
+      let mStr = formatOrderValue(mi.rank, mi.raw, mi.valueType);
+      if (mi.cutoffRank !== null && mi.cutoffRank !== undefined) {
+        mStr += mi.met ? ` <= cut #${mi.cutoffRank}` : ` > cut #${mi.cutoffRank}`;
+      }
+      hints.push(mStr);
+    }
+    const suffix = hints.length ? ` (${hints.join(" · ")})` : "";
+    return `<option value="${escapeHtml(s)}">${escapeHtml(s + suffix)}</option>`;
+  };
+
+  const addOpts = availSubjs.map(addOptionHtml);
+  if (r1InSchool.length >= 2) {
+    addOpts.push(`<option value="${ADD_EXTERNAL_3RD}">External 3rd (free block)</option>`);
+  }
+  $("s2AddSelect").innerHTML = addOpts.join("");
+  $("s2BackupSelect").innerHTML = `<option value="">— None —</option>` + addOpts.join("");
+  $("s2Add2Select").innerHTML = `<option value="">— None —</option>` + addOpts.join("");
+
+  if (preset) {
+    if (preset.drop_subject) $("s2DropSelect").value = preset.drop_subject;
+    if (preset.add_subject) $("s2AddSelect").value = preset.add_subject;
+    $("s2BackupSelect").value = preset.backup_add || "";
+    $("s2OverrideSelect").value = preset.override || "auto";
+    $("s2NoteInput").value = preset.note || "";
+    $("s2Drop2Select").value = preset.drop_subject_2 || "";
+    $("s2Add2Select").value = preset.add_subject_2 || "";
+    $("s2Pair2Disclosure").open = Boolean(preset.drop_subject_2 || preset.add_subject_2);
+  }
+  $("s2BuilderHelper").textContent = "";
+}
+
+function cancelS2Edit() {
+  state.stage2.editingIdx = null;
+  $("s2EditingBadge").hidden = true;
+  $("btnS2SaveAppeal").textContent = "Add appeal to queue";
+  $("btnS2CancelEdit").hidden = true;
+  $("s2BackupSelect").value = "";
+  $("s2OverrideSelect").value = "auto";
+  $("s2NoteInput").value = "";
+  $("s2Drop2Select").value = "";
+  $("s2Add2Select").value = "";
+  $("s2Pair2Disclosure").open = false;
+  $("s2BuilderHelper").textContent = "";
+}
+
+async function handleS2SaveAppeal() {
+  const b = state.stage2.baseline;
+  if (!b) return;
+  const studentId = $("s2StudentSelect").value;
+  const drop1 = $("s2DropSelect").value;
+  const add1 = $("s2AddSelect").value;
+  const backup1 = $("s2BackupSelect").value || null;
+  const override = $("s2OverrideSelect").value || "auto";
+  const note = $("s2NoteInput").value.trim();
+  const drop2 = $("s2Drop2Select").value || null;
+  const add2 = $("s2Add2Select").value || null;
+
+  const helper = $("s2BuilderHelper");
+  helper.classList.remove("field__helper--error");
+  helper.textContent = "";
+
+  const candidate = {
+    appeal_id:
+      state.stage2.editingIdx !== null
+        ? state.stage2.appeals[state.stage2.editingIdx].appeal_id
+        : `AP-${String(state.stage2.appeals.length + 1).padStart(3, "0")}`,
+    student_id: studentId,
+    drop_subject: drop1,
+    add_subject: add1,
+    backup_add: backup1,
+    drop_subject_2: drop2,
+    add_subject_2: add2,
+    override,
+    note,
+  };
+
+  try {
+    const res = await apiJson("/api/stage2/validate-appeals", {
+      method: "POST",
+      body: JSON.stringify({ baseline: b, appeals: [candidate] }),
+    });
+    if (res.validation.error_count > 0) {
+      helper.classList.add("field__helper--error");
+      helper.textContent = res.validation.errors[0].message;
+      return;
+    }
+    const cleanItem = res.appeals[0];
+    if (state.stage2.editingIdx !== null) {
+      state.stage2.appeals[state.stage2.editingIdx] = cleanItem;
+      cancelS2Edit();
+    } else {
+      // Avoid exact duplicate (student_id, drop_subject, add_subject)
+      const dupIdx = state.stage2.appeals.findIndex(
+        (a) =>
+          a.student_id === cleanItem.student_id &&
+          a.drop_subject === cleanItem.drop_subject &&
+          a.add_subject === cleanItem.add_subject
+      );
+      if (dupIdx >= 0) {
+        state.stage2.appeals[dupIdx] = cleanItem;
+        helper.textContent = "Updated existing matching appeal in queue.";
+      } else {
+        state.stage2.appeals.push(cleanItem);
+        helper.textContent = "Appeal added to queue.";
+      }
+      $("s2BackupSelect").value = "";
+      $("s2OverrideSelect").value = "auto";
+      $("s2NoteInput").value = "";
+      $("s2Drop2Select").value = "";
+      $("s2Add2Select").value = "";
+      $("s2Pair2Disclosure").open = false;
+    }
+    if (res.validation.warning_count > 0) {
+      helper.textContent = res.validation.warnings[0].message;
+    }
+    renderS2QueueTable();
+    updateHeaderStatus();
+  } catch (err) {
+    helper.classList.add("field__helper--error");
+    helper.textContent = err.message;
+  }
+}
+
+function renderS2QueueTable() {
+  const b = state.stage2.baseline;
+  const tbody = $("s2QueueBody");
+  const appeals = state.stage2.appeals;
+  const clearBtn = $("btnS2ClearQueue");
+  clearBtn.disabled = appeals.length === 0;
+
+  if (!appeals.length) {
+    tbody.innerHTML = `
+      <tr>
+        <td colspan="7"><span class="merit-note">No appeals queued yet. Use the builder above, import a spreadsheet, or load sample Stage 2 appeals.</span></td>
+      </tr>
+    `;
+    $("s2QueueMeta").textContent = "0 appeals queued.";
+    return;
+  }
+
+  const distinctStu = new Set(appeals.map((a) => a.student_id)).size;
+  const forcedAppr = appeals.filter((a) => a.override === "force_approve").length;
+  const forcedRej = appeals.filter((a) => a.override === "force_reject").length;
+  const totalPairs = appeals.reduce((acc, a) => acc + (a.drop_subject_2 && a.add_subject_2 ? 2 : 1), 0);
+  const forcedNote =
+    forcedAppr || forcedRej ? ` · ${forcedAppr} force approve, ${forcedRej} force reject` : "";
+  $("s2QueueMeta").textContent = `${totalPairs} appeal request${totalPairs === 1 ? "" : "s"} across ${distinctStu} student${distinctStu === 1 ? "" : "s"}${forcedNote}.`;
+
+  tbody.innerHTML = appeals
+    .map((ap, idx) => {
+      const st = getS2StudentById(ap.student_id);
+      const r1Text = st
+        ? st.round1_assignments.map((a) => `${a.block}: ${a.is_external ? "Free" : a.subject}`).join(" · ")
+        : "";
+      const mainMove = `${formatAppealSubjectDisplay(ap.drop_subject)} → ${formatAppealSubjectDisplay(ap.add_subject)}`;
+      const bakHtml = ap.backup_add
+        ? `<div class="merit-note">Backup: ${escapeHtml(formatAppealSubjectDisplay(ap.backup_add))}</div>`
+        : "";
+      const pair2Html =
+        ap.drop_subject_2 && ap.add_subject_2
+          ? `<div class="merit-note">Pair 2: ${escapeHtml(formatAppealSubjectDisplay(ap.drop_subject_2))} → ${escapeHtml(formatAppealSubjectDisplay(ap.add_subject_2))}</div>`
+          : "";
+
+      let meritCell = "—";
+      if (b && b.merit_active) {
+        const mi = getS2MeritInfo(ap.student_id, ap.add_subject);
+        if (mi && mi.rank !== null && mi.rank !== undefined) {
+          const rankStr = formatOrderValue(mi.rank, mi.raw, mi.valueType);
+          const cutStr =
+            mi.cutoffRank !== null && mi.cutoffRank !== undefined
+              ? ` / cut ${formatOrderValue(mi.cutoffRank, mi.cutoffRaw, mi.valueType)}`
+              : "";
+          const badge =
+            mi.met === true
+              ? `<span class="tag tag--success">Met R1</span>`
+              : mi.met === false
+                ? `<span class="tag tag--error">Below R1</span>`
+                : "";
+          meritCell = `${escapeHtml(rankStr + cutStr)} ${badge}`;
+        }
+      }
+
+      const rowCls = state.stage2.editingIdx === idx ? ' class="is-active-row"' : "";
+      return `
+        <tr${rowCls}>
+          <td>
+            <div class="subj-name">${escapeHtml(ap.class)} #${ap.num} ${escapeHtml(ap.name)}</div>
+            <div class="merit-note">${escapeHtml(ap.student_id)} ${escapeHtml(ap.chi_name || "")}</div>
+          </td>
+          <td class="s2-slots-mono">${escapeHtml(r1Text)}</td>
+          <td>
+            <div class="subj-name">${escapeHtml(mainMove)}</div>
+            ${bakHtml}
+            ${pair2Html}
+          </td>
+          <td class="num">${meritCell}</td>
+          <td>
+            <select class="select s2-override-select" aria-label="Override for ${escapeHtml(ap.name)}" data-override-idx="${idx}">
+              <option value="auto" ${ap.override === "auto" ? "selected" : ""}>Auto (Optimize)</option>
+              <option value="force_approve" ${ap.override === "force_approve" ? "selected" : ""}>Force Approve</option>
+              <option value="force_reject" ${ap.override === "force_reject" ? "selected" : ""}>Force Reject</option>
+            </select>
+          </td>
+          <td class="s2-reason-cell">${escapeHtml(ap.note || "")}</td>
+          <td>
+            <div class="s2-actions-cell">
+              <button type="button" class="btn btn--sm" data-edit-idx="${idx}">Edit</button>
+              <button type="button" class="btn btn--sm btn--ghost" data-remove-idx="${idx}">Remove</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  tbody.querySelectorAll("select[data-override-idx]").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const idx = Number(sel.dataset.overrideIdx);
+      state.stage2.appeals[idx].override = sel.value;
+      renderS2QueueTable();
+    });
+  });
+
+  tbody.querySelectorAll("button[data-edit-idx]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.editIdx);
+      const ap = state.stage2.appeals[idx];
+      if (!ap) return;
+      state.stage2.editingIdx = idx;
+      $("s2StudentSearch").value = "";
+      renderS2StudentPicker(ap.student_id);
+      renderS2SelectedStudentDetails(ap);
+      $("s2EditingBadge").hidden = false;
+      $("btnS2SaveAppeal").textContent = "Update appeal";
+      $("btnS2CancelEdit").hidden = false;
+      renderS2QueueTable();
+    });
+  });
+
+  tbody.querySelectorAll("button[data-remove-idx]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.removeIdx);
+      state.stage2.appeals.splice(idx, 1);
+      if (state.stage2.editingIdx === idx) cancelS2Edit();
+      else if (state.stage2.editingIdx !== null && state.stage2.editingIdx > idx) {
+        state.stage2.editingIdx -= 1;
+      }
+      renderS2QueueTable();
+      updateHeaderStatus();
+    });
+  });
+}
+
+async function handleS2Round1Upload(file) {
+  clearAlert();
+  try {
+    const b64 = await readFileAsBase64(file);
+    const data = await apiJson("/api/stage2/parse-round1", {
+      method: "POST",
+      body: JSON.stringify({ filename: file.name, content_base64: b64 }),
+    });
+    applyStage2Baseline(data.baseline, []);
+  } catch (err) {
+    showAlert("Could not parse Round 1 result file", err.message);
+  }
+}
+
+async function handleS2ChoicesUpload(file) {
+  if (!state.stage2.baseline) {
+    showAlert("Load Round 1 baseline first", "Upload a Round 1 result file or proceed from Stage 1 before attaching choices.");
+    return;
+  }
+  clearAlert();
+  try {
+    const b64 = await readFileAsBase64(file);
+    const data = await apiJson("/api/stage2/attach-choices", {
+      method: "POST",
+      body: JSON.stringify({ baseline: state.stage2.baseline, filename: file.name, content_base64: b64 }),
+    });
+    applyStage2Baseline(data.baseline, null);
+  } catch (err) {
+    showAlert("Could not attach student choices", err.message);
+  }
+}
+
+async function parseS2OrderFromSource(source) {
+  if (!state.stage2.baseline) {
+    showAlert("Load Round 1 baseline first", "Upload a Round 1 result file or proceed from Stage 1 before attaching allocation order.");
+    return;
+  }
+  clearAlert();
+  try {
+    const payload = {
+      baseline: state.stage2.baseline,
+      filename: source.filename,
+      format_hint: $("s2OrderFormatSelect").value,
+      value_type: $("s2OrderValueTypeSelect").value,
+    };
+    if (source.base64) payload.content_base64 = source.base64;
+    if (source.text !== undefined) payload.text = source.text;
+    const data = await apiJson("/api/stage2/attach-order", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    state.stage2.orderRawFile = source;
+    applyStage2Baseline(data.baseline, null);
+  } catch (err) {
+    showAlert("Could not attach allocation order", err.message);
+  }
+}
+
+async function handleS2OrderUpload(file) {
+  try {
+    const b64 = await readFileAsBase64(file);
+    await parseS2OrderFromSource({ filename: file.name, base64: b64 });
+  } catch (err) {
+    showAlert("Could not read allocation order file", err.message);
+  }
+}
+
+async function handleS2ImportAppealsSource(source) {
+  const b = state.stage2.baseline;
+  if (!b) {
+    showAlert("Load Round 1 baseline first", "Load a Round 1 baseline before importing appeals.");
+    return;
+  }
+  clearAlert();
+  try {
+    const payload = { baseline: b, filename: source.filename };
+    if (source.base64) payload.content_base64 = source.base64;
+    if (source.text !== undefined) payload.text = source.text;
+    const res = await apiJson("/api/stage2/parse-appeals", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+
+    const replace = Boolean($("s2ImportReplaceCheck").checked);
+    if (replace) {
+      state.stage2.appeals = res.appeals || [];
+    } else {
+      const existingKeys = new Set(
+        state.stage2.appeals.map((a) => `${a.student_id}|${a.drop_subject}|${a.add_subject}`)
+      );
+      for (const ap of res.appeals || []) {
+        const k = `${ap.student_id}|${ap.drop_subject}|${ap.add_subject}`;
+        if (!existingKeys.has(k)) {
+          existingKeys.add(k);
+          state.stage2.appeals.push(ap);
+        }
+      }
+    }
+
+    const val = res.validation;
+    const box = $("s2AppealValidationBox");
+    if (val && (val.error_count > 0 || val.warning_count > 0)) {
+      box.hidden = false;
+      box.classList.toggle("alert--info", val.error_count === 0);
+      $("s2AppealValidationTitle").textContent =
+        `Imported ${val.valid_count} valid appeal(s)` +
+        (val.error_count ? ` · ${val.error_count} invalid row(s) skipped` : "") +
+        (val.warning_count ? ` · ${val.warning_count} warning(s)` : "");
+      const msgs = [
+        ...(val.errors || []).slice(0, 6).map((e) => `Row ${e.row} (${e.student}): ${e.message}`),
+        ...(val.warnings || []).slice(0, 4).map((w) => `Row ${w.row} (${w.student}): ${w.message}`),
+      ];
+      $("s2AppealValidationBody").textContent = msgs.join(" ");
+    } else {
+      box.hidden = false;
+      box.classList.add("alert--info");
+      $("s2AppealValidationTitle").textContent = `Imported ${val ? val.valid_count : 0} valid appeal(s)`;
+      $("s2AppealValidationBody").textContent = "All appeal rows passed strict Round 1 validation.";
+    }
+
+    renderS2QueueTable();
+    updateHeaderStatus();
+  } catch (err) {
+    showAlert("Could not import appeals", err.message);
+  }
+}
+
+async function handleS2LoadSample() {
+  clearAlert();
+  const btn = $("btnS2LoadSample");
+  const origTxt = btn.textContent;
+  btn.disabled = true;
+  btn.innerHTML = `<span class="btn__spinner" aria-hidden="true"></span>Loading sample...`;
+  try {
+    const data = await apiJson("/api/stage2/sample");
+    setActiveStage("appeals", true);
+    applyStage2Baseline(data.baseline, data.appeals || []);
+  } catch (err) {
+    showAlert("Could not load sample Stage 2 appeals", err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = origTxt;
+  }
+}
+
+async function handleS2RunOptimize() {
+  const b = state.stage2.baseline;
+  if (!b || state.stage2.solving) return;
+  clearAlert();
+  state.stage2.solving = true;
+
+  const btn = $("btnS2RunOptimize");
+  btn.disabled = true;
+  btn.innerHTML = `<span class="btn__spinner" aria-hidden="true"></span>Optimizing appeals...`;
+
+  $("s2EmptyState").hidden = true;
+  $("s2ResultsSection").hidden = true;
+  $("s2LoadingState").hidden = false;
+  $("s2LoadingMessage").textContent =
+    state.stage2.appealPriorityMode === "merit_priority"
+      ? "Running lexicographic merit-priority MILP with zero justified envy audit..."
+      : "Finding globally optimal direct fills, multi-way swap chains, and minimal block shifts...";
+
+  try {
+    const res = await apiJson("/api/stage2/solve", {
+      method: "POST",
+      body: JSON.stringify({
+        baseline: b,
+        appeals: state.stage2.appeals,
+        block_swap_mode: state.stage2.blockSwapMode,
+        appeal_priority_mode: state.stage2.appealPriorityMode,
+        class_caps_override: state.stage2.capsOverride,
+      }),
+    });
+    state.stage2.results = res;
+    $("btnS2ToggleSetup").hidden = false;
+    setS2SetupCollapsed(true);
+    renderStage2Results();
+    syncUrlState();
+  } catch (err) {
+    const title = err.status === 409 ? "Conflicting Force Approve overrides or class capacity" : "Stage 2 appeal optimization failed";
+    showAlert(title, err.message);
+  } finally {
+    state.stage2.solving = false;
+    btn.disabled = false;
+    btn.textContent = "Run Stage 2 appeal optimization";
+    $("s2LoadingState").hidden = true;
+  }
+}
+
+function renderStage2Results() {
+  const res = state.stage2.results;
+  if (!res) return;
+  const sm = res.summary;
+  const k = res.n_blocks;
+
+  $("s2EmptyState").hidden = true;
+  $("s2ResultsSection").hidden = false;
+
+  const swapTxt = res.block_swap_mode === "allow_block_swaps" ? "Allow silent block swaps" : "Strict block lock";
+  const prioTxt = res.appeal_priority_mode === "merit_priority" ? "Subject merit priority" : "Max granted appeals";
+  $("s2SolveNote").textContent =
+    `${swapTxt} · ${prioTxt} · Solved exact MILP in ${res.solve_seconds}s (${sm.total_changed_students} total students updated).`;
+
+  // 1. KPI Strip
+  const topDelta = sm.topk_seats_delta;
+  const topDeltaStr = topDelta > 0 ? `+${topDelta}` : String(topDelta);
+  $("s2KpiRow").innerHTML = `
+    <div class="kpi-item">
+      <span class="kpi-item__label">Granted appeals</span>
+      <span class="kpi-item__value">${sm.granted_appeals}/${sm.total_appeals}</span>
+      <span class="kpi-item__detail">${sm.granted_pct}% · ${sm.granted_primary} pri · ${sm.granted_backup} bak${sm.granted_forced ? ` · ${sm.granted_forced} forced` : ""}</span>
+    </div>
+    <div class="kpi-item">
+      <span class="kpi-item__label">Direct vs swap chains</span>
+      <span class="kpi-item__value">${sm.direct_fills} / ${sm.swap_chains}</span>
+      <span class="kpi-item__detail">${sm.direct_fills} direct · ${sm.swap_chains} via swap chain</span>
+    </div>
+    <div class="kpi-item">
+      <span class="kpi-item__label">Non-appealing kept</span>
+      <span class="kpi-item__value">${sm.non_appealing_kept_pct}%</span>
+      <span class="kpi-item__detail">${sm.non_appealing_subjects_kept}/${sm.non_appealing_students} subjects unchanged</span>
+    </div>
+    <div class="kpi-item">
+      <span class="kpi-item__label">Silent block shifts</span>
+      <span class="kpi-item__value">${sm.silent_block_shifts_students}</span>
+      <span class="kpi-item__detail">${sm.silent_block_shifts_slots} period slot${sm.silent_block_shifts_slots === 1 ? "" : "s"} moved</span>
+    </div>
+    <div class="kpi-item">
+      <span class="kpi-item__label">Top-${k} (R1 &rarr; Final)</span>
+      <span class="kpi-item__value">${sm.round1_topk_seats} &rarr; ${sm.final_topk_seats}</span>
+      <span class="kpi-item__detail">${topDeltaStr} seats (${sm.round1_topk_pct}% &rarr; ${sm.final_topk_pct}%)</span>
+    </div>
+    <div class="kpi-item">
+      <span class="kpi-item__label">Appellant envy</span>
+      <span class="kpi-item__value">${sm.appellant_envy_count}</span>
+      <span class="kpi-item__detail">${res.appeal_priority_mode === "merit_priority" ? "Zero envy verified" : "Audited swap-outs"}</span>
+    </div>
+  `;
+
+  // Update filter button counts
+  const allCnt = (res.appeal_audit || []).length;
+  const grantCnt = (res.appeal_audit || []).filter((a) => a.granted).length;
+  const declCnt = allCnt - grantCnt;
+  $("btnS2FilterAll").textContent = `All (${allCnt})`;
+  $("btnS2FilterGranted").textContent = `Granted (${grantCnt})`;
+  $("btnS2FilterDeclined").textContent = `Declined (${declCnt})`;
+
+  renderS2AuditTable();
+  renderS2ChangesTable();
+  renderS2EnrollmentViews();
+  populateS2StudentFilters();
+  renderS2StudentsTable();
+  setActiveS2Tab(state.stage2.activeTab, false);
+}
+
+function statusBadgeHtml(item) {
+  const clsMap = {
+    granted: "tag--success",
+    swapped: "tag--swap",
+    backup_granted: "tag--backup",
+    forced: "tag--forced",
+    declined: "tag--error",
+  };
+  const cls = clsMap[item.status] || "";
+  return `<span class="tag ${cls}">${escapeHtml(item.status_label)}</span>`;
+}
+
+function renderS2AuditTable() {
+  const res = state.stage2.results;
+  if (!res) return;
+  const f = state.stage2.auditFilter;
+  const q = ($("s2AuditSearch").value || "").trim().toLowerCase();
+
+  const rows = (res.appeal_audit || []).filter((item) => {
+    if (f === "granted" && !item.granted) return false;
+    if (f === "declined" && item.granted) return false;
+    if (q) {
+      const hay = `${item.class} #${item.num} ${item.student_id} ${item.name} ${item.chi_name} ${item.drop_display} ${item.add_display} ${item.backup_display} ${item.status_label} ${item.explanation}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  $("s2AuditCount").textContent = `Showing ${rows.length} of ${(res.appeal_audit || []).length} appeal requests`;
+
+  if (!rows.length) {
+    $("s2AuditBody").innerHTML = `<tr><td colspan="7"><span class="merit-note">No appeal rows match this filter.</span></td></tr>`;
+    return;
+  }
+
+  $("s2AuditBody").innerHTML = rows
+    .map((item) => {
+      const reqMove = `${item.drop_display} → ${item.add_display}`;
+      const bakLine = item.backup_display ? `<div class="merit-note">Backup: ${escapeHtml(item.backup_display)}</div>` : "";
+      const ovLine = item.override !== "auto" ? `<div class="merit-note">Override: ${escapeHtml(item.override)}</div>` : "";
+
+      let meritHtml = "—";
+      if (res.merit_active && item.add_merit_display) {
+        const cutPart = item.add_r1_cutoff_display ? ` / cut ${item.add_r1_cutoff_display}` : "";
+        const metBadge =
+          item.met_r1_cutoff === true
+            ? `<div class="tag tag--success">Met R1 cut-off</div>`
+            : item.met_r1_cutoff === false
+              ? `<div class="tag tag--error">Below R1 cut-off</div>`
+              : "";
+        meritHtml = `<div>${escapeHtml(item.add_merit_display + cutPart)}</div>${metBadge}`;
+      } else if (item.drop_pref_rank && item.add_pref_rank) {
+        meritHtml = `<span class="merit-note">${rankOrdinal(item.drop_pref_rank)} &rarr; ${rankOrdinal(item.add_pref_rank)}</span>`;
+      }
+
+      return `
+        <tr>
+          <td>
+            <div class="subj-name">${escapeHtml(item.class)} #${item.num} ${escapeHtml(item.name)}</div>
+            <div class="merit-note">${escapeHtml(item.student_id)} ${escapeHtml(item.chi_name || "")}</div>
+          </td>
+          <td class="s2-slots-mono">${escapeHtml(item.round1_slots_str)}</td>
+          <td>
+            <div class="subj-name">${escapeHtml(reqMove)}</div>
+            ${bakLine}
+            ${ovLine}
+          </td>
+          <td class="num">${meritHtml}</td>
+          <td>${statusBadgeHtml(item)}</td>
+          <td class="s2-slots-mono">${escapeHtml(item.final_slots_str)}</td>
+          <td class="s2-reason-cell">${escapeHtml(item.explanation)}</td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function renderS2ChangesTable() {
+  const res = state.stage2.results;
+  if (!res) return;
+  const f = state.stage2.changesFilter;
+  const allChg = res.timetable_changes || [];
+  const rows = allChg.filter((c) => f === "all" || c.change_type === f);
+
+  const appealCnt = allChg.filter((c) => c.change_type === "appeal_subject_change").length;
+  const silentCnt = allChg.filter((c) => c.change_type === "silent_block_reslot").length;
+  $("btnS2ChgAll").textContent = `All changes (${allChg.length})`;
+  $("btnS2ChgAppeals").textContent = `Appeal subject changes (${appealCnt})`;
+  $("btnS2ChgSilent").textContent = `Silent block re-slots (${silentCnt})`;
+  $("s2ChangesCount").textContent = `Showing ${rows.length} of ${allChg.length} changed student${allChg.length === 1 ? "" : "s"}`;
+
+  if (!rows.length) {
+    $("s2ChangesBody").innerHTML = `<tr><td colspan="6"><span class="merit-note">No timetable changes in this category.</span></td></tr>`;
+    return;
+  }
+
+  $("s2ChangesBody").innerHTML = rows
+    .map((ch) => {
+      const badgeCls = ch.change_type === "appeal_subject_change" ? "tag--success" : "tag--swap";
+      return `
+        <tr>
+          <td><span class="tag ${badgeCls}">${escapeHtml(ch.change_label)}</span></td>
+          <td>
+            <div class="subj-name">${escapeHtml(ch.class)} #${ch.num} ${escapeHtml(ch.name)}</div>
+            <div class="merit-note">${escapeHtml(ch.student_id)} ${escapeHtml(ch.chi_name || "")}</div>
+          </td>
+          <td class="subj-name">${escapeHtml(ch.subject_change_str)}</td>
+          <td class="s2-slots-mono">${escapeHtml(ch.round1_slots_str)}</td>
+          <td class="s2-slots-mono">${escapeHtml(ch.final_slots_str)}</td>
+          <td class="s2-reason-cell">${escapeHtml(ch.reason)}</td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function renderS2EnrollmentViews() {
+  const res = state.stage2.results;
+  if (!res) return;
+
+  // Visual block columns with Round 1 -> Final delta & remaining vacancies
+  const blkExtCounts = res.block_external_counts || {};
+  $("s2BlocksGrid").innerHTML = res.block_names
+    .map((bn, bIdx) => {
+      const classes = (res.blocks && res.blocks[bn]) || [];
+      const totalEnr = classes.reduce((a, c) => a + c.enrolled, 0);
+      const totalCap = classes.reduce((a, c) => a + c.cap, 0);
+      const extCnt = Number(blkExtCounts[bn] || 0);
+      const headSummary = res.has_external_electives
+        ? `${totalEnr} in-school · ${extCnt} external`
+        : `${classes.length} classes, ${totalEnr}/${totalCap} seats`;
+
+      const rowsHtml = classes
+        .map((c) => {
+          const ratio = Math.min(1, c.cap ? c.enrolled / c.cap : 0);
+          let deltaHtml = "";
+          if (c.delta !== null && c.delta !== undefined) {
+            const dStr = c.delta > 0 ? `+${c.delta}` : String(c.delta);
+            const dCls = c.delta > 0 ? "delta-pos" : c.delta < 0 ? "delta-neg" : "merit-note";
+            deltaHtml = ` <span class="${dCls}">(${dStr})</span>`;
+          }
+          const vacTxt = c.vacancies > 0 ? `${c.vacancies} open` : "Full";
+          return `
+            <div class="block-row">
+              <div class="block-row__top">
+                <span class="block-row__subj">${escapeHtml(c.section_label)}</span>
+                <span class="block-row__size">${c.enrolled}/${c.cap}${deltaHtml} · ${vacTxt}</span>
+              </div>
+              <div class="cap-bar" aria-hidden="true">
+                <div class="cap-bar__fill" style="transform: scaleX(${ratio.toFixed(4)})"></div>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+
+      const extRow =
+        res.has_external_electives && extCnt > 0
+          ? `<div class="block-row block-row--external"><div class="block-row__top"><span class="block-row__subj">External / Free</span><span class="block-row__size">${extCnt} student${extCnt === 1 ? "" : "s"}</span></div></div>`
+          : "";
+
+      return `
+        <div class="block-col block-col--b${bIdx % 5}">
+          <div class="block-col__head">
+            <span class="block-col__name">${escapeHtml(bn)}</span>
+            <span class="block-col__count">${escapeHtml(headSummary)}</span>
+          </div>
+          <div class="block-rows">${rowsHtml}${extRow}</div>
+        </div>
+      `;
+    })
+    .join("");
+
+  // Tabular enrollment delta
+  $("s2EnrollmentBody").innerHTML = (res.class_enrollment || [])
+    .map((item) => {
+      const dStr = item.delta > 0 ? `+${item.delta}` : String(item.delta);
+      const dCls = item.delta > 0 ? "delta-pos" : item.delta < 0 ? "delta-neg" : "";
+      const cutStr =
+        res.merit_active && item.final_cutoff_rank !== null && item.final_cutoff_rank !== undefined
+          ? formatOrderValue(item.final_cutoff_rank, item.final_cutoff_raw, res.merit_value_type)
+          : "—";
+      return `
+        <tr>
+          <td>${escapeHtml(item.block)}</td>
+          <td class="subj-name">${escapeHtml(item.section_label)}</td>
+          <td class="num">${item.round1_enrolled}</td>
+          <td class="num">${item.final_enrolled}</td>
+          <td class="num ${dCls}">${dStr}</td>
+          <td class="num">${item.cap}</td>
+          <td class="num">${item.vacancies}</td>
+          <td class="num">${item.utilization_pct}%</td>
+          <td class="num">${escapeHtml(cutStr)}</td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function populateS2StudentFilters() {
+  const res = state.stage2.results;
+  if (!res) return;
+  const clsSel = $("s2FilterClassSelect");
+  const prev = clsSel.value;
+  const classes = Array.from(new Set((res.students || []).map((s) => s.class)));
+  clsSel.innerHTML = `<option value="all">All classes</option>` + classes.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
+  if (classes.includes(prev)) clsSel.value = prev;
+}
+
+function renderS2StudentsTable() {
+  const res = state.stage2.results;
+  if (!res) return;
+  const k = res.n_blocks;
+  const clsF = $("s2FilterClassSelect").value;
+  const chgF = $("s2FilterChangeSelect").value;
+  const q = ($("s2SearchStudentInput").value || "").trim().toLowerCase();
+
+  const filtered = (res.students || []).filter((st) => {
+    if (clsF !== "all" && st.class !== clsF) return false;
+    if (chgF === "changed" && st.change_status === "Unchanged") return false;
+    else if (chgF !== "all" && chgF !== "changed" && st.change_status !== chgF) return false;
+    if (q) {
+      const hay = `${st.id_str} ${st.name} ${st.chi_name} ${st.class} ${st.change_status}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  $("s2StudentsCount").textContent = `Showing ${filtered.length} of ${res.n_students} students`;
+
+  $("s2StudentsHead").innerHTML = `
+    <tr>
+      <th scope="col">Class</th>
+      <th scope="col" class="num">#</th>
+      <th scope="col">ID</th>
+      <th scope="col">Name</th>
+      <th scope="col">姓名</th>
+      <th scope="col">Status</th>
+      ${res.block_names.map((bn) => `<th scope="col">${escapeHtml(bn)}</th>`).join("")}
+      <th scope="col">External</th>
+      <th scope="col" class="num">Top-${k}</th>
+    </tr>
+  `;
+
+  $("s2StudentsBody").innerHTML = filtered
+    .map((st) => {
+      const stK = st.required_electives || k;
+      const statusBadge =
+        st.change_status === "Appeal Changed"
+          ? `<span class="tag tag--success">Appeal Changed</span>`
+          : st.change_status === "Silent Block Re-slot"
+            ? `<span class="tag tag--swap">Silent Re-slot</span>`
+            : `<span class="merit-note">Unchanged</span>`;
+      const blkCells = st.assignments
+        .map((a) => {
+          const tdCls = a.changed ? ' class="is-changed-slot"' : "";
+          if (a.is_external) {
+            return `<td${tdCls}><span class="subj-cell"><span>${escapeHtml(a.subject)}</span><span class="rank-pill rank-pill--ext">${escapeHtml(a.rank_ordinal)}</span></span></td>`;
+          }
+          const pillCls =
+            a.rank === null || a.rank === undefined
+              ? ""
+              : a.rank <= k
+                ? "rank-pill--top"
+                : a.rank === k + 1
+                  ? "rank-pill--miss"
+                  : "rank-pill--tail";
+          const rkHtml = a.rank_ordinal ? `<span class="rank-pill ${pillCls}">${escapeHtml(a.rank_ordinal)}</span>` : "";
+          return `<td${tdCls}><span class="subj-cell"><span>${escapeHtml(a.subject)}</span>${rkHtml}</span></td>`;
+        })
+        .join("");
+
+      return `
+        <tr>
+          <td>${escapeHtml(st.class)}</td>
+          <td class="num">${st.num}</td>
+          <td class="num">${escapeHtml(st.id_str)}</td>
+          <td>${escapeHtml(st.name)}</td>
+          <td>${escapeHtml(st.chi_name)}</td>
+          <td>${statusBadge}</td>
+          ${blkCells}
+          <td>${st.external_elective ? `<span class="tag">${escapeHtml(st.external_elective)}</span>` : ""}</td>
+          <td class="num">${st.topk_hits}/${stK}</td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function setActiveS2Tab(tabName, shouldSync = true) {
+  state.stage2.activeTab = tabName;
+  const map = {
+    audit: { btn: "s2TabAudit", panel: "s2PanelAudit" },
+    changes: { btn: "s2TabChanges", panel: "s2PanelChanges" },
+    enrollment: { btn: "s2TabEnrollment", panel: "s2PanelEnrollment" },
+    students: { btn: "s2TabStudents", panel: "s2PanelStudents" },
+  };
+  Object.entries(map).forEach(([key, ids]) => {
+    const active = key === tabName;
+    $(ids.btn).setAttribute("aria-selected", String(active));
+    $(ids.panel).hidden = !active;
+  });
+  if (shouldSync) syncUrlState();
+}
+
+function triggerStage2ExportDownload(endpoint, extraParams = {}) {
+  const res = state.stage2.results;
+  if (!res || !res.run_id) return;
+  const qs = new URLSearchParams({ run_id: res.run_id, ...extraParams });
+  window.location.href = `${endpoint}?${qs.toString()}`;
+}
+
 function init() {
   readInitialUrlState();
 
+  $("btnStage1").addEventListener("click", () => setActiveStage("initial", true));
+  $("btnStage2").addEventListener("click", () => setActiveStage("appeals", true));
+  $("btnS2BackToStage1").addEventListener("click", () => setActiveStage("initial", true));
+
   $("btnDismissAlert").addEventListener("click", clearAlert);
-  $("btnLoadSampleTop").addEventListener("click", handleLoadSample);
+  $("btnLoadSampleTop").addEventListener("click", () => {
+    if (state.activeStage === "appeals") handleS2LoadSample();
+    else handleLoadSample();
+  });
   $("btnLoadSampleEmpty").addEventListener("click", handleLoadSample);
   $("btnToggleSetup").addEventListener("click", () => setSetupCollapsed(!state.setupCollapsed));
+  $("btnProceedStage2").addEventListener("click", () => {
+    const sc = getActiveScenario();
+    if (sc) proceedToStage2FromScenario(sc.slug);
+  });
 
   wireDropzone($("choicesDropzone"), $("choicesFileInput"), handleChoicesUpload);
   wireDropzone($("orderDropzone"), $("orderFileInput"), handleOrderUpload);
@@ -1205,6 +2404,117 @@ function init() {
   $("btnDownloadStudentsCsv").addEventListener("click", () => triggerExportDownload("/api/export/csv", { kind: "students" }));
   $("btnDownloadRostersCsv").addEventListener("click", () => triggerExportDownload("/api/export/csv", { kind: "rosters" }));
   $("btnDownloadComparisonCsv").addEventListener("click", () => triggerExportDownload("/api/export/csv", { kind: "comparison" }));
+
+  // --- Stage 2 event wiring ---
+  $("btnS2LoadSample").addEventListener("click", handleS2LoadSample);
+  $("btnS2LoadSampleEmpty").addEventListener("click", handleS2LoadSample);
+  $("btnS2ToggleSetup").addEventListener("click", () => setS2SetupCollapsed(!state.stage2.setupCollapsed));
+
+  wireDropzone($("s2Round1Dropzone"), $("s2Round1FileInput"), handleS2Round1Upload);
+  wireDropzone($("s2ChoicesDropzone"), $("s2ChoicesFileInput"), handleS2ChoicesUpload);
+  wireDropzone($("s2OrderDropzone"), $("s2OrderFileInput"), handleS2OrderUpload);
+  wireDropzone($("s2AppealsDropzone"), $("s2AppealsFileInput"), async (file) => {
+    try {
+      const b64 = await readFileAsBase64(file);
+      await handleS2ImportAppealsSource({ filename: file.name, base64: b64 });
+    } catch (err) {
+      showAlert("Could not read appeals file", err.message);
+    }
+  });
+
+  $("s2OrderFormatSelect").addEventListener("change", () => {
+    if (state.stage2.orderRawFile) parseS2OrderFromSource(state.stage2.orderRawFile);
+  });
+  $("s2OrderValueTypeSelect").addEventListener("change", () => {
+    if (state.stage2.orderRawFile) parseS2OrderFromSource(state.stage2.orderRawFile);
+  });
+  $("btnS2ClearOrder").addEventListener("click", async () => {
+    if (!state.stage2.baseline) return;
+    state.stage2.orderRawFile = null;
+    try {
+      const data = await apiJson("/api/stage2/attach-order", {
+        method: "POST",
+        body: JSON.stringify({ baseline: state.stage2.baseline, format_hint: "blank" }),
+      });
+      applyStage2Baseline(data.baseline, null);
+    } catch (err) {
+      showAlert("Could not clear allocation order", err.message);
+    }
+  });
+
+  $("btnS2SwapAllow").addEventListener("click", () => setS2BlockSwapMode("allow_block_swaps"));
+  $("btnS2SwapStrict").addEventListener("click", () => setS2BlockSwapMode("strict_lock"));
+  $("btnS2PrioMax").addEventListener("click", () => setS2AppealPriorityMode("max_appeals"));
+  $("btnS2PrioMerit").addEventListener("click", () => setS2AppealPriorityMode("merit_priority"));
+  $("btnS2ResetCaps").addEventListener("click", () => {
+    state.stage2.capsOverride = {};
+    renderS2CapsTable();
+  });
+
+  $("s2StudentSearch").addEventListener("input", () => renderS2StudentPicker());
+  $("s2StudentSelect").addEventListener("change", () => renderS2SelectedStudentDetails());
+  $("btnS2SaveAppeal").addEventListener("click", handleS2SaveAppeal);
+  $("btnS2CancelEdit").addEventListener("click", () => {
+    cancelS2Edit();
+    renderS2QueueTable();
+  });
+
+  $("btnS2ImportPaste").addEventListener("click", () => {
+    const text = $("s2AppealsPasteInput").value.trim();
+    if (!text) {
+      showAlert("Nothing to import", "Paste at least a header row (ID, Drop, Add) and one appeal row.");
+      return;
+    }
+    handleS2ImportAppealsSource({ filename: "pasted_appeals.csv", text });
+  });
+  $("btnS2DismissValidation").addEventListener("click", () => {
+    $("s2AppealValidationBox").hidden = true;
+  });
+  $("btnS2ClearQueue").addEventListener("click", () => {
+    state.stage2.appeals = [];
+    cancelS2Edit();
+    renderS2QueueTable();
+    updateHeaderStatus();
+  });
+  $("btnS2RunOptimize").addEventListener("click", handleS2RunOptimize);
+
+  document.querySelectorAll(".tab-btn[data-s2tab]").forEach((btn) => {
+    btn.addEventListener("click", () => setActiveS2Tab(btn.dataset.s2tab, true));
+  });
+
+  document.querySelectorAll("button[data-audit-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.stage2.auditFilter = btn.dataset.auditFilter;
+      document.querySelectorAll("button[data-audit-filter]").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b === btn));
+      });
+      renderS2AuditTable();
+    });
+  });
+  $("s2AuditSearch").addEventListener("input", renderS2AuditTable);
+
+  document.querySelectorAll("button[data-chg-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.stage2.changesFilter = btn.dataset.chgFilter;
+      document.querySelectorAll("button[data-chg-filter]").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b === btn));
+      });
+      renderS2ChangesTable();
+    });
+  });
+
+  $("s2FilterClassSelect").addEventListener("change", renderS2StudentsTable);
+  $("s2FilterChangeSelect").addEventListener("change", renderS2StudentsTable);
+  $("s2SearchStudentInput").addEventListener("input", renderS2StudentsTable);
+
+  $("btnS2DownloadXlsx").addEventListener("click", () => triggerStage2ExportDownload("/api/stage2/export/xlsx"));
+  $("btnS2DownloadZip").addEventListener("click", () => triggerStage2ExportDownload("/api/stage2/export/zip"));
+  $("btnS2DownloadAuditCsv").addEventListener("click", () => triggerStage2ExportDownload("/api/stage2/export/csv", { kind: "audit" }));
+  $("btnS2DownloadChangesCsv").addEventListener("click", () => triggerStage2ExportDownload("/api/stage2/export/csv", { kind: "changes" }));
+  $("btnS2DownloadStudentsCsv").addEventListener("click", () => triggerStage2ExportDownload("/api/stage2/export/csv", { kind: "students" }));
+
+  // Apply initial stage visibility
+  setActiveStage(state.activeStage, false);
 }
 
 init();

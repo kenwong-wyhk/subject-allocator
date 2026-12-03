@@ -24,6 +24,10 @@
         </span>
         <span class="brand__title">Subject Allocator</span>
       </a>
+      <nav class="stage-switcher" aria-label="Allocation workflow stage">
+        <button id="btnStage1" type="button" class="stage-switcher__btn" aria-pressed="true">Stage 1 · Initial Allocation</button>
+        <button id="btnStage2" type="button" class="stage-switcher__btn" aria-pressed="false">Stage 2 · Post-Result Appeals</button>
+      </nav>
       <div class="header-actions">
         <span id="cohortStatusBadge" class="cohort-status" role="status" aria-live="polite">No cohort loaded</span>
         <button id="btnLoadSampleTop" type="button" class="btn">Load sample cohort</button>
@@ -32,7 +36,7 @@
   </header>
 
   <main class="container workspace">
-    <h1 class="visually-hidden">School subject allocation and block timetabling</h1>
+    <h1 class="visually-hidden">School subject allocation, block timetabling, and post-result appeals</h1>
 
     <!-- Global error / validation banner (Error state) -->
     <div id="globalAlert" class="alert" role="alert" hidden>
@@ -42,6 +46,11 @@
       </div>
       <button id="btnDismissAlert" type="button" class="btn btn--sm">Dismiss</button>
     </div>
+
+    <!-- ================================================================= -->
+    <!-- STAGE 1: INITIAL ALLOCATION WORKSPACE                              -->
+    <!-- ================================================================= -->
+    <div id="stage1Workspace" class="stage-workspace">
 
     <!-- Setup and Configuration Well -->
     <section class="setup-panel" aria-labelledby="setupHeading">
@@ -247,7 +256,8 @@
           <p id="optimalityNote" class="optimality-note"></p>
         </div>
         <div class="export-bar">
-          <button id="btnDownloadXlsx" type="button" class="btn btn--primary">Download Excel (.xlsx)</button>
+          <button id="btnProceedStage2" type="button" class="btn btn--primary">Proceed to Stage 2 · Appeals</button>
+          <button id="btnDownloadXlsx" type="button" class="btn">Download Excel (.xlsx)</button>
           <button id="btnDownloadZip" type="button" class="btn">Download CSV (.zip)</button>
           <button id="btnDownloadStudentsCsv" type="button" class="btn btn--ghost">Students CSV</button>
           <button id="btnDownloadRostersCsv" type="button" class="btn btn--ghost">Rosters CSV</button>
@@ -415,6 +425,463 @@
         </div>
       </div>
     </section>
+    </div><!-- /#stage1Workspace -->
+
+    <!-- ================================================================= -->
+    <!-- STAGE 2: POST-RESULT APPEALS WORKSPACE                            -->
+    <!-- ================================================================= -->
+    <div id="stage2Workspace" class="stage-workspace" hidden>
+      <section class="setup-panel" aria-labelledby="s2SetupHeading">
+        <div class="setup-panel__bar">
+          <div class="setup-panel__heading">
+            <h2 id="s2SetupHeading">Round 1 baseline and appeal rules</h2>
+            <p id="s2SetupSummaryLine" class="setup-panel__sub">Continue live from a solved Stage 1 scenario, or upload a saved Round 1 Excel workbook (.xlsx) or students.csv.</p>
+          </div>
+          <div class="run-footer__actions">
+            <button id="btnS2LoadSample" type="button" class="btn">Load sample Stage 2 appeals</button>
+            <button id="btnS2ToggleSetup" type="button" class="btn" aria-expanded="true" hidden>Collapse setup</button>
+          </div>
+        </div>
+
+        <div id="s2SetupContent">
+          <div class="setup-grid">
+            <!-- Left column: Round 1 Baseline Result & optional context overlays -->
+            <div class="setup-column">
+              <h3>Round 1 allocation baseline</h3>
+              <label id="s2Round1Dropzone" class="dropzone" for="s2Round1FileInput">
+                <span class="dropzone__copy">
+                  <span class="dropzone__title">Choose or drop saved Round 1 result file</span>
+                  <span class="dropzone__hint">Accepts web-app .xlsx, Form A .xlsx, or students.csv (preserves Free / external-3rd blocks)</span>
+                </span>
+                <span class="btn btn--sm" aria-hidden="true">Browse</span>
+                <input id="s2Round1FileInput" class="visually-hidden" type="file" accept=".xlsx,.csv,.tsv,.numbers">
+              </label>
+
+              <div id="s2BaselineMeta" class="file-meta" aria-live="polite">
+                <span class="tag">No Round 1 baseline loaded</span>
+              </div>
+
+              <div id="s2BaselineWarnings" class="alert alert--info" hidden>
+                <div class="alert__body">
+                  <span class="alert__title">Round 1 baseline notes</span>
+                  <p id="s2BaselineWarningsBody"></p>
+                </div>
+              </div>
+
+              <details class="disclosure">
+                <summary>Optional: attach original student choices or allocation order</summary>
+                <div class="disclosure__body">
+                  <label id="s2ChoicesDropzone" class="dropzone" for="s2ChoicesFileInput">
+                    <span class="dropzone__copy">
+                      <span class="dropzone__title">Original student choices (.numbers, .xlsx, .csv)</span>
+                      <span class="dropzone__hint">Adds full shifted 1..M preference ranks if omitted from Round 1 file</span>
+                    </span>
+                    <span class="btn btn--sm" aria-hidden="true">Browse</span>
+                    <input id="s2ChoicesFileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
+                  </label>
+
+                  <label id="s2OrderDropzone" class="dropzone" for="s2OrderFileInput">
+                    <span class="dropzone__copy">
+                      <span class="dropzone__title">Per-subject allocation order (.numbers, .xlsx, .csv)</span>
+                      <span class="dropzone__hint">Adds subject merit ranks and Round 1 cut-off indicators</span>
+                    </span>
+                    <span class="btn btn--sm" aria-hidden="true">Browse</span>
+                    <input id="s2OrderFileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
+                  </label>
+
+                  <div class="inline-controls">
+                    <div class="field">
+                      <label class="field__label" for="s2OrderFormatSelect">Order format</label>
+                      <select id="s2OrderFormatSelect" class="select">
+                        <option value="auto">Auto-detect format</option>
+                        <option value="matrix">Matrix (Student x Subject)</option>
+                        <option value="ordered_lists">Ordered lists per subject</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="s2OrderValueTypeSelect">Matrix values</label>
+                      <select id="s2OrderValueTypeSelect" class="select">
+                        <option value="rank">Ranks (1 = highest)</option>
+                        <option value="mark">Marks (higher = highest)</option>
+                      </select>
+                    </div>
+                    <button id="btnS2ClearOrder" type="button" class="btn" disabled>Clear order</button>
+                  </div>
+
+                  <div id="s2OrderMeta" class="file-meta" aria-live="polite"></div>
+                </div>
+              </details>
+            </div>
+
+            <!-- Right column: Toggle A, Toggle B, and Editable Per-Class Max Sizes -->
+            <div class="setup-column">
+              <h3>Appeal optimization rules</h3>
+
+              <div class="field">
+                <span class="field__label">Toggle A · Non-appealing student protection</span>
+                <div class="mode-toggle" role="group" aria-label="Non-appealing student protection">
+                  <button id="btnS2SwapAllow" type="button" class="mode-toggle__btn" aria-pressed="true">Allow silent block swaps</button>
+                  <button id="btnS2SwapStrict" type="button" class="mode-toggle__btn" aria-pressed="false">Strict block lock</button>
+                </div>
+                <p id="s2SwapHint" class="mode-hint">
+                  100% of non-appealing students keep their exact Round 1 subjects; silent period shifts across multi-class sections are minimized and used only when needed to grant additional appeals.
+                </p>
+              </div>
+
+              <div class="field">
+                <span class="field__label">Toggle B · Contested-seat priority</span>
+                <div class="mode-toggle" role="group" aria-label="Contested-seat priority">
+                  <button id="btnS2PrioMax" type="button" class="mode-toggle__btn" aria-pressed="true">Max granted appeals</button>
+                  <button id="btnS2PrioMerit" type="button" class="mode-toggle__btn" aria-pressed="false">Subject merit priority</button>
+                </div>
+                <p id="s2PrioHint" class="mode-hint">
+                  Maximizes total granted appeals (primary over backup), breaking ties by subject allocation order, preference improvement, and minimal block shifts.
+                </p>
+              </div>
+
+              <details id="s2CapsDisclosure" class="disclosure" hidden>
+                <summary>Edit per-class maximum sizes (Round 1 capacities)</summary>
+                <div class="disclosure__body">
+                  <div class="inline-controls">
+                    <span class="field__helper">Raise or adjust individual (block, subject) caps before solving appeals.</span>
+                    <button id="btnS2ResetCaps" type="button" class="btn btn--sm">Reset caps</button>
+                  </div>
+                  <div class="table-wrap">
+                    <table class="data-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Block</th>
+                          <th scope="col">Subject</th>
+                          <th scope="col" class="num">R1 enrolled</th>
+                          <th scope="col" class="num">Max size</th>
+                        </tr>
+                      </thead>
+                      <tbody id="s2CapsBody"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </div>
+
+          <!-- Appeals Builder + File/Paste Import + Queue Table -->
+          <div id="s2AppealsBand" class="config-band" hidden>
+            <div class="s2-builder-head">
+              <h3>Student appeals queue</h3>
+              <span id="s2EditingBadge" class="tag tag--accent" hidden>Editing queued appeal</span>
+            </div>
+
+            <!-- Interactive Appeal Builder -->
+            <div class="s2-builder">
+              <div class="s2-builder__row">
+                <div class="field s2-field--search">
+                  <label class="field__label" for="s2StudentSearch">Filter student</label>
+                  <input id="s2StudentSearch" class="input" type="search" placeholder="Class/#, ID, or name">
+                </div>
+                <div class="field s2-field--student">
+                  <label class="field__label" for="s2StudentSelect">Student</label>
+                  <select id="s2StudentSelect" class="select"></select>
+                </div>
+              </div>
+
+              <div id="s2StudentTimetable" class="s2-timetable-strip" aria-live="polite"></div>
+
+              <div class="s2-builder__row">
+                <div class="field">
+                  <label class="field__label" for="s2DropSelect">Drop</label>
+                  <select id="s2DropSelect" class="select"></select>
+                </div>
+                <div class="field">
+                  <label class="field__label" for="s2AddSelect">Add (primary)</label>
+                  <select id="s2AddSelect" class="select"></select>
+                </div>
+                <div class="field">
+                  <label class="field__label" for="s2BackupSelect">Backup Add (optional)</label>
+                  <select id="s2BackupSelect" class="select"></select>
+                </div>
+                <div class="field">
+                  <label class="field__label" for="s2OverrideSelect">Override</label>
+                  <select id="s2OverrideSelect" class="select">
+                    <option value="auto">Auto (Optimize)</option>
+                    <option value="force_approve">Force Approve</option>
+                    <option value="force_reject">Force Reject</option>
+                  </select>
+                </div>
+                <div class="field s2-field--note">
+                  <label class="field__label" for="s2NoteInput">Reason / Note</label>
+                  <input id="s2NoteInput" class="input" type="text" placeholder="Optional reason">
+                </div>
+              </div>
+
+              <details id="s2Pair2Disclosure" class="disclosure">
+                <summary>Add optional 2nd drop/add pair for this student</summary>
+                <div class="disclosure__body">
+                  <div class="s2-builder__row">
+                    <div class="field">
+                      <label class="field__label" for="s2Drop2Select">Drop 2</label>
+                      <select id="s2Drop2Select" class="select"></select>
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="s2Add2Select">Add 2</label>
+                      <select id="s2Add2Select" class="select"></select>
+                    </div>
+                  </div>
+                </div>
+              </details>
+
+              <div class="inline-controls">
+                <button id="btnS2SaveAppeal" type="button" class="btn btn--primary">Add appeal to queue</button>
+                <button id="btnS2CancelEdit" type="button" class="btn" hidden>Cancel edit</button>
+                <span id="s2BuilderHelper" class="field__helper" aria-live="polite"></span>
+              </div>
+            </div>
+
+            <!-- Spreadsheet Upload & Paste Disclosure -->
+            <details class="disclosure">
+              <summary>Import appeals from spreadsheet (.numbers, .xlsx, .csv, .tsv) or pasted text</summary>
+              <div class="disclosure__body">
+                <label id="s2AppealsDropzone" class="dropzone" for="s2AppealsFileInput">
+                  <span class="dropzone__copy">
+                    <span class="dropzone__title">Choose or drop appeals spreadsheet</span>
+                    <span class="dropzone__hint">Columns: ID (or Class, #), Drop, Add, optional Backup_Add, Drop 2, Add 2, Override, Note</span>
+                  </span>
+                  <span class="btn btn--sm" aria-hidden="true">Browse</span>
+                  <input id="s2AppealsFileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
+                </label>
+
+                <label class="field__label" for="s2AppealsPasteInput">Or paste CSV / tab-separated appeals</label>
+                <textarea id="s2AppealsPasteInput" class="textarea" placeholder="ID,Drop,Add,Backup_Add,Override,Note&#10;260001,Hist,Econ,BAFS,Auto,Career plan update"></textarea>
+                <div class="inline-controls">
+                  <button id="btnS2ImportPaste" type="button" class="btn btn--sm">Import pasted appeals</button>
+                  <label class="check-option">
+                    <input id="s2ImportReplaceCheck" type="checkbox">
+                    <span>Replace existing queue</span>
+                  </label>
+                </div>
+              </div>
+            </details>
+
+            <div id="s2AppealValidationBox" class="alert alert--info" hidden>
+              <div class="alert__body">
+                <span id="s2AppealValidationTitle" class="alert__title">Appeal import validation</span>
+                <p id="s2AppealValidationBody"></p>
+              </div>
+              <button id="btnS2DismissValidation" type="button" class="btn btn--sm">Dismiss</button>
+            </div>
+
+            <!-- Queued Appeals Table -->
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Student</th>
+                    <th scope="col">Round 1 timetable</th>
+                    <th scope="col">Drop &rarr; Add</th>
+                    <th scope="col" class="num">Merit / R1 cut-off</th>
+                    <th scope="col">Override</th>
+                    <th scope="col">Note</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="s2QueueBody"></tbody>
+              </table>
+            </div>
+
+            <div class="run-footer">
+              <span id="s2QueueMeta" class="run-footer__meta" aria-live="polite">No appeals queued yet.</span>
+              <div class="run-footer__actions">
+                <button id="btnS2ClearQueue" type="button" class="btn" disabled>Clear queue</button>
+                <button id="btnS2RunOptimize" type="button" class="btn btn--primary">Run Stage 2 appeal optimization</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Stage 2 Empty State -->
+      <section id="s2EmptyState" class="empty-state" aria-labelledby="s2EmptyHeading">
+        <h2 id="s2EmptyHeading">No Round 1 baseline loaded for appeals</h2>
+        <p class="empty-state__desc">
+          Carry forward any solved Stage 1 scenario with one click, upload a saved Round 1 Excel workbook or students.csv above, or load the bundled sample Stage 2 appeals to test swaps, merit priority, and block protection.
+        </p>
+        <div class="empty-state__actions">
+          <button id="btnS2LoadSampleEmpty" type="button" class="btn btn--primary">Load sample Stage 2 appeals</button>
+          <button id="btnS2BackToStage1" type="button" class="btn">Go to Stage 1</button>
+        </div>
+      </section>
+
+      <!-- Stage 2 Loading State -->
+      <section id="s2LoadingState" class="loading-state" aria-live="polite" hidden>
+        <div class="loading-banner">
+          <span class="btn__spinner" aria-hidden="true"></span>
+          <span id="s2LoadingMessage">Solving exact MILP appeal swaps and auditing constraints…</span>
+        </div>
+        <div class="skeleton-grid" aria-hidden="true">
+          <div class="skeleton-block"></div>
+          <div class="skeleton-block"></div>
+          <div class="skeleton-block"></div>
+        </div>
+      </section>
+
+      <!-- Stage 2 Results Workspace -->
+      <section id="s2ResultsSection" class="results-section" aria-labelledby="s2ResultsHeading" hidden>
+        <div class="results-topbar">
+          <div>
+            <h2 id="s2ResultsHeading">Stage 2 appeal outcomes</h2>
+            <p id="s2SolveNote" class="optimality-note"></p>
+          </div>
+          <div class="export-bar">
+            <button id="btnS2DownloadXlsx" type="button" class="btn btn--primary">Download Stage 2 Excel (.xlsx)</button>
+            <button id="btnS2DownloadZip" type="button" class="btn">Download CSV (.zip)</button>
+            <button id="btnS2DownloadAuditCsv" type="button" class="btn btn--ghost">Audit CSV</button>
+            <button id="btnS2DownloadChangesCsv" type="button" class="btn btn--ghost">Changes CSV</button>
+            <button id="btnS2DownloadStudentsCsv" type="button" class="btn btn--ghost">Final Students CSV</button>
+          </div>
+        </div>
+
+        <!-- Stage 2 KPI Strip -->
+        <div id="s2KpiRow" class="kpi-row"></div>
+
+        <!-- Stage 2 View Tabs -->
+        <div class="tab-bar" role="tablist" aria-label="Stage 2 result views">
+          <button id="s2TabAudit" type="button" class="tab-btn" role="tab" aria-selected="true" aria-controls="s2PanelAudit" data-s2tab="audit">Appeal outcome audit</button>
+          <button id="s2TabChanges" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="s2PanelChanges" data-s2tab="changes">Timetable change log</button>
+          <button id="s2TabEnrollment" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="s2PanelEnrollment" data-s2tab="enrollment">Final class enrollment</button>
+          <button id="s2TabStudents" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="s2PanelStudents" data-s2tab="students">Final all-student allocation</button>
+        </div>
+
+        <!-- Tab 1: Appeal Outcome Audit -->
+        <div id="s2PanelAudit" role="tabpanel" aria-labelledby="s2TabAudit">
+          <div class="filter-bar">
+            <div class="filter-bar__controls">
+              <div class="mode-toggle mode-toggle--three" role="group" aria-label="Filter appeal outcomes">
+                <button id="btnS2FilterAll" type="button" class="mode-toggle__btn" aria-pressed="true" data-audit-filter="all">All</button>
+                <button id="btnS2FilterGranted" type="button" class="mode-toggle__btn" aria-pressed="false" data-audit-filter="granted">Granted</button>
+                <button id="btnS2FilterDeclined" type="button" class="mode-toggle__btn" aria-pressed="false" data-audit-filter="declined">Declined</button>
+              </div>
+              <div class="field">
+                <label class="field__label" for="s2AuditSearch">Search appeals</label>
+                <input id="s2AuditSearch" class="input" type="search" placeholder="Student, ID, subject, or reason">
+              </div>
+            </div>
+            <span id="s2AuditCount" class="filter-bar__count"></span>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Student</th>
+                  <th scope="col">Round 1 subjects</th>
+                  <th scope="col">Drop &rarr; Add</th>
+                  <th scope="col" class="num">Merit / R1 cut-off</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Final subjects &amp; blocks</th>
+                  <th scope="col">Reason / Chain</th>
+                </tr>
+              </thead>
+              <tbody id="s2AuditBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Tab 2: Timetable Change Log -->
+        <div id="s2PanelChanges" role="tabpanel" aria-labelledby="s2TabChanges" hidden>
+          <div class="filter-bar">
+            <div class="filter-bar__controls">
+              <div class="mode-toggle mode-toggle--three" role="group" aria-label="Filter timetable changes">
+                <button id="btnS2ChgAll" type="button" class="mode-toggle__btn" aria-pressed="true" data-chg-filter="all">All changes</button>
+                <button id="btnS2ChgAppeals" type="button" class="mode-toggle__btn" aria-pressed="false" data-chg-filter="appeal_subject_change">Appeal subject changes</button>
+                <button id="btnS2ChgSilent" type="button" class="mode-toggle__btn" aria-pressed="false" data-chg-filter="silent_block_reslot">Silent block re-slots</button>
+              </div>
+            </div>
+            <span id="s2ChangesCount" class="filter-bar__count"></span>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Change type</th>
+                  <th scope="col">Student</th>
+                  <th scope="col">Subject change</th>
+                  <th scope="col">Round 1 blocks</th>
+                  <th scope="col">Final blocks</th>
+                  <th scope="col">Details</th>
+                </tr>
+              </thead>
+              <tbody id="s2ChangesBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Tab 3: Final Class Enrollment (Round 1 -> Final) -->
+        <div id="s2PanelEnrollment" role="tabpanel" aria-labelledby="s2TabEnrollment" hidden>
+          <div class="sub-panel sub-panel--flush">
+            <h3>Final block timetable and vacancies</h3>
+            <div id="s2BlocksGrid" class="blocks-grid"></div>
+          </div>
+
+          <div class="sub-panel">
+            <h3>Class enrollment delta (Round 1 &rarr; Final)</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Block</th>
+                    <th scope="col">Subject</th>
+                    <th scope="col" class="num">Round 1</th>
+                    <th scope="col" class="num">Final</th>
+                    <th scope="col" class="num">Delta</th>
+                    <th scope="col" class="num">Cap</th>
+                    <th scope="col" class="num">Vacancies</th>
+                    <th scope="col" class="num">Utilization</th>
+                    <th scope="col" class="num">Final cut-off</th>
+                  </tr>
+                </thead>
+                <tbody id="s2EnrollmentBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 4: Final All-Student Allocation -->
+        <div id="s2PanelStudents" role="tabpanel" aria-labelledby="s2TabStudents" hidden>
+          <div class="filter-bar">
+            <div class="filter-bar__controls">
+              <div class="field">
+                <label class="field__label" for="s2FilterClassSelect">Class</label>
+                <select id="s2FilterClassSelect" class="select">
+                  <option value="all">All classes</option>
+                </select>
+              </div>
+              <div class="field">
+                <label class="field__label" for="s2FilterChangeSelect">Change filter</label>
+                <select id="s2FilterChangeSelect" class="select">
+                  <option value="all">All students</option>
+                  <option value="changed">Any timetable change</option>
+                  <option value="Appeal Changed">Appeal subject changes</option>
+                  <option value="Silent Block Re-slot">Silent block re-slots</option>
+                  <option value="Unchanged">Unchanged</option>
+                </select>
+              </div>
+              <div class="field">
+                <label class="field__label" for="s2SearchStudentInput">Search student</label>
+                <input id="s2SearchStudentInput" class="input" type="search" placeholder="Name, ID, or Chinese name">
+              </div>
+            </div>
+            <span id="s2StudentsCount" class="filter-bar__count"></span>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead id="s2StudentsHead"></thead>
+              <tbody id="s2StudentsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div><!-- /#stage2Workspace -->
   </main>
 
   <script type="module" src="js/app.js"></script>

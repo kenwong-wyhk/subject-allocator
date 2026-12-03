@@ -50,6 +50,11 @@ class TestHttpServer(unittest.TestCase):
         self.assertIn(b"Subject Allocator", body)
         self.assertIn(b"exhaustiveProofCheck", body)
         self.assertIn(b"scoringTargetSelect", body)
+        self.assertIn(b"btnStage1", body)
+        self.assertIn(b"btnStage2", body)
+        self.assertIn(b"btnProceedStage2", body)
+        self.assertIn(b"btnS2LoadSample", body)
+        self.assertIn(b"s2KpiRow", body)
 
         status, css, ctype = self._get("/css/app.css")
         self.assertEqual(status, 200)
@@ -153,6 +158,161 @@ class TestHttpServer(unittest.TestCase):
         self.assertGreater(data["cohort"]["reduced_load_students"], 0)
         self.assertGreater(data["cohort"]["extra_elective_students"], 0)
         self.assertTrue(data["order"]["active"])
+
+    def test_stage2_api_workflow_and_exports(self) -> None:
+        # 1. Stage 2 sample endpoint
+        status, body, _ = self._get("/api/stage2/sample")
+        self.assertEqual(status, 200)
+        s2_sample = json.loads(body)
+        self.assertEqual(s2_sample["baseline"]["total_students"], 120)
+        self.assertGreaterEqual(len(s2_sample["appeals"]), 6)
+
+        # 2. Build a fast 24-student Round 1 solve -> carry live to Stage 2 via /api/stage2/baseline-from-scenario
+        choices_bytes, order_bytes = generate_sample_csvs(seed=101, students_per_class=6)
+        _, p_body, _ = self._post_json(
+            "/api/parse",
+            {"filename": "s2_synth.csv", "content_base64": base64.b64encode(choices_bytes).decode("ascii")},
+        )
+        cohort = json.loads(p_body)
+        _, o_body, _ = self._post_json(
+            "/api/parse-order",
+            {
+                "filename": "s2_ord.csv",
+                "content_base64": base64.b64encode(order_bytes).decode("ascii"),
+                "students": cohort["students"],
+                "subjects": cohort["subjects"],
+                "format_hint": "matrix",
+                "value_type": "mark",
+            },
+        )
+        order = json.loads(o_body)
+        cfg = {
+            "block_names": ["X1", "X2", "X3"],
+            "allocation_mode": "cohort_satisfaction",
+            "scoring_target": "linear",
+            "subjects_config": [
+                {"subject": s, "min_classes": 1, "max_classes": 1, "max_class_size": 12, "block_rule": "spread", "allowed_blocks": [0, 1, 2]}
+                for s in cohort["subjects"]
+            ],
+        }
+        _, s_body, _ = self._post_json(
+            "/api/solve",
+            {"students": cohort["students"], "subjects": cohort["subjects"], "config": cfg, "order": order},
+        )
+        solved = json.loads(s_body)
+        sc = solved["scenarios"][0]
+
+        status, bl_body, _ = self._post_json(
+            "/api/stage2/baseline-from-scenario",
+            {"scenario": sc, "order": order, "cohort": cohort},
+        )
+        self.assertEqual(status, 200)
+        baseline = json.loads(bl_body)["baseline"]
+        self.assertEqual(baseline["total_students"], 24)
+        self.assertTrue(baseline["merit_active"])
+
+        # 3. Also test reloading Stage 1 .xlsx via /api/stage2/parse-round1
+        _, r1_xlsx, _ = self._get(f"/api/export/xlsx?run_id={solved['run_id']}&scenario={sc['slug']}")
+        status, r1_body, _ = self._post_json(
+            "/api/stage2/parse-round1",
+            {"filename": "round1_export.xlsx", "content_base64": base64.b64encode(r1_xlsx).decode("ascii")},
+        )
+        self.assertEqual(status, 200)
+        reloaded_bl = json.loads(r1_body)["baseline"]
+        self.assertEqual(reloaded_bl["total_students"], 24)
+
+        # 4. /api/stage2/parse-appeals (1 valid row + 1 invalid row)
+        st0 = baseline["students"][0]
+        held0 = [a["subject"] for a in st0["round1_assignments"] if not a["is_external"]]
+        target0 = next(s for s in baseline["subjects"] if s not in held0)
+        appeals_text = (
+            "ID,Drop,Add,Override,Note\n"
+            f"{st0['id_str']},{held0[-1]},{target0},Auto,Valid test\n"
+            "999999,Phy,Chem,Auto,Invalid student\n"
+        )
+        status, ap_body, _ = self._post_json(
+            "/api/stage2/parse-appeals",
+            {"baseline": baseline, "filename": "pasted.csv", "text": appeals_text},
+        )
+        self.assertEqual(status, 200)
+        parsed_ap = json.loads(ap_body)
+        self.assertEqual(parsed_ap["validation"]["valid_count"], 1)
+        self.assertEqual(parsed_ap["validation"]["error_count"], 1)
+
+        # 5. /api/stage2/solve
+        status, s2_body, _ = self._post_json(
+            "/api/stage2/solve",
+            {
+                "baseline": baseline,
+                "appeals": parsed_ap["appeals"],
+                "block_swap_mode": "allow_block_swaps",
+                "appeal_priority_mode": "merit_priority",
+            },
+        )
+        self.assertEqual(status, 200)
+        s2_res = json.loads(s2_body)
+        self.assertIn("run_id", s2_res)
+        self.assertEqual(s2_res["summary"]["non_appealing_kept_pct"], 100.0)
+        self.assertEqual(s2_res["summary"]["appellant_envy_count"], 0)
+        run_id = s2_res["run_id"]
+
+        # 6. Stage 2 exports (.xlsx, .zip, .csv)
+        status, s2_xlsx, ctype = self._get(f"/api/stage2/export/xlsx?run_id={run_id}")
+        self.assertEqual(status, 200)
+        self.assertIn("spreadsheetml", ctype)
+        sheet_names = [n for n, _ in verify_xlsx_bytes(s2_xlsx)]
+        self.assertIn("Appeal_Summary", sheet_names)
+        self.assertIn("Appeal_Audit", sheet_names)
+        self.assertIn("Timetable_Changes", sheet_names)
+        self.assertIn("All_Students_Final", sheet_names)
+        self.assertIn("Block_Rosters_Final", sheet_names)
+
+        status, s2_zip, ctype = self._get(f"/api/stage2/export/zip?run_id={run_id}")
+        self.assertEqual(status, 200)
+        self.assertIn("zip", ctype)
+        self.assertTrue(s2_zip[:2] == b"PK")
+
+        status, s2_csv, _ = self._get(f"/api/stage2/export/csv?run_id={run_id}&kind=audit")
+        self.assertEqual(status, 200)
+        self.assertTrue(s2_csv.startswith(b"\xef\xbb\xbf"))
+
+        # 7. Conflict HTTP 409 check on impossible Force Approve (cap squeezed so 2 forced compete for 0 open seats)
+        # Find a subject held by 0 of first 2 students and force both into it with cap=1
+        st1 = baseline["students"][1]
+        held1 = [a["subject"] for a in st1["round1_assignments"] if not a["is_external"]]
+        common_unheld = next((s for s in baseline["subjects"] if s not in held0 and s not in held1), None)
+        if common_unheld:
+            # Set cap of all classes of common_unheld to current enrolled (0 vacancies!) and force both students into it
+            tight_caps = {
+                f"{bc['block']}::{bc['subject']}": max(1, bc["enrolled"])
+                for bc in baseline["block_classes"]
+                if bc["subject"] == common_unheld
+            }
+            conflict_payload = json.dumps(
+                {
+                    "baseline": baseline,
+                    "appeals": [
+                        {"student_id": st0["id_str"], "drop_subject": held0[-1], "add_subject": common_unheld, "override": "force_approve"},
+                        {"student_id": st1["id_str"], "drop_subject": held1[-1], "add_subject": common_unheld, "override": "force_approve"},
+                    ],
+                    "class_caps_override": tight_caps,
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.base}/api/stage2/solve",
+                data=conflict_payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as http_err:
+                urllib.request.urlopen(req)
+            try:
+                self.assertEqual(http_err.exception.code, 409)
+                err_json = json.loads(http_err.exception.read().decode("utf-8"))
+                self.assertIn("conflicts", err_json)
+                self.assertTrue(len(err_json["conflicts"]) >= 1)
+            finally:
+                http_err.exception.close()
 
 
 if __name__ == "__main__":

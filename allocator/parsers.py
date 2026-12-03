@@ -1342,3 +1342,1524 @@ def parse_allocation_order(
         "order_ranks": order_ranks,
         "order_raw": order_raw,
     }
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Round 1 Baseline Loader & Student Appeal Parsers / Validators
+# ---------------------------------------------------------------------------
+
+DROP_NONE = "__NONE__"
+ADD_EXTERNAL_3RD = "__EXTERNAL_3RD__"
+
+FREE_CELL_RE = re.compile(r"^free(?:\s*\((.+?)\))?$", re.IGNORECASE)
+EXT_PAREN_RE = re.compile(r"^(.+?)\s*\(\s*(?:external|ext|3rd(?:\s*ext)?)\s*\)$", re.IGNORECASE)
+EXT_PLAIN_RE = re.compile(r"^(?:external|ext|n/?a|none|free|-|—|–)$", re.IGNORECASE)
+SEC_SUFFIX_RE = re.compile(r"^(.+?)\s*\((\d+)\)$")
+ORDER_CELL_RE = re.compile(r"^#(\d+)(?:\s*\((?:raw\s+)?([^)]+)\))?$")
+BLOCK_SUBJ_HDR_RE = re.compile(r"^(.+?)[_\s]+subject$", re.IGNORECASE)
+BLOCK_RANK_HDR_RE = re.compile(r"^(.+?)[_\s]+rank$", re.IGNORECASE)
+BLOCK_ORDER_HDR_RE = re.compile(r"^(.+?)[_\s]+order$", re.IGNORECASE)
+BLOCK_BARE_HDR_RE = re.compile(r"^(?:X|B|Block\s*)[1-5]$", re.IGNORECASE)
+
+ROUND1_SEAT_HEADERS = ELECTIVE_COUNT_HEADERS | {
+    "in_school_seats", "in-school seats", "in school seats",
+    "in_school", "in school", "seats",
+}
+ROUND1_SKIP_PREF_HEADERS = IGNORED_HEADERS | ROUND1_SEAT_HEADERS | GENERIC_EXTERNAL_HEADERS | {
+    "assigned_ranks", "assigned ranks", "rank_sum", "rank sum",
+    "top2_hits", "top3_hits", "top4_hits", "top5_hits",
+    "top2 hits", "top3 hits", "top4 hits", "top5 hits",
+    "change_status", "change status", "status", "appeal_status",
+    "max_rank", "max rank",
+}
+
+
+def format_appeal_subject_display(val: str | None) -> str:
+    """Return human-readable label for a Drop/Add subject or special external sentinel."""
+    if not val:
+        return ""
+    if val == DROP_NONE:
+        return "None (add 3rd in-school)"
+    if val == ADD_EXTERNAL_3RD:
+        return "External 3rd (free block)"
+    return str(val)
+
+
+def _norm_sheet_key(name: str) -> str:
+    return re.sub(r"[\s_-]+", "", _clean_str(name)).lower()
+
+
+def _strip_section_suffix(subject_text: str) -> str:
+    m = SEC_SUFFIX_RE.match(subject_text.strip())
+    return m.group(1).strip() if m else subject_text.strip()
+
+
+def _parse_order_cell(val: Any) -> tuple[int | None, Any]:
+    s = _clean_str(val)
+    if not s:
+        return None, None
+    m = ORDER_CELL_RE.match(s)
+    if m:
+        rank_i = int(m.group(1))
+        raw_s = m.group(2).strip() if m.group(2) else None
+        if raw_s is not None:
+            fv = parse_float_value(raw_s)
+            if fv is not None:
+                raw_out: Any = int(fv) if fv.is_integer() else round(fv, 2)
+            else:
+                raw_out = raw_s
+        else:
+            raw_out = None
+        return rank_i, raw_out
+    rv = parse_rank_value(val)
+    return rv, None
+
+
+def _parse_round1_block_cell(subj_val: Any, rank_val: Any = None) -> dict[str, Any]:
+    """Classify one Round 1 block cell as an in-school subject or an external/free slot."""
+    s_raw = _clean_str(subj_val)
+    r_raw = _clean_str(rank_val)
+    r_low = r_raw.lower()
+    rank_looks_ext = bool(
+        r_low and (
+            "ext" in r_low
+            or "free" in r_low
+            or r_low in {"-", "—", "–", "n/a", "na", "none"}
+        )
+    )
+
+    if not s_raw:
+        return {
+            "subject": "External",
+            "base_subject": None,
+            "is_external": True,
+            "external_subject": "External",
+            "rank": None,
+            "rank_ordinal": "3rd (Ext)",
+        }
+
+    m_free = FREE_CELL_RE.match(s_raw)
+    if m_free:
+        ext_name = m_free.group(1).strip() if m_free.group(1) else "External"
+        if ext_name.lower() in {"external", "ext", "free", ""}:
+            ext_name = "External"
+        disp = f"{ext_name} (External)" if ext_name != "External" else "External"
+        return {
+            "subject": disp,
+            "base_subject": None,
+            "is_external": True,
+            "external_subject": ext_name,
+            "rank": None,
+            "rank_ordinal": "3rd (Ext)",
+        }
+
+    m_ext = EXT_PAREN_RE.match(s_raw)
+    if m_ext:
+        ext_name = m_ext.group(1).strip()
+        if ext_name.lower() in {"free", "external", "ext", ""}:
+            ext_name = "External"
+        disp = f"{ext_name} (External)" if ext_name != "External" else "External"
+        return {
+            "subject": disp,
+            "base_subject": None,
+            "is_external": True,
+            "external_subject": ext_name,
+            "rank": None,
+            "rank_ordinal": "3rd (Ext)",
+        }
+
+    if EXT_PLAIN_RE.match(s_raw):
+        return {
+            "subject": "External",
+            "base_subject": None,
+            "is_external": True,
+            "external_subject": "External",
+            "rank": None,
+            "rank_ordinal": "3rd (Ext)",
+        }
+
+    base_subj = _strip_section_suffix(s_raw)
+    r_parsed = None if rank_looks_ext else parse_rank_value(rank_val)
+    return {
+        "subject": base_subj,
+        "base_subject": base_subj,
+        "section_label": s_raw,
+        "is_external": False,
+        "external_subject": None,
+        "rank": r_parsed,
+        "rank_ordinal": rank_ordinal(r_parsed) if r_parsed is not None else "",
+    }
+
+
+def _parse_external_elective_summary_cell(val: Any) -> tuple[list[str], list[str]]:
+    """Parse an exported External_Elective column like 'Music (3rd), PE (4th)'."""
+    text = _clean_str(val)
+    if not text:
+        return [], []
+    low = text.lower()
+    if low in {"no", "none", "n/a", "na", "-", "—", "–", "nil", "0"}:
+        return [], []
+
+    ext_3rd: list[str] = []
+    ext_4th: list[str] = []
+    for chunk in re.split(r"[,;]+", text):
+        c = chunk.strip()
+        if not c:
+            continue
+        m3 = re.match(r"^(.+?)\s*\(\s*(?:3rd|third|replace\w*|1\s*slot|2\s*slots?)\s*\)$", c, re.IGNORECASE)
+        if m3:
+            lbl = m3.group(1).strip()
+            if lbl and lbl not in ext_3rd:
+                ext_3rd.append(lbl)
+            continue
+        m4 = re.match(r"^(.+?)\s*\(\s*(?:4th|5th|fourth|fifth|extra|additional)\s*\)$", c, re.IGNORECASE)
+        if m4:
+            lbl = m4.group(1).strip()
+            if lbl and lbl not in ext_4th:
+                ext_4th.append(lbl)
+            continue
+        kind, lbl = _parse_external_cell("External", c)
+        if kind == "3rd" and lbl and lbl not in ext_3rd:
+            ext_3rd.append(lbl)
+        elif kind == "4th" and lbl and lbl not in ext_4th:
+            ext_4th.append(lbl)
+    return ext_3rd, ext_4th
+
+
+def _build_extended_student_lookup(
+    students: list[dict[str, Any]],
+) -> tuple[dict[str, int], dict[tuple[str, int], int], dict[str, int], set[str]]:
+    """Build ID / Class-# / (Class, #) plus unique Name / Chinese-name lookup maps."""
+    by_key, by_cls_num = _build_student_lookup(students)
+    name_counts: dict[str, list[int]] = {}
+    for idx, st in enumerate(students):
+        for field in ("name", "chi_name"):
+            nm = re.sub(r"\s+", " ", _clean_str(st.get(field))).strip().lower()
+            if nm:
+                name_counts.setdefault(nm, []).append(idx)
+    by_unique_name: dict[str, int] = {}
+    ambiguous_names: set[str] = set()
+    for nm, idxs in name_counts.items():
+        if len(idxs) == 1:
+            by_unique_name[nm] = idxs[0]
+        else:
+            ambiguous_names.add(nm)
+    return by_key, by_cls_num, by_unique_name, ambiguous_names
+
+
+def _recompute_baseline_cutoffs(baseline: dict[str, Any]) -> None:
+    """Recompute per-class and per-subject Round 1 cutoffs from baseline students and order."""
+    order = baseline.get("order")
+    merit_active = bool(order and order.get("active"))
+    baseline["merit_active"] = merit_active
+    baseline["merit_value_type"] = order.get("value_type") if merit_active else None
+    order_ranks = order.get("order_ranks") if merit_active else None
+    order_raw = order.get("order_raw") if merit_active else None
+
+    subjects = baseline["subjects"]
+    subj_admitted: dict[str, list[tuple[int, str]]] = {s: [] for s in subjects}
+    blk_subj_admitted: dict[tuple[str, str], list[tuple[int, str]]] = {}
+
+    for st in baseline["students"]:
+        sid = st["id_str"]
+        st_ranks = order_ranks.get(sid, {}) if order_ranks else {}
+        st_raw = order_raw.get(sid, {}) if order_raw else {}
+        for asgn in st["round1_assignments"]:
+            if asgn.get("is_external"):
+                asgn["merit_rank"] = None
+                asgn["merit_raw"] = None
+                continue
+            subj = asgn["subject"]
+            if merit_active:
+                mr = st_ranks.get(subj)
+                mraw = st_raw.get(subj)
+                asgn["merit_rank"] = int(mr) if mr is not None else None
+                asgn["merit_raw"] = mraw
+            mr_val = asgn.get("merit_rank")
+            if mr_val is not None:
+                subj_admitted.setdefault(subj, []).append((int(mr_val), sid))
+                blk_subj_admitted.setdefault((asgn["block"], subj), []).append((int(mr_val), sid))
+
+    subj_enrolled: dict[str, int] = {s: 0 for s in subjects}
+    subj_cap: dict[str, int] = {s: 0 for s in subjects}
+    for bc in baseline["block_classes"]:
+        s = bc["subject"]
+        subj_enrolled[s] = subj_enrolled.get(s, 0) + int(bc["enrolled"])
+        subj_cap[s] = subj_cap.get(s, 0) + int(bc["cap"])
+        admitted = blk_subj_admitted.get((bc["block"], s), [])
+        if admitted:
+            worst_rank, worst_sid = max(admitted, key=lambda x: x[0])
+            bc["cutoff_rank"] = worst_rank
+            if order_raw:
+                bc["cutoff_raw"] = order_raw.get(worst_sid, {}).get(s)
+
+    cutoffs: dict[str, dict[str, Any]] = {}
+    for s in subjects:
+        admitted = subj_admitted.get(s, [])
+        cutoff_r: int | None = None
+        cutoff_raw: Any = None
+        if admitted:
+            cutoff_r, worst_sid = max(admitted, key=lambda x: x[0])
+            if order_raw:
+                cutoff_raw = order_raw.get(worst_sid, {}).get(s)
+        elif baseline.get("subject_cutoffs", {}).get(s):
+            prev = baseline["subject_cutoffs"][s]
+            cutoff_r = prev.get("cutoff_rank")
+            cutoff_raw = prev.get("cutoff_raw")
+        cutoffs[s] = {
+            "subject": s,
+            "enrolled": subj_enrolled.get(s, 0),
+            "total_cap": subj_cap.get(s, 0),
+            "oversubscribed": subj_enrolled.get(s, 0) >= subj_cap.get(s, 0) and subj_cap.get(s, 0) > 0,
+            "cutoff_rank": cutoff_r,
+            "cutoff_raw": cutoff_raw,
+            "value_type": baseline["merit_value_type"],
+        }
+    baseline["subject_cutoffs"] = cutoffs
+
+
+def baseline_from_stage1_scenario(
+    scenario: dict[str, Any],
+    order_data: dict[str, Any] | None = None,
+    cohort_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Convert a solved Stage 1 scenario payload into the canonical Stage 2 baseline schema."""
+    block_names = list(scenario["block_names"])
+    n_blocks = len(block_names)
+    offered_subjects = list(scenario.get("offered_subjects") or [])
+    if not offered_subjects:
+        seen_s: list[str] = []
+        for bn in block_names:
+            for item in scenario.get("blocks", {}).get(bn, []):
+                if item["subject"] not in seen_s:
+                    seen_s.append(item["subject"])
+        offered_subjects = seen_s
+
+    # Group per-block section entries into (block, subject) slots
+    block_classes: list[dict[str, Any]] = []
+    subject_caps: dict[str, int] = {}
+    for b_idx, bn in enumerate(block_names):
+        grouped: dict[str, dict[str, Any]] = {}
+        order_subjs: list[str] = []
+        for entry in scenario.get("blocks", {}).get(bn, []):
+            s = entry["subject"]
+            if s not in grouped:
+                order_subjs.append(s)
+                grouped[s] = {
+                    "block": bn,
+                    "block_idx": b_idx,
+                    "subject": s,
+                    "sections": 0,
+                    "per_section_cap": int(entry["cap"]),
+                    "cap": 0,
+                    "enrolled": 0,
+                    "section_labels": [],
+                    "cutoff_rank": entry.get("cutoff_rank"),
+                    "cutoff_raw": entry.get("cutoff_raw"),
+                }
+            g = grouped[s]
+            g["sections"] += 1
+            g["cap"] += int(entry["cap"])
+            g["enrolled"] += int(entry["enrolled"])
+            g["section_labels"].append(entry.get("section_label") or s)
+            if entry.get("cutoff_rank") is not None:
+                if g["cutoff_rank"] is None or int(entry["cutoff_rank"]) > int(g["cutoff_rank"]):
+                    g["cutoff_rank"] = int(entry["cutoff_rank"])
+                    g["cutoff_raw"] = entry.get("cutoff_raw")
+            subject_caps[s] = int(entry["cap"])
+        for s in order_subjs:
+            block_classes.append(grouped[s])
+
+    classes: list[str] = []
+    class_counts: dict[str, int] = {}
+    students_out: list[dict[str, Any]] = []
+    has_ranks = True
+    reduced_cnt = 0
+    extra_cnt = 0
+
+    for st in scenario.get("students", []):
+        cls_val = str(st["class"])
+        if cls_val not in class_counts:
+            classes.append(cls_val)
+            class_counts[cls_val] = 0
+        class_counts[cls_val] += 1
+
+        all_ranks_raw = st.get("all_ranks")
+        parsed_ranks: list[int] | None = None
+        if all_ranks_raw and len(all_ranks_raw) == len(offered_subjects):
+            r_ints = [parse_rank_value(v) for v in all_ranks_raw]
+            if all(r is not None for r in r_ints):
+                parsed_ranks = [int(r) for r in r_ints if r is not None]
+        if parsed_ranks is None:
+            has_ranks = False
+
+        r1_asgns: list[dict[str, Any]] = []
+        for a in st.get("assignments", []):
+            is_ext = bool(a.get("is_external"))
+            r1_asgns.append(
+                {
+                    "block": a["block"],
+                    "subject": a["subject"],
+                    "is_external": is_ext,
+                    "external_subject": a.get("external_subject") if is_ext else None,
+                    "rank": a.get("rank"),
+                    "rank_ordinal": a.get("rank_ordinal") or ("3rd (Ext)" if is_ext else ""),
+                    "merit_rank": a.get("merit_rank"),
+                    "merit_raw": a.get("merit_raw"),
+                }
+            )
+
+        req_k = int(st.get("required_electives") or sum(1 for a in r1_asgns if not a["is_external"]))
+        ext_3rd = list(st.get("external_3rd") or [])
+        ext_4th = list(st.get("external_4th") or [])
+        if req_k < n_blocks or ext_3rd:
+            reduced_cnt += 1
+        if ext_4th:
+            extra_cnt += 1
+
+        students_out.append(
+            {
+                "class": cls_val,
+                "num": int(st["num"]),
+                "id": st["id"],
+                "id_str": str(st.get("id_str") or _clean_id(st["id"])),
+                "name": str(st.get("name") or ""),
+                "chi_name": str(st.get("chi_name") or ""),
+                "required_electives": req_k,
+                "external_3rd": ext_3rd,
+                "external_4th": ext_4th,
+                "external_elective": str(st.get("external_elective") or ""),
+                "round1_assignments": r1_asgns,
+                "ranks": parsed_ranks,
+            }
+        )
+
+    subject_cutoffs: dict[str, dict[str, Any]] = {}
+    for sc_item in scenario.get("subject_cutoffs") or []:
+        subject_cutoffs[sc_item["subject"]] = dict(sc_item)
+
+    active_order = order_data if (order_data and order_data.get("active")) else None
+    merit_active = bool(active_order) or bool(scenario.get("merit_active"))
+
+    baseline: dict[str, Any] = {
+        "source": "stage1_live",
+        "filename": str(cohort_data.get("filename") if cohort_data else scenario.get("label") or "Round 1 Scenario"),
+        "scenario_label": str(scenario.get("label") or "Round 1 Allocation"),
+        "block_names": block_names,
+        "n_blocks": n_blocks,
+        "subjects": offered_subjects,
+        "excluded_subjects": list(scenario.get("excluded_subjects") or []),
+        "ranks_shifted": bool(scenario.get("ranks_shifted")),
+        "has_preference_ranks": has_ranks and len(students_out) > 0,
+        "has_external_electives": reduced_cnt > 0 or extra_cnt > 0,
+        "reduced_load_students": reduced_cnt,
+        "extra_elective_students": extra_cnt,
+        "total_students": len(students_out),
+        "classes": classes,
+        "class_counts": class_counts,
+        "block_classes": block_classes,
+        "subject_caps": subject_caps,
+        "subject_cutoffs": subject_cutoffs,
+        "students": students_out,
+        "merit_active": merit_active,
+        "merit_value_type": (active_order.get("value_type") if active_order else scenario.get("merit_value_type")),
+        "order": active_order,
+        "warnings": [],
+    }
+    if active_order:
+        _recompute_baseline_cutoffs(baseline)
+    return baseline
+
+
+def _extract_block_caps_from_summary(
+    grid: list[list[Any]],
+    block_names: list[str],
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Scan a Summary worksheet for the Block Timetable & Class Sizes table."""
+    bn_by_lower = {bn.lower(): bn for bn in block_names}
+    found: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for r_idx, row in enumerate(grid):
+        norms = [_norm_header(c) for c in row]
+        col_blk = next((i for i, h in enumerate(norms) if h == "block"), None)
+        col_subj = next((i for i, h in enumerate(norms) if h in {"subject", "class / subject", "elective"}), None)
+        col_cap = next((i for i, h in enumerate(norms) if h in {"cap", "max", "capacity", "max_size", "max size"}), None)
+        col_cut = next((i for i, h in enumerate(norms) if "cut-off" in h or "cutoff" in h), None)
+        if col_blk is None or col_subj is None or col_cap is None:
+            continue
+
+        for data_row in grid[r_idx + 1 :]:
+            if not data_row or all(c is None or _clean_str(c) == "" for c in data_row):
+                break
+            b_raw = _clean_str(data_row[col_blk]) if col_blk < len(data_row) else ""
+            if b_raw.lower() not in bn_by_lower:
+                break
+            bn = bn_by_lower[b_raw.lower()]
+            s_raw = _clean_str(data_row[col_subj]) if col_subj < len(data_row) else ""
+            if not s_raw or s_raw.lower().startswith(("external", "free")):
+                continue
+            cap_val = parse_rank_value(data_row[col_cap]) if col_cap < len(data_row) else None
+            if cap_val is None:
+                continue
+            base_s = _strip_section_suffix(s_raw)
+            key = (bn, base_s.lower())
+            rec = found.setdefault(
+                key,
+                {
+                    "block": bn,
+                    "subject": base_s,
+                    "sections": 0,
+                    "per_section_cap": cap_val,
+                    "cap": 0,
+                    "section_labels": [],
+                    "cutoff_rank": None,
+                    "cutoff_raw": None,
+                },
+            )
+            rec["sections"] += 1
+            rec["cap"] += cap_val
+            rec["per_section_cap"] = cap_val
+            rec["section_labels"].append(s_raw)
+            if col_cut is not None and col_cut < len(data_row):
+                cr, craw = _parse_order_cell(data_row[col_cut])
+                if cr is not None and (rec["cutoff_rank"] is None or cr > rec["cutoff_rank"]):
+                    rec["cutoff_rank"] = cr
+                    rec["cutoff_raw"] = craw
+        if found:
+            break
+    return found
+
+
+def _extract_block_caps_from_rosters(
+    roster_grids: list[tuple[str, list[list[Any]]]],
+    block_names: list[str],
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Extract (block, subject) caps and section counts from Block_Rosters / X1 Rosters sheets."""
+    bn_by_lower = {bn.lower(): bn for bn in block_names}
+    seen_sections: dict[tuple[str, str, str], int] = {}  # (bn, base_s_lower, sec_label) -> cap
+    base_name_map: dict[str, str] = {}
+
+    for _, grid in roster_grids:
+        header_idx = -1
+        for r_idx, row in enumerate(grid[:10]):
+            norms = [_norm_header(c) for c in row]
+            if "block" in norms and "subject" in norms:
+                header_idx = r_idx
+                break
+        if header_idx < 0:
+            continue
+        norms = [_norm_header(c) for c in grid[header_idx]]
+        col_blk = norms.index("block")
+        col_subj = norms.index("subject")
+        col_cap = next((i for i, h in enumerate(norms) if h in {"cap", "max", "capacity", "max_size"}), None)
+        if col_cap is None:
+            continue
+
+        for row in grid[header_idx + 1 :]:
+            if not row or col_blk >= len(row) or col_subj >= len(row):
+                continue
+            b_raw = _clean_str(row[col_blk])
+            if b_raw.lower() not in bn_by_lower:
+                continue
+            bn = bn_by_lower[b_raw.lower()]
+            s_raw = _clean_str(row[col_subj])
+            if not s_raw or s_raw.lower().startswith(("external", "free")):
+                continue
+            cap_val = parse_rank_value(row[col_cap]) if col_cap < len(row) else None
+            if cap_val is None:
+                continue
+            base_s = _strip_section_suffix(s_raw)
+            base_name_map.setdefault(base_s.lower(), base_s)
+            seen_sections[(bn, base_s.lower(), s_raw)] = cap_val
+
+    found: dict[tuple[str, str], dict[str, Any]] = {}
+    for (bn, base_l, sec_lbl), cap_val in seen_sections.items():
+        key = (bn, base_l)
+        rec = found.setdefault(
+            key,
+            {
+                "block": bn,
+                "subject": base_name_map[base_l],
+                "sections": 0,
+                "per_section_cap": cap_val,
+                "cap": 0,
+                "section_labels": [],
+                "cutoff_rank": None,
+                "cutoff_raw": None,
+            },
+        )
+        rec["sections"] += 1
+        rec["cap"] += cap_val
+        rec["per_section_cap"] = cap_val
+        rec["section_labels"].append(sec_lbl)
+    return found
+
+
+def _detect_round1_columns(
+    grid: list[list[Any]],
+) -> tuple[
+    int,
+    dict[str, int],
+    list[tuple[str, int, int | None, int | None]],
+    list[tuple[int, str]],
+]:
+    """Detect header row, identity columns, (block_name, subj_col, rank_col, order_col), and optional pref cols."""
+    header_idx = -1
+    for r_idx, row in enumerate(grid[:15]):
+        non_empty = [c for c in row if _clean_str(c)]
+        if len(non_empty) >= 4:
+            header_idx = r_idx
+            break
+    if header_idx < 0:
+        raise ValueError("Could not find a header row in the Round 1 result sheet.")
+
+    header = grid[header_idx]
+    id_cols: dict[str, int] = {}
+    subj_cols_by_blk: list[tuple[str, int]] = []
+    rank_col_by_blk_lower: dict[str, int] = {}
+    order_col_by_blk_lower: dict[str, int] = {}
+    bare_blk_cols: list[tuple[str, int]] = []
+    other_cols: list[tuple[int, str]] = []
+    used_cols: set[int] = set()
+
+    for c_idx, raw_h in enumerate(header):
+        h_str = _clean_str(raw_h)
+        if not h_str:
+            continue
+        hn = _norm_header(h_str)
+
+        m_subj = BLOCK_SUBJ_HDR_RE.match(h_str)
+        if m_subj:
+            subj_cols_by_blk.append((m_subj.group(1).strip(), c_idx))
+            used_cols.add(c_idx)
+            continue
+        m_rank = BLOCK_RANK_HDR_RE.match(h_str)
+        if m_rank:
+            rank_col_by_blk_lower[m_rank.group(1).strip().lower()] = c_idx
+            used_cols.add(c_idx)
+            continue
+        m_ord = BLOCK_ORDER_HDR_RE.match(h_str)
+        if m_ord:
+            order_col_by_blk_lower[m_ord.group(1).strip().lower()] = c_idx
+            used_cols.add(c_idx)
+            continue
+
+        if hn in CLASS_HEADERS and "class" not in id_cols:
+            id_cols["class"] = c_idx
+            used_cols.add(c_idx)
+        elif hn in NUM_HEADERS and "num" not in id_cols:
+            id_cols["num"] = c_idx
+            used_cols.add(c_idx)
+        elif hn in ID_HEADERS and "id" not in id_cols:
+            id_cols["id"] = c_idx
+            used_cols.add(c_idx)
+        elif hn in NAME_HEADERS and "name" not in id_cols:
+            id_cols["name"] = c_idx
+            used_cols.add(c_idx)
+        elif hn in CHI_NAME_HEADERS and "chi_name" not in id_cols:
+            id_cols["chi_name"] = c_idx
+            used_cols.add(c_idx)
+        elif hn in GENERIC_EXTERNAL_HEADERS and "external" not in id_cols:
+            id_cols["external"] = c_idx
+            used_cols.add(c_idx)
+        elif hn in ROUND1_SEAT_HEADERS and "in_school_count" not in id_cols:
+            id_cols["in_school_count"] = c_idx
+            used_cols.add(c_idx)
+        elif BLOCK_BARE_HDR_RE.match(h_str):
+            bare_blk_cols.append((h_str.strip(), c_idx))
+        elif hn in ROUND1_SKIP_PREF_HEADERS:
+            used_cols.add(c_idx)
+        else:
+            other_cols.append((c_idx, h_str))
+
+    block_specs: list[tuple[str, int, int | None, int | None]] = []
+    if subj_cols_by_blk:
+        for bn, sc_idx in subj_cols_by_blk:
+            block_specs.append(
+                (
+                    bn,
+                    sc_idx,
+                    rank_col_by_blk_lower.get(bn.lower()),
+                    order_col_by_blk_lower.get(bn.lower()),
+                )
+            )
+    elif len(bare_blk_cols) >= 2:
+        for bn, sc_idx in bare_blk_cols:
+            used_cols.add(sc_idx)
+            block_specs.append(
+                (
+                    bn,
+                    sc_idx,
+                    rank_col_by_blk_lower.get(bn.lower()),
+                    order_col_by_blk_lower.get(bn.lower()),
+                )
+            )
+    else:
+        raise ValueError(
+            "Could not detect Round 1 block assignment columns (expected headers like X1_Subject, X2_Subject, X3_Subject)."
+        )
+
+    if not (2 <= len(block_specs) <= 5):
+        raise ValueError(f"Expected 2 to 5 Round 1 time blocks, detected {len(block_specs)} ({[b[0] for b in block_specs]}).")
+
+    # Detect optional trailing preference rank columns (e.g. Phy, Chem, Bio, ...)
+    data_rows = [
+        row
+        for row in grid[header_idx + 1 :]
+        if row and any(c is not None and _clean_str(c) != "" for c in row)
+    ]
+    pref_cols: list[tuple[int, str]] = []
+    for c_idx, h_str in other_cols:
+        if c_idx in used_cols:
+            continue
+        non_empty = 0
+        rank_like = 0
+        for row in data_rows[:60]:
+            if c_idx >= len(row):
+                continue
+            val = row[c_idx]
+            if val is None or _clean_str(val) == "":
+                continue
+            non_empty += 1
+            rv = parse_rank_value(val)
+            if rv is not None and 1 <= rv <= max(30, len(other_cols) + 5):
+                rank_like += 1
+        if non_empty > 0 and rank_like / non_empty >= 0.5:
+            pref_cols.append((c_idx, h_str))
+
+    return header_idx, id_cols, block_specs, pref_cols
+
+
+def parse_round1_result(
+    data: bytes,
+    filename: str,
+    default_cap: int = 32,
+    choices_data: dict[str, Any] | None = None,
+    order_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Parse a saved Round 1 .xlsx workbook (web-app or Form A format) or students.csv into Stage 2 baseline."""
+    sheets = read_spreadsheet_sheets(data, filename)
+    if not sheets:
+        raise ValueError("The uploaded Round 1 file contains no readable worksheets.")
+
+    summary_grid: list[list[Any]] | None = None
+    all_students_sheet: tuple[str, list[list[Any]]] | None = None
+    roster_grids: list[tuple[str, list[list[Any]]]] = []
+    class_sheets: list[tuple[str, list[list[Any]]]] = []
+
+    for sname, grid in sheets:
+        if not grid or all(all(c is None or _clean_str(c) == "" for c in r) for r in grid):
+            continue
+        nk = _norm_sheet_key(sname)
+        if nk in {"summary", "appealsummary"}:
+            summary_grid = grid
+        elif nk in {"allstudents", "allstudentsfinal"}:
+            all_students_sheet = (sname, grid)
+        elif "roster" in nk:
+            roster_grids.append((sname, grid))
+        elif nk in {"appealaudit", "timetablechanges"}:
+            continue
+        else:
+            class_sheets.append((sname, grid))
+
+    if all_students_sheet is not None:
+        student_sheets = [all_students_sheet]
+    elif len(sheets) == 1:
+        student_sheets = [sheets[0]]
+    elif class_sheets:
+        student_sheets = class_sheets
+    else:
+        raise ValueError("Could not find an All Students / All_Students or class worksheet in the Round 1 file.")
+
+    block_names: list[str] | None = None
+    pref_subjects: list[str] | None = None
+    students_out: list[dict[str, Any]] = []
+    classes: list[str] = []
+    class_counts: dict[str, int] = {}
+    seq_per_class: dict[str, int] = {}
+    seen_ids: set[str] = set()
+    warnings: list[str] = []
+    observed_blk_subj_counts: dict[tuple[str, str], int] = {}
+    observed_subj_names: dict[str, str] = {}  # lower -> canonical display name
+    observed_subj_order: list[str] = []
+    any_merit_col = False
+
+    multi_stu_sheet = len(student_sheets) > 1
+
+    for sname, grid in student_sheets:
+        header_idx, id_cols, block_specs, pref_cols = _detect_round1_columns(grid)
+        sheet_bnames = [b[0] for b in block_specs]
+        if block_names is None:
+            block_names = sheet_bnames
+        elif [b.lower() for b in sheet_bnames] != [b.lower() for b in block_names]:
+            raise ValueError(
+                f"Block headers in sheet '{sname}' ({sheet_bnames}) do not match first sheet ({block_names})."
+            )
+
+        sheet_pref_subjs = [name for _, name in pref_cols]
+        if pref_subjects is None and len(sheet_pref_subjs) >= 2:
+            pref_subjects = sheet_pref_subjs
+        elif pref_subjects is not None and sheet_pref_subjs:
+            if set(s.lower() for s in sheet_pref_subjs) == set(s.lower() for s in pref_subjects):
+                p_by_l = {name.lower(): c_idx for c_idx, name in pref_cols}
+                pref_cols = [(p_by_l[s.lower()], s) for s in pref_subjects]
+
+        for r_idx in range(header_idx + 1, len(grid)):
+            row = grid[r_idx]
+            if not row or all(c is None or _clean_str(c) == "" for c in row):
+                continue
+
+            # Ensure at least one block cell is present (skip summary footer rows)
+            blk_raw_vals = [row[sc_idx] if sc_idx < len(row) else None for _, sc_idx, _, _ in block_specs]
+            if all(v is None or _clean_str(v) == "" for v in blk_raw_vals):
+                continue
+
+            cls_val = (
+                _clean_str(row[id_cols["class"]])
+                if "class" in id_cols and id_cols["class"] < len(row) and _clean_str(row[id_cols["class"]])
+                else (sname if multi_stu_sheet else "Cohort")
+            )
+            seq_per_class[cls_val] = seq_per_class.get(cls_val, 0) + 1
+            raw_num = row[id_cols["num"]] if "num" in id_cols and id_cols["num"] < len(row) else None
+            num_p = parse_rank_value(raw_num)
+            num_val = num_p if num_p is not None else seq_per_class[cls_val]
+
+            raw_id = row[id_cols["id"]] if "id" in id_cols and id_cols["id"] < len(row) else None
+            id_str = _clean_id(raw_id) or f"{cls_val}-{num_val:02d}"
+            if id_str in seen_ids:
+                warnings.append(f"Duplicate student ID '{id_str}' in Round 1 file; disambiguated automatically.")
+                id_str = f"{id_str}_{r_idx + 1}"
+            seen_ids.add(id_str)
+            id_out: int | str = int(id_str) if id_str.isdigit() else id_str
+
+            name_val = _clean_str(row[id_cols["name"]]) if "name" in id_cols and id_cols["name"] < len(row) else ""
+            chi_val = _clean_str(row[id_cols["chi_name"]]) if "chi_name" in id_cols and id_cols["chi_name"] < len(row) else ""
+            if not name_val and not chi_val:
+                name_val = f"Student {id_str}"
+
+            ext_raw = row[id_cols["external"]] if "external" in id_cols and id_cols["external"] < len(row) else ""
+            ext_3rd, ext_4th = _parse_external_elective_summary_cell(ext_raw)
+
+            r1_asgns: list[dict[str, Any]] = []
+            for bn, sc_idx, rk_idx, ord_idx in block_specs:
+                s_val = row[sc_idx] if sc_idx < len(row) else None
+                r_val = row[rk_idx] if rk_idx is not None and rk_idx < len(row) else None
+                o_val = row[ord_idx] if ord_idx is not None and ord_idx < len(row) else None
+                parsed_blk = _parse_round1_block_cell(s_val, r_val)
+                mr_rank, mr_raw = _parse_order_cell(o_val)
+                if mr_rank is not None:
+                    any_merit_col = True
+
+                if parsed_blk["is_external"]:
+                    ext_nm = parsed_blk["external_subject"] or "External"
+                    if ext_nm != "External" and ext_nm not in ext_3rd:
+                        ext_3rd.append(ext_nm)
+                    r1_asgns.append(
+                        {
+                            "block": bn,
+                            "subject": parsed_blk["subject"],
+                            "is_external": True,
+                            "external_subject": ext_nm,
+                            "rank": None,
+                            "rank_ordinal": "3rd (Ext)",
+                            "merit_rank": None,
+                            "merit_raw": None,
+                        }
+                    )
+                else:
+                    base_s = parsed_blk["base_subject"]
+                    canon_s = observed_subj_names.setdefault(base_s.lower(), base_s)
+                    if canon_s not in observed_subj_order:
+                        observed_subj_order.append(canon_s)
+                    observed_blk_subj_counts[(bn, canon_s.lower())] = (
+                        observed_blk_subj_counts.get((bn, canon_s.lower()), 0) + 1
+                    )
+                    r1_asgns.append(
+                        {
+                            "block": bn,
+                            "subject": canon_s,
+                            "is_external": False,
+                            "external_subject": None,
+                            "rank": parsed_blk["rank"],
+                            "rank_ordinal": parsed_blk["rank_ordinal"],
+                            "merit_rank": mr_rank,
+                            "merit_raw": mr_raw,
+                        }
+                    )
+
+            req_k = sum(1 for a in r1_asgns if not a["is_external"])
+            if req_k == 0:
+                warnings.append(f"Skipped row {r_idx + 1} ({id_str}): zero in-school subjects detected.")
+                continue
+
+            ext_parts = [f"{s} (3rd)" for s in ext_3rd] + [f"{s} (4th)" for s in ext_4th]
+            if not ext_parts and req_k < len(block_names):
+                ext_parts.append(f"External ({len(block_names) - req_k} slot)")
+            ext_label = ", ".join(ext_parts)
+
+            ranks_list: list[int] | None = None
+            if pref_subjects and pref_cols and len(pref_cols) == len(pref_subjects):
+                raw_pr = [parse_rank_value(row[c_i] if c_i < len(row) else None) for c_i, _ in pref_cols]
+                if sum(1 for v in raw_pr if v is not None) >= 2:
+                    m_len = len(pref_subjects)
+                    ranks_list = [min(max(v, 1), m_len) if v is not None else m_len for v in raw_pr]
+
+            if cls_val not in class_counts:
+                classes.append(cls_val)
+                class_counts[cls_val] = 0
+            class_counts[cls_val] += 1
+
+            students_out.append(
+                {
+                    "class": cls_val,
+                    "num": num_val,
+                    "id": id_out,
+                    "id_str": id_str,
+                    "name": name_val,
+                    "chi_name": chi_val,
+                    "required_electives": req_k,
+                    "external_3rd": ext_3rd,
+                    "external_4th": ext_4th,
+                    "external_elective": ext_label,
+                    "round1_assignments": r1_asgns,
+                    "ranks": ranks_list,
+                }
+            )
+
+    if not students_out or not block_names:
+        raise ValueError("No valid Round 1 student assignment rows were found in the uploaded file.")
+
+    # Extract class caps from Summary and/or Rosters sheets
+    meta_caps: dict[tuple[str, str], dict[str, Any]] = {}
+    if summary_grid is not None:
+        meta_caps.update(_extract_block_caps_from_summary(summary_grid, block_names))
+    if roster_grids:
+        roster_caps = _extract_block_caps_from_rosters(roster_grids, block_names)
+        for k, v in roster_caps.items():
+            meta_caps.setdefault(k, v)
+
+    # Canonicalize subject list (prefer preference-column order if present, keeping all offered subjects)
+    offered_lower_set = {s_l for _, s_l in observed_blk_subj_counts} | {s_l for _, s_l in meta_caps}
+    excluded_subjects: list[str] = []
+    ranks_shifted = False
+
+    if pref_subjects:
+        # Filter pref_subjects to offered subjects and shift ranks if any pref column is unoffered
+        offered_pref_indices = [i for i, s in enumerate(pref_subjects) if s.lower() in offered_lower_set]
+        unoffered_pref_indices = [i for i, s in enumerate(pref_subjects) if s.lower() not in offered_lower_set]
+        subjects = [observed_subj_names.get(pref_subjects[i].lower(), pref_subjects[i]) for i in offered_pref_indices]
+        excluded_subjects = [pref_subjects[i] for i in unoffered_pref_indices]
+
+        # Append any offered subject not listed in pref_subjects
+        subj_l_set = {s.lower() for s in subjects}
+        for s in observed_subj_order:
+            if s.lower() not in subj_l_set:
+                subjects.append(s)
+                subj_l_set.add(s.lower())
+
+        # Shift preference ranks if any unoffered subjects were excluded
+        if unoffered_pref_indices and len(offered_pref_indices) == len(subjects):
+            ranks_shifted = True
+            m_off = len(subjects)
+            for st in students_out:
+                if st["ranks"] is not None and len(st["ranks"]) == len(pref_subjects):
+                    orig = st["ranks"]
+                    shifted = []
+                    for idx in offered_pref_indices:
+                        rv = orig[idx]
+                        shift = sum(1 for u in unoffered_pref_indices if orig[u] < rv)
+                        shifted.append(max(1, min(m_off, rv - shift)))
+                    st["ranks"] = shifted
+        elif len(subjects) != len(pref_subjects):
+            # Preference columns didn't cover every offered subject; mark unavailable unless choices attached
+            for st in students_out:
+                if st["ranks"] is not None and len(st["ranks"]) != len(subjects):
+                    st["ranks"] = None
+    else:
+        subjects = list(observed_subj_order)
+        subj_l_set = {s.lower() for s in subjects}
+        for _, rec in meta_caps.items():
+            if rec["subject"].lower() not in subj_l_set:
+                subjects.append(rec["subject"])
+                subj_l_set.add(rec["subject"].lower())
+
+    canon_by_lower = {s.lower(): s for s in subjects}
+    subj_idx_map = {s: idx for idx, s in enumerate(subjects)}
+
+    # Ensure every student's assignment uses canonical subject casing and fills rank if known
+    has_preference_ranks = all(st["ranks"] is not None and len(st["ranks"]) == len(subjects) for st in students_out)
+    for st in students_out:
+        for a in st["round1_assignments"]:
+            if not a["is_external"]:
+                a["subject"] = canon_by_lower.get(a["subject"].lower(), a["subject"])
+                if a["rank"] is None and has_preference_ranks and st["ranks"] is not None:
+                    s_i = subj_idx_map.get(a["subject"])
+                    if s_i is not None:
+                        a["rank"] = st["ranks"][s_i]
+                        a["rank_ordinal"] = rank_ordinal(a["rank"])
+
+    # Build canonical block_classes list
+    block_classes: list[dict[str, Any]] = []
+    subject_caps: dict[str, int] = {}
+    for b_idx, bn in enumerate(block_names):
+        seen_s_l: list[str] = []
+        for s in subjects:
+            key = (bn, s.lower())
+            if key in meta_caps or key in observed_blk_subj_counts:
+                seen_s_l.append(s.lower())
+        for s_l in seen_s_l:
+            canon_s = canon_by_lower[s_l]
+            enrolled = observed_blk_subj_counts.get((bn, s_l), 0)
+            m = meta_caps.get((bn, s_l))
+            if m is not None:
+                sections = max(1, int(m["sections"]))
+                per_sec_cap = max(1, int(m["per_section_cap"]))
+                cap = max(per_sec_cap, int(m["cap"]))
+                sec_labels = list(m["section_labels"]) if m["section_labels"] else [canon_s]
+                c_rank = m.get("cutoff_rank")
+                c_raw = m.get("cutoff_raw")
+                if enrolled > cap:
+                    warnings.append(
+                        f"Round 1 class {bn} {canon_s} has {enrolled} enrolled students exceeding parsed cap {cap}."
+                    )
+            else:
+                sections = 1
+                per_sec_cap = max(int(default_cap), enrolled)
+                cap = per_sec_cap
+                sec_labels = [canon_s]
+                c_rank = None
+                c_raw = None
+            subject_caps[canon_s] = per_sec_cap
+            block_classes.append(
+                {
+                    "block": bn,
+                    "block_idx": b_idx,
+                    "subject": canon_s,
+                    "sections": sections,
+                    "per_section_cap": per_sec_cap,
+                    "cap": cap,
+                    "enrolled": enrolled,
+                    "section_labels": sec_labels,
+                    "cutoff_rank": c_rank,
+                    "cutoff_raw": c_raw,
+                }
+            )
+
+    n_blocks = len(block_names)
+    reduced_cnt = sum(1 for st in students_out if st["required_electives"] < n_blocks or st["external_3rd"])
+    extra_cnt = sum(1 for st in students_out if st["external_4th"])
+
+    baseline: dict[str, Any] = {
+        "source": "file_upload",
+        "filename": filename,
+        "scenario_label": Path(filename).stem or "Uploaded Round 1 Result",
+        "block_names": block_names,
+        "n_blocks": n_blocks,
+        "subjects": subjects,
+        "excluded_subjects": excluded_subjects,
+        "ranks_shifted": ranks_shifted,
+        "has_preference_ranks": has_preference_ranks,
+        "has_external_electives": reduced_cnt > 0 or extra_cnt > 0,
+        "reduced_load_students": reduced_cnt,
+        "extra_elective_students": extra_cnt,
+        "total_students": len(students_out),
+        "classes": classes,
+        "class_counts": class_counts,
+        "block_classes": block_classes,
+        "subject_caps": subject_caps,
+        "subject_cutoffs": {},
+        "students": students_out,
+        "merit_active": any_merit_col,
+        "merit_value_type": None,
+        "order": None,
+        "warnings": warnings,
+    }
+
+    # Build initial subject cutoffs from any parsed block cutoff / X1_Order columns
+    if any_merit_col or any(bc.get("cutoff_rank") is not None for bc in block_classes):
+        subj_enr: dict[str, int] = {s: 0 for s in subjects}
+        subj_cap_tot: dict[str, int] = {s: 0 for s in subjects}
+        subj_worst: dict[str, tuple[int, Any]] = {}
+        for bc in block_classes:
+            s = bc["subject"]
+            subj_enr[s] = subj_enr.get(s, 0) + bc["enrolled"]
+            subj_cap_tot[s] = subj_cap_tot.get(s, 0) + bc["cap"]
+            if bc.get("cutoff_rank") is not None:
+                prev = subj_worst.get(s)
+                if prev is None or bc["cutoff_rank"] > prev[0]:
+                    subj_worst[s] = (bc["cutoff_rank"], bc.get("cutoff_raw"))
+        for st in students_out:
+            for a in st["round1_assignments"]:
+                if not a["is_external"] and a.get("merit_rank") is not None:
+                    s = a["subject"]
+                    prev = subj_worst.get(s)
+                    if prev is None or a["merit_rank"] > prev[0]:
+                        subj_worst[s] = (a["merit_rank"], a.get("merit_raw"))
+        for s in subjects:
+            wr = subj_worst.get(s)
+            baseline["subject_cutoffs"][s] = {
+                "subject": s,
+                "enrolled": subj_enr.get(s, 0),
+                "total_cap": subj_cap_tot.get(s, 0),
+                "oversubscribed": subj_enr.get(s, 0) >= subj_cap_tot.get(s, 0) and subj_cap_tot.get(s, 0) > 0,
+                "cutoff_rank": wr[0] if wr else None,
+                "cutoff_raw": wr[1] if wr else None,
+                "value_type": None,
+            }
+    else:
+        _recompute_baseline_cutoffs(baseline)
+
+    if choices_data is not None:
+        attach_choices_to_baseline(baseline, choices_data)
+    if order_data is not None:
+        attach_order_to_baseline(baseline, order_data)
+
+    return baseline
+
+
+def attach_choices_to_baseline(baseline: dict[str, Any], choices_data: dict[str, Any]) -> dict[str, Any]:
+    """Overlay full student preference ranks from an original choices file onto a Stage 2 baseline."""
+    c_subjects = choices_data.get("subjects") or []
+    c_students = choices_data.get("students") or []
+    if not c_subjects or not c_students:
+        raise ValueError("Student choices payload is empty.")
+
+    b_subjects = baseline["subjects"]
+    c_idx_by_lower = {s.lower(): idx for idx, s in enumerate(c_subjects)}
+    missing_subjs = [s for s in b_subjects if s.lower() not in c_idx_by_lower]
+    if missing_subjs:
+        raise ValueError(
+            f"Original choices file is missing Round 1 offered subject(s): {', '.join(missing_subjs)}."
+        )
+
+    offered_c_indices = [c_idx_by_lower[s.lower()] for s in b_subjects]
+    offered_set = set(offered_c_indices)
+    unoffered_c_indices = [i for i in range(len(c_subjects)) if i not in offered_set]
+    excluded = [c_subjects[i] for i in unoffered_c_indices]
+    m_off = len(b_subjects)
+
+    by_key, by_cls_num, by_name, _ = _build_extended_student_lookup(c_students)
+    matched = 0
+    for st in baseline["students"]:
+        c_i = _match_student_key(st["id_str"], by_key)
+        if c_i is None:
+            c_i = by_cls_num.get((str(st["class"]).strip().upper(), int(st["num"])))
+        if c_i is None:
+            nm = re.sub(r"\s+", " ", _clean_str(st.get("name"))).strip().lower()
+            c_i = by_name.get(nm)
+        if c_i is None:
+            continue
+        matched += 1
+        orig_ranks = c_students[c_i]["ranks"]
+        shifted: list[int] = []
+        for idx in offered_c_indices:
+            rv = orig_ranks[idx]
+            shift = sum(1 for u in unoffered_c_indices if orig_ranks[u] < rv)
+            shifted.append(max(1, min(m_off, rv - shift)))
+        st["ranks"] = shifted
+        for a in st["round1_assignments"]:
+            if not a["is_external"]:
+                s_pos = b_subjects.index(a["subject"]) if a["subject"] in b_subjects else -1
+                if s_pos >= 0:
+                    a["rank"] = shifted[s_pos]
+                    a["rank_ordinal"] = rank_ordinal(shifted[s_pos])
+
+    baseline["excluded_subjects"] = excluded
+    baseline["ranks_shifted"] = len(excluded) > 0
+    baseline["has_preference_ranks"] = matched == len(baseline["students"]) and matched > 0
+    baseline["choices_attached"] = {
+        "filename": choices_data.get("filename", ""),
+        "matched_students": matched,
+        "total_students": len(baseline["students"]),
+    }
+    return baseline
+
+
+def attach_order_to_baseline(baseline: dict[str, Any], order_data: dict[str, Any] | None) -> dict[str, Any]:
+    """Attach (or clear) a parsed per-subject allocation order onto a Stage 2 baseline."""
+    if order_data and order_data.get("active"):
+        baseline["order"] = order_data
+    else:
+        baseline["order"] = None
+    _recompute_baseline_cutoffs(baseline)
+    return baseline
+
+
+# ---------------------------------------------------------------------------
+# Stage 2 Appeal Input Parser & Strict Validator
+# ---------------------------------------------------------------------------
+
+APPEAL_DROP1_HEADERS = {"drop", "drop_subject", "drop subject", "drop 1", "drop_1", "drop1", "from", "current", "current_subject", "current subject", "drop_subject_1"}
+APPEAL_ADD1_HEADERS = {"add", "add_subject", "add subject", "add 1", "add_1", "add1", "to", "target", "target_subject", "target subject", "request", "requested", "new", "new_subject", "add_subject_1"}
+APPEAL_BACKUP_HEADERS = {"backup_add", "backup add", "backup", "alt_add", "alt add", "alternative", "alt", "2nd_add", "2nd add", "second_choice", "second choice", "backup_subject", "backup subject"}
+APPEAL_DROP2_HEADERS = {"drop 2", "drop_2", "drop2", "drop_subject_2", "drop subject 2", "second_drop", "second drop"}
+APPEAL_ADD2_HEADERS = {"add 2", "add_2", "add2", "add_subject_2", "add subject 2", "second_add", "second add"}
+APPEAL_OVERRIDE_HEADERS = {"override", "action", "decision", "force", "priority_override", "priority override", "rule"}
+APPEAL_NOTE_HEADERS = {"reason", "note", "notes", "remarks", "remark", "comment", "comments"}
+
+
+def _normalize_subject_token(raw_val: Any, offered_subjects: list[str], role: str) -> tuple[str | None, str | None]:
+    """Normalize a raw Drop / Add / Backup subject string into canonical offered subject or sentinel.
+
+    Returns (normalized_value, error_message).
+    """
+    text = _clean_str(raw_val)
+    if not text:
+        return None, None
+    low = re.sub(r"\s+", " ", text).strip().lower()
+
+    if role == "drop":
+        if low in {
+            "none", "none (add 3rd in-school)", "free", "free block", "external", "external 3rd",
+            "external 3rd (free block)", "__none__", "-", "—", "nil", "n/a", "add 3rd", "add 3rd in-school",
+        } or low.startswith("none (") or low.startswith("free ("):
+            return DROP_NONE, None
+    if role in ("add", "backup"):
+        if low in {
+            "external", "external 3rd", "external 3rd (free block)", "external 3rd elective",
+            "free", "free block", "drop to external", "__external_3rd__", "ext", "ext 3rd",
+        } or low.startswith("external 3rd"):
+            return ADD_EXTERNAL_3RD, None
+
+    # Exact case-insensitive match
+    by_lower = {s.lower(): s for s in offered_subjects}
+    if low in by_lower:
+        return by_lower[low], None
+
+    # Punctuation-stripped match (e.g. CHist -> C.Hist)
+    compact = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", low)
+    by_compact = {re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", s.lower()): s for s in offered_subjects}
+    if compact in by_compact:
+        return by_compact[compact], None
+
+    return None, f"Subject '{text}' is not offered in Round 1 (offered: {', '.join(offered_subjects)})."
+
+
+def _normalize_override(raw_val: Any) -> tuple[str, str | None]:
+    text = _clean_str(raw_val)
+    if not text:
+        return "auto", None
+    low = re.sub(r"[\s_-]+", " ", text).strip().lower()
+    if low in {"auto", "auto (optimize)", "optimize", "normal", "default"}:
+        return "auto", None
+    if low in {"force approve", "approve", "force", "must approve", "forced", "yes", "grant"}:
+        return "force_approve", None
+    if low in {"force reject", "reject", "deny", "decline", "force decline", "no", "block"}:
+        return "force_reject", None
+    return "auto", f"Unrecognized override '{text}'; defaulted to Auto (Optimize)."
+
+
+def validate_appeals(
+    raw_appeals: list[dict[str, Any]],
+    baseline: dict[str, Any],
+) -> dict[str, Any]:
+    """Strictly validate raw appeal entries against a Stage 2 baseline without crashing on bad rows."""
+    students = baseline.get("students") or []
+    offered_subjects = baseline.get("subjects") or []
+    n_blocks = int(baseline.get("n_blocks") or len(baseline.get("block_names") or []))
+
+    by_key, by_cls_num, by_name, ambiguous_names = _build_extended_student_lookup(students)
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    valid_appeals: list[dict[str, Any]] = []
+    seen_pairs_by_student: dict[str, set[tuple[str, str]]] = {}
+
+    for idx, item in enumerate(raw_appeals, start=1):
+        row_num = int(item.get("row") or idx)
+        stu_idx: int | None = None
+        ident_desc = ""
+
+        # Match student by ID -> (Class, #) -> unique Name / Chinese Name
+        raw_id = item.get("student_id") if item.get("student_id") not in (None, "") else item.get("id")
+        if raw_id not in (None, ""):
+            ident_desc = _clean_id(raw_id)
+            stu_idx = _match_student_key(raw_id, by_key)
+
+        if stu_idx is None:
+            raw_cls = _clean_str(item.get("class")).upper()
+            raw_num = parse_rank_value(item.get("num"))
+            if raw_cls and raw_num is not None:
+                ident_desc = ident_desc or f"{raw_cls} #{raw_num}"
+                stu_idx = by_cls_num.get((raw_cls, raw_num))
+
+        if stu_idx is None:
+            for field in ("name", "chi_name"):
+                nm_raw = _clean_str(item.get(field))
+                if not nm_raw:
+                    continue
+                nm_low = re.sub(r"\s+", " ", nm_raw).strip().lower()
+                ident_desc = ident_desc or nm_raw
+                if nm_low in by_name:
+                    stu_idx = by_name[nm_low]
+                    break
+                if nm_low in ambiguous_names:
+                    errors.append(
+                        {
+                            "row": row_num,
+                            "student": nm_raw,
+                            "message": f"Ambiguous student name '{nm_raw}'; please identify by Student ID or Class/#.",
+                        }
+                    )
+                    stu_idx = -2
+                    break
+
+        if stu_idx == -2:
+            continue
+        if stu_idx is None:
+            errors.append(
+                {
+                    "row": row_num,
+                    "student": ident_desc or f"Row {row_num}",
+                    "message": f"Unknown student '{ident_desc or '(blank)'}' — not found in Round 1 cohort.",
+                }
+            )
+            continue
+
+        st = students[stu_idx]
+        stu_label = f"{st['class']} #{st['num']} {st['name']} ({st['id_str']})"
+        r1_in_school = [a["subject"] for a in st["round1_assignments"] if not a.get("is_external")]
+        r1_set = set(r1_in_school)
+        free_slots = n_blocks - len(r1_in_school)
+
+        drop1, err_d1 = _normalize_subject_token(item.get("drop_subject"), offered_subjects, "drop")
+        add1, err_a1 = _normalize_subject_token(item.get("add_subject"), offered_subjects, "add")
+        backup1, err_b1 = _normalize_subject_token(item.get("backup_add"), offered_subjects, "backup")
+        drop2, err_d2 = _normalize_subject_token(item.get("drop_subject_2"), offered_subjects, "drop")
+        add2, err_a2 = _normalize_subject_token(item.get("add_subject_2"), offered_subjects, "add")
+        override, warn_ov = _normalize_override(item.get("override"))
+        note = _clean_str(item.get("note"))
+
+        row_errs: list[str] = []
+        if err_d1:
+            row_errs.append(f"Drop: {err_d1}")
+        if err_a1:
+            row_errs.append(f"Add: {err_a1}")
+        if not drop1 and not err_d1:
+            row_errs.append("Missing Drop subject.")
+        if not add1 and not err_a1:
+            row_errs.append("Missing Add subject.")
+
+        def _check_pair(d_val: str | None, a_val: str | None, tag: str) -> list[str]:
+            errs: list[str] = []
+            if not d_val or not a_val:
+                return errs
+            if d_val == a_val:
+                errs.append(f"{tag}Drop and Add cannot be the same subject ('{format_appeal_subject_display(d_val)}').")
+                return errs
+            if d_val == DROP_NONE:
+                if free_slots <= 0:
+                    errs.append(f"{tag}Student has no free/external-3rd block in Round 1 to replace with an in-school subject.")
+                if a_val == ADD_EXTERNAL_3RD:
+                    errs.append(f"{tag}Cannot drop None (free block) and add External 3rd (free block).")
+            else:
+                if d_val not in r1_set:
+                    errs.append(
+                        f"{tag}Student does not hold '{d_val}' in Round 1 (current: {', '.join(r1_in_school) or 'none'})."
+                    )
+            if a_val == ADD_EXTERNAL_3RD:
+                if len(r1_in_school) < 2:
+                    errs.append(f"{tag}Student must keep at least 1 in-school elective.")
+            else:
+                if a_val in r1_set:
+                    errs.append(f"{tag}Student already holds '{a_val}' in Round 1.")
+            return errs
+
+        if drop1 and add1:
+            row_errs.extend(_check_pair(drop1, add1, ""))
+
+        if err_b1:
+            warnings.append({"row": row_num, "student": stu_label, "message": f"Ignored invalid Backup Add: {err_b1}"})
+            backup1 = None
+        elif backup1:
+            if backup1 == add1 or backup1 == drop1:
+                warnings.append(
+                    {
+                        "row": row_num,
+                        "student": stu_label,
+                        "message": f"Ignored Backup Add '{format_appeal_subject_display(backup1)}' (same as primary Add or Drop).",
+                    }
+                )
+                backup1 = None
+            else:
+                b_errs = _check_pair(drop1, backup1, "Backup Add: ")
+                if b_errs:
+                    warnings.append({"row": row_num, "student": stu_label, "message": " ".join(b_errs)})
+                    backup1 = None
+
+        # Optional 2nd drop/add pair
+        if (drop2 or err_d2) != (add2 or err_a2) and ((drop2 is None) != (add2 is None)):
+            row_errs.append("Second pair requires both Drop 2 and Add 2.")
+        else:
+            if err_d2:
+                row_errs.append(f"Drop 2: {err_d2}")
+            if err_a2:
+                row_errs.append(f"Add 2: {err_a2}")
+            if drop2 and add2:
+                row_errs.extend(_check_pair(drop2, add2, "Pair 2: "))
+                if drop2 == drop1 and not (drop1 == DROP_NONE and free_slots >= 2):
+                    row_errs.append(f"Pair 2 cannot drop the same subject '{format_appeal_subject_display(drop2)}' as Pair 1.")
+                if add2 == add1 and add1 != ADD_EXTERNAL_3RD:
+                    row_errs.append(f"Pair 2 cannot add the same subject '{format_appeal_subject_display(add2)}' as Pair 1.")
+                # Ensure resulting in-school load stays in 1..n_blocks
+                delta1 = (0 if add1 == ADD_EXTERNAL_3RD else 1) - (0 if drop1 == DROP_NONE else 1)
+                delta2 = (0 if add2 == ADD_EXTERNAL_3RD else 1) - (0 if drop2 == DROP_NONE else 1)
+                new_load = len(r1_in_school) + delta1 + delta2
+                if not (1 <= new_load <= n_blocks):
+                    row_errs.append(
+                        f"Combined Pair 1 + Pair 2 would leave {new_load} in-school subjects (must be 1..{n_blocks})."
+                    )
+
+        if row_errs:
+            errors.append({"row": row_num, "student": stu_label, "message": " ".join(row_errs)})
+            continue
+
+        if warn_ov:
+            warnings.append({"row": row_num, "student": stu_label, "message": warn_ov})
+
+        # Deduplicate exact duplicate (student, drop1, add1)
+        stu_seen = seen_pairs_by_student.setdefault(st["id_str"], set())
+        pair_key = (str(drop1), str(add1))
+        if pair_key in stu_seen:
+            warnings.append(
+                {
+                    "row": row_num,
+                    "student": stu_label,
+                    "message": f"Duplicate appeal {format_appeal_subject_display(drop1)} -> {format_appeal_subject_display(add1)} skipped.",
+                }
+            )
+            continue
+        stu_seen.add(pair_key)
+        if drop2 and add2:
+            stu_seen.add((str(drop2), str(add2)))
+
+        appeal_id = _clean_str(item.get("appeal_id")) or f"AP-{len(valid_appeals) + 1:03d}"
+        valid_appeals.append(
+            {
+                "appeal_id": appeal_id,
+                "student_id": st["id_str"],
+                "class": st["class"],
+                "num": st["num"],
+                "name": st["name"],
+                "chi_name": st["chi_name"],
+                "drop_subject": str(drop1),
+                "add_subject": str(add1),
+                "backup_add": backup1,
+                "drop_subject_2": drop2,
+                "add_subject_2": add2,
+                "override": override,
+                "note": note,
+            }
+        )
+
+    return {
+        "appeals": valid_appeals,
+        "validation": {
+            "valid": len(errors) == 0,
+            "valid_count": len(valid_appeals),
+            "error_count": len(errors),
+            "warning_count": len(warnings),
+            "errors": errors[:100],
+            "warnings": warnings[:100],
+        },
+    }
+
+
+def parse_appeals(
+    data: bytes,
+    filename: str,
+    baseline: dict[str, Any],
+) -> dict[str, Any]:
+    """Parse student appeal rows from .numbers, .xlsx, .csv, .tsv, or pasted text and validate against baseline."""
+    if not data or not data.strip():
+        raise ValueError("Appeal input is empty.")
+    sheets = read_spreadsheet_sheets(data, filename or "appeals.csv")
+    if not sheets:
+        raise ValueError("No readable worksheets found in appeal file.")
+
+    raw_appeals: list[dict[str, Any]] = []
+    parsed_any_sheet = False
+
+    for sname, grid in sheets:
+        if not grid:
+            continue
+        header_idx = -1
+        for r_idx, row in enumerate(grid[:15]):
+            norms = [_norm_header(c) for c in row]
+            has_drop = any(h in APPEAL_DROP1_HEADERS for h in norms)
+            has_add = any(h in APPEAL_ADD1_HEADERS for h in norms)
+            if has_drop and has_add:
+                header_idx = r_idx
+                break
+        if header_idx < 0:
+            continue
+        parsed_any_sheet = True
+        header = grid[header_idx]
+        cols: dict[str, int] = {}
+        for c_idx, raw_h in enumerate(header):
+            hn = _norm_header(raw_h)
+            if not hn:
+                continue
+            if hn in ID_HEADERS and "id" not in cols:
+                cols["id"] = c_idx
+            elif hn in CLASS_HEADERS and "class" not in cols:
+                cols["class"] = c_idx
+            elif hn in NUM_HEADERS and "num" not in cols:
+                cols["num"] = c_idx
+            elif hn in NAME_HEADERS and "name" not in cols:
+                cols["name"] = c_idx
+            elif hn in CHI_NAME_HEADERS and "chi_name" not in cols:
+                cols["chi_name"] = c_idx
+            elif hn in APPEAL_DROP1_HEADERS and "drop1" not in cols:
+                cols["drop1"] = c_idx
+            elif hn in APPEAL_ADD1_HEADERS and "add1" not in cols:
+                cols["add1"] = c_idx
+            elif hn in APPEAL_BACKUP_HEADERS and "backup1" not in cols:
+                cols["backup1"] = c_idx
+            elif hn in APPEAL_DROP2_HEADERS and "drop2" not in cols:
+                cols["drop2"] = c_idx
+            elif hn in APPEAL_ADD2_HEADERS and "add2" not in cols:
+                cols["add2"] = c_idx
+            elif hn in APPEAL_OVERRIDE_HEADERS and "override" not in cols:
+                cols["override"] = c_idx
+            elif hn in APPEAL_NOTE_HEADERS and "note" not in cols:
+                cols["note"] = c_idx
+
+        for r_idx in range(header_idx + 1, len(grid)):
+            row = grid[r_idx]
+            if not row or all(c is None or _clean_str(c) == "" for c in row):
+                continue
+
+            def _cell(key: str) -> Any:
+                c_i = cols.get(key)
+                return row[c_i] if c_i is not None and c_i < len(row) else None
+
+            raw_appeals.append(
+                {
+                    "row": r_idx + 1,
+                    "sheet": sname,
+                    "id": _cell("id"),
+                    "class": _cell("class"),
+                    "num": _cell("num"),
+                    "name": _cell("name"),
+                    "chi_name": _cell("chi_name"),
+                    "drop_subject": _cell("drop1"),
+                    "add_subject": _cell("add1"),
+                    "backup_add": _cell("backup1"),
+                    "drop_subject_2": _cell("drop2"),
+                    "add_subject_2": _cell("add2"),
+                    "override": _cell("override"),
+                    "note": _cell("note"),
+                }
+            )
+
+    if not parsed_any_sheet:
+        raise ValueError(
+            "Could not detect appeal columns. Include headers such as ID (or Class, #), Drop, and Add "
+            "(plus optional Backup_Add, Drop 2, Add 2, Override, Note)."
+        )
+
+    res = validate_appeals(raw_appeals, baseline)
+    res["filename"] = filename
+    res["total_rows"] = len(raw_appeals)
+    return res
+

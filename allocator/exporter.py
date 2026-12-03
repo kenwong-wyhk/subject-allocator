@@ -405,6 +405,11 @@ def build_xlsx_bytes(
         blk_rows = [ros_header] + [r for r in ros_body if r[0] == bn]
         sheets.append((sanitize_sheet_name(f"{bn} Rosters", used_names), build_worksheet_xml(blk_rows, {1})))
 
+    return _package_xlsx_sheets(sheets)
+
+
+def _package_xlsx_sheets(sheets: list[tuple[str, str]]) -> bytes:
+    """Package [(sheet_name, worksheet_xml), ...] into OpenXML .xlsx bytes."""
     sheet_overrides = "".join(
         f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
         'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
@@ -587,4 +592,370 @@ def build_csv_zip_bytes(
         zf.writestr(f"{slug}_students.csv", build_students_csv_bytes(scenario, subjects))
         zf.writestr(f"{slug}_rosters.csv", build_rosters_csv_bytes(scenario))
         zf.writestr("comparison_summary.csv", build_comparison_csv_bytes(all_scenarios))
+    return out.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Stage 2 Post-Result Appeals Exporters (.xlsx & CSV / ZIP)
+# ---------------------------------------------------------------------------
+
+
+def _stage2_audit_table_rows(result: dict[str, Any]) -> tuple[list[str], list[list[Any]]]:
+    header = [
+        "Appeal_ID",
+        "Pair",
+        "Class",
+        "#",
+        "ID",
+        "Name",
+        "姓名",
+        "Round1_Subjects",
+        "Drop",
+        "Add",
+        "Backup_Add",
+        "Override",
+        "Add_Merit_Order",
+        "R1_Cutoff",
+        "Met_R1_Cutoff",
+        "Status",
+        "Mechanism",
+        "Final_Subjects",
+        "Final_Timetable",
+        "Explanation",
+        "Note",
+    ]
+    rows: list[list[Any]] = []
+    for item in result.get("appeal_audit") or []:
+        met = item.get("met_r1_cutoff")
+        met_str = "Yes" if met is True else ("No" if met is False else "")
+        rows.append(
+            [
+                item.get("appeal_id", ""),
+                item.get("pair_index", 1),
+                item.get("class", ""),
+                item.get("num", ""),
+                item.get("student_id", ""),
+                item.get("name", ""),
+                item.get("chi_name", ""),
+                ", ".join(item.get("round1_subjects") or []),
+                item.get("drop_display", ""),
+                item.get("add_display", ""),
+                item.get("backup_display", ""),
+                item.get("override", "auto"),
+                item.get("add_merit_display", ""),
+                item.get("add_r1_cutoff_display", ""),
+                met_str,
+                item.get("status_label", ""),
+                "Swap Chain" if item.get("mechanism") == "swap_chain" else ("Direct Fill" if item.get("mechanism") == "direct_fill" else "Declined"),
+                ", ".join(item.get("final_subjects") or []),
+                item.get("final_slots_str", ""),
+                item.get("explanation", ""),
+                item.get("note", ""),
+            ]
+        )
+    return header, rows
+
+
+def _stage2_changes_table_rows(result: dict[str, Any]) -> tuple[list[str], list[list[Any]]]:
+    header = [
+        "Change_Type",
+        "Class",
+        "#",
+        "ID",
+        "Name",
+        "姓名",
+        "Subject_Change",
+        "Round1_Timetable",
+        "Final_Timetable",
+        "Blocks_Moved",
+        "Reason",
+    ]
+    rows: list[list[Any]] = []
+    for ch in result.get("timetable_changes") or []:
+        rows.append(
+            [
+                ch.get("change_label", ""),
+                ch.get("class", ""),
+                ch.get("num", ""),
+                ch.get("student_id", ""),
+                ch.get("name", ""),
+                ch.get("chi_name", ""),
+                ch.get("subject_change_str", ""),
+                ch.get("round1_slots_str", ""),
+                ch.get("final_slots_str", ""),
+                ch.get("blocks_changed", 0),
+                ch.get("reason", ""),
+            ]
+        )
+    return header, rows
+
+
+def _stage2_enrollment_table_rows(result: dict[str, Any]) -> tuple[list[str], list[list[Any]]]:
+    merit_active = bool(result.get("merit_active"))
+    val_type = result.get("merit_value_type")
+    header = [
+        "Block",
+        "Subject",
+        "Round1_Enrolled",
+        "Final_Enrolled",
+        "Delta",
+        "Cap",
+        "Vacancies",
+        "Utilization",
+        "Final_Cutoff",
+    ]
+    rows: list[list[Any]] = []
+    for item in result.get("class_enrollment") or []:
+        d = int(item.get("delta", 0))
+        d_str = f"+{d}" if d > 0 else str(d)
+        cut_str = (
+            _format_order_val(item.get("final_cutoff_rank"), item.get("final_cutoff_raw"), val_type)
+            if merit_active
+            else ""
+        )
+        rows.append(
+            [
+                item.get("block", ""),
+                item.get("section_label", item.get("subject", "")),
+                item.get("round1_enrolled", 0),
+                item.get("final_enrolled", 0),
+                d_str,
+                item.get("cap", 0),
+                item.get("vacancies", 0),
+                f"{item.get('utilization_pct', 0.0)}%",
+                cut_str,
+            ]
+        )
+    return header, rows
+
+
+def _stage2_students_table_rows(result: dict[str, Any]) -> tuple[list[str], list[list[Any]]]:
+    block_names = result["block_names"]
+    k = result["n_blocks"]
+    merit_active = bool(result.get("merit_active"))
+    val_type = result.get("merit_value_type")
+    has_prefs = bool(result.get("has_preference_ranks"))
+    subjects = result.get("subjects") or []
+
+    header: list[str] = ["Class", "#", "ID", "Name", "姓名"]
+    for bn in block_names:
+        header.extend([f"{bn}_Subject", f"{bn}_Rank"])
+        if merit_active:
+            header.append(f"{bn}_Order")
+    header.extend(["External_Elective", "Change_Status", "Assigned_Ranks", f"Top{k}_Hits", "Rank_Sum"])
+    if has_prefs:
+        header.extend(subjects)
+
+    rows: list[list[Any]] = []
+    for st in result.get("students") or []:
+        r: list[Any] = [st["class"], st["num"], st["id"], st["name"], st["chi_name"]]
+        for asgn in st["assignments"]:
+            r.extend([asgn["subject"], asgn["rank_ordinal"]])
+            if merit_active:
+                r.append(_format_order_val(asgn.get("merit_rank"), asgn.get("merit_raw"), val_type))
+        r.extend(
+            [
+                st.get("external_elective", ""),
+                st.get("change_status", "Unchanged"),
+                st.get("assigned_ranks_str", ""),
+                st.get("topk_hits", 0),
+                st.get("rank_sum", 0),
+            ]
+        )
+        if has_prefs:
+            r.extend(st.get("all_ranks") or [""] * len(subjects))
+        rows.append(r)
+    return header, rows
+
+
+def _stage2_rosters_table_rows(result: dict[str, Any]) -> tuple[list[str], list[list[Any]]]:
+    merit_active = bool(result.get("merit_active"))
+    val_type = result.get("merit_value_type")
+    header = [
+        "Block",
+        "Subject",
+        "Class_Size",
+        "Cap",
+        "Class",
+        "#",
+        "ID",
+        "Name",
+        "姓名",
+        "Preference_Rank",
+        "Allocation_Order",
+        "Change_Status",
+    ]
+    rows: list[list[Any]] = []
+    for r in result.get("rosters") or []:
+        order_str = _format_order_val(r.get("merit_rank"), r.get("merit_raw"), val_type) if merit_active else ""
+        rows.append(
+            [
+                r["block"],
+                r["subject"],
+                r["class_size"],
+                r["cap"],
+                r["class"],
+                r["num"],
+                r["id"],
+                r["name"],
+                r["chi_name"],
+                r["preference_rank_ordinal"],
+                order_str,
+                r.get("change_status", "Unchanged"),
+            ]
+        )
+    return header, rows
+
+
+def _build_stage2_summary_rows(result: dict[str, Any]) -> tuple[list[list[Any]], set[int], set[int]]:
+    sm = result["summary"]
+    k = result["n_blocks"]
+    swap_label = (
+        "Allow Silent Block Swaps (100% subject protection, minimal shifts)"
+        if result["block_swap_mode"] == "allow_block_swaps"
+        else "Strict Block Lock (0 silent shifts for non-appealing students)"
+    )
+    prio_label = (
+        "Max Granted Appeals (merit & preference tie-break)"
+        if result["appeal_priority_mode"] == "max_appeals"
+        else "Subject Merit Priority (zero justified envy among appellants)"
+    )
+
+    topk_delta = sm["topk_seats_delta"]
+    topk_d_str = f"+{topk_delta}" if topk_delta > 0 else str(topk_delta)
+    rsum_delta = sm["rank_sum_delta"]
+    rsum_d_str = f"+{rsum_delta}" if rsum_delta > 0 else str(rsum_delta)
+
+    rows: list[list[Any]] = [
+        [f"Stage 2 Post-Result Subject Appeals Summary: {result.get('scenario_label', '')}", "", "", "", "", "", "", "", ""],
+        [],
+        ["Metric", "Value", "Details"],
+        ["Non-Appealing Protection", swap_label, f"Solved in {result.get('solve_seconds', 0)}s"],
+        ["Contested-Seat Priority", prio_label, "Allocation order active" if result.get("merit_active") else "Preference improvement fallback"],
+        [
+            "Granted Appeals",
+            f"{sm['granted_appeals']} / {sm['total_appeals']} ({sm['granted_pct']}%)",
+            f"Primary: {sm['granted_primary']} (Forced: {sm['granted_forced']}), Backup: {sm['granted_backup']}, Declined: {sm['declined_appeals']}",
+        ],
+        [
+            "Direct Fills vs Swap Chains",
+            f"{sm['direct_fills']} direct / {sm['swap_chains']} swap-chain",
+            f"{len(result.get('swap_chains') or [])} coordinated swap chain(s) detected",
+        ],
+        [
+            "Non-Appealing Subjects Kept",
+            f"{sm['non_appealing_subjects_kept']} / {sm['non_appealing_students']} ({sm['non_appealing_kept_pct']}%)",
+            "Zero unplanned subject loss for non-appealing students",
+        ],
+        [
+            "Silent Block Shifts",
+            f"{sm['silent_block_shifts_students']} students ({sm['silent_block_shifts_slots']} slots)",
+            f"Appellant kept-subject block reshuffles: {sm['appellant_block_reshuffles']}",
+        ],
+        [
+            f"Top-{k} Seats (Round 1 -> Final)",
+            f"{sm['round1_topk_seats']}/{sm['round1_total_seats']} ({sm['round1_topk_pct']}%) -> {sm['final_topk_seats']}/{sm['final_total_seats']} ({sm['final_topk_pct']}%)",
+            f"Delta: {topk_d_str} top-{k} seats; Full Top-{k} students: {sm['round1_full_topk_students']} -> {sm['final_full_topk_students']}",
+        ],
+        [
+            "Total Rank Sum (Round 1 -> Final)",
+            f"{sm['round1_rank_sum']} -> {sm['final_rank_sum']}",
+            f"Delta: {rsum_d_str}",
+        ],
+        [
+            "Justified Envy Among Appellants",
+            sm["appellant_envy_count"],
+            "Audited across all block-feasible appellant swap-outs",
+        ],
+        [],
+    ]
+
+    header_rows = {1, 3}
+    bold_rows: set[int] = set()
+    bold_rows.add(len(rows) + 1)
+    rows.append(["Final Class Enrollment (Round 1 -> Final)"])
+    enr_header, enr_rows = _stage2_enrollment_table_rows(result)
+    header_rows.add(len(rows) + 1)
+    rows.append(enr_header)
+    rows.extend(enr_rows)
+
+    if result.get("swap_chains"):
+        rows.append([])
+        bold_rows.add(len(rows) + 1)
+        rows.append(["Detected Swap Chains"])
+        header_rows.add(len(rows) + 1)
+        rows.append(["Chain_ID", "Type", "Length", "Description"])
+        for ch in result["swap_chains"]:
+            rows.append([ch["chain_id"], ch["kind"], ch["length"], ch["description"]])
+
+    return rows, header_rows, bold_rows
+
+
+def build_stage2_xlsx_bytes(result: dict[str, Any]) -> bytes:
+    """Build Stage 2 multi-sheet .xlsx workbook:
+    Appeal_Summary, Appeal_Audit, Timetable_Changes, All_Students_Final, per-class sheets, Block_Rosters_Final.
+    """
+    used_names: set[str] = set()
+    sheets: list[tuple[str, str]] = []
+
+    sum_rows, sum_headers, sum_bold = _build_stage2_summary_rows(result)
+    sheets.append((sanitize_sheet_name("Appeal_Summary", used_names), build_worksheet_xml(sum_rows, sum_headers, sum_bold)))
+
+    aud_h, aud_rows = _stage2_audit_table_rows(result)
+    sheets.append((sanitize_sheet_name("Appeal_Audit", used_names), build_worksheet_xml([aud_h] + aud_rows, {1})))
+
+    chg_h, chg_rows = _stage2_changes_table_rows(result)
+    sheets.append((sanitize_sheet_name("Timetable_Changes", used_names), build_worksheet_xml([chg_h] + chg_rows, {1})))
+
+    stu_h, stu_rows = _stage2_students_table_rows(result)
+    sheets.append((sanitize_sheet_name("All_Students_Final", used_names), build_worksheet_xml([stu_h] + stu_rows, {1})))
+
+    class_order: list[str] = []
+    for st in result.get("students") or []:
+        if st["class"] not in class_order:
+            class_order.append(st["class"])
+    for cls_name in class_order:
+        cls_rows = [stu_h] + [r for r in stu_rows if r[0] == cls_name]
+        sheets.append((sanitize_sheet_name(cls_name, used_names), build_worksheet_xml(cls_rows, {1})))
+
+    ros_h, ros_rows = _stage2_rosters_table_rows(result)
+    sheets.append((sanitize_sheet_name("Block_Rosters_Final", used_names), build_worksheet_xml([ros_h] + ros_rows, {1})))
+
+    return _package_xlsx_sheets(sheets)
+
+
+def build_stage2_audit_csv_bytes(result: dict[str, Any]) -> bytes:
+    h, rows = _stage2_audit_table_rows(result)
+    return _rows_to_csv_bytes(h, rows)
+
+
+def build_stage2_changes_csv_bytes(result: dict[str, Any]) -> bytes:
+    h, rows = _stage2_changes_table_rows(result)
+    return _rows_to_csv_bytes(h, rows)
+
+
+def build_stage2_enrollment_csv_bytes(result: dict[str, Any]) -> bytes:
+    h, rows = _stage2_enrollment_table_rows(result)
+    return _rows_to_csv_bytes(h, rows)
+
+
+def build_stage2_students_csv_bytes(result: dict[str, Any]) -> bytes:
+    h, rows = _stage2_students_table_rows(result)
+    return _rows_to_csv_bytes(h, rows)
+
+
+def build_stage2_rosters_csv_bytes(result: dict[str, Any]) -> bytes:
+    h, rows = _stage2_rosters_table_rows(result)
+    return _rows_to_csv_bytes(h, rows)
+
+
+def build_stage2_csv_zip_bytes(result: dict[str, Any]) -> bytes:
+    """Bundle Stage 2 CSVs (audit, timetable_changes, enrollment, final students, final rosters) into one ZIP."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("appeal_audit.csv", build_stage2_audit_csv_bytes(result))
+        zf.writestr("timetable_changes.csv", build_stage2_changes_csv_bytes(result))
+        zf.writestr("class_enrollment.csv", build_stage2_enrollment_csv_bytes(result))
+        zf.writestr("all_students_final.csv", build_stage2_students_csv_bytes(result))
+        zf.writestr("block_rosters_final.csv", build_stage2_rosters_csv_bytes(result))
     return out.getvalue()
