@@ -10,6 +10,9 @@ const state = {
   cohort: null,           // Parsed cohort from /api/parse or /api/sample
   order: null,            // Parsed allocation order from /api/parse-order or /api/sample
   orderRawFile: null,     // { filename, base64 } or { filename, text } so changing format/type re-parses cleanly
+  excludedMap: {},        // id_str -> { id_str, class, num, name, chi_name, reason, excluded: bool }
+  f4Repeaters: [],        // Array of F4 repeater / Tier-1 priority entrant student objects
+  editingF4Idx: null,
   blockNames: ["X1", "X2", "X3"],
   allocationMode: "cohort_satisfaction", // "cohort_satisfaction" | "strict_merit"
   scoringTarget: "both",                 // "both" | "linear" | "flat_top3_linear"
@@ -134,7 +137,12 @@ function updateHeaderStatus() {
     topSampleBtn.textContent = "Load sample appeals";
   } else {
     if (state.cohort) {
-      badge.textContent = `${state.cohort.total_students} students (${state.cohort.subjects.length} subjects)`;
+      const part = getActiveParticipants();
+      const extraTag =
+        part.f4List.length || part.excludedIds.length
+          ? ` (${part.f4List.length ? `+${part.f4List.length} F4` : ""}${part.f4List.length && part.excludedIds.length ? ", " : ""}${part.excludedIds.length ? `-${part.excludedIds.length} excl` : ""})`
+          : "";
+      badge.textContent = `${part.activeAll.length} active students${extraTag} (${state.cohort.subjects.length} subjects)`;
     } else {
       badge.textContent = "No cohort loaded";
     }
@@ -177,6 +185,59 @@ function studentRequiredElectives(st, k) {
   return Math.max(1, k - ext3);
 }
 
+function getActiveParticipants() {
+  if (!state.cohort) {
+    return { activeF3: [], f4List: [], activeAll: [], excludedIds: [], excludedReasons: {} };
+  }
+  const excludedIds = [];
+  const excludedReasons = {};
+  Object.values(state.excludedMap).forEach((entry) => {
+    if (entry && entry.excluded) {
+      excludedIds.push(entry.id_str);
+      excludedReasons[entry.id_str] = entry.reason || "F3 Repeater / Excluded";
+    }
+  });
+  const exclSet = new Set(excludedIds);
+  const f4IdSet = new Set(state.f4Repeaters.map((r) => r.id_str));
+  const f4List = state.f4Repeaters.filter((r) => !exclSet.has(r.id_str));
+  const activeF3 = (state.cohort.students || []).filter(
+    (st) => !exclSet.has(st.id_str) && !f4IdSet.has(st.id_str)
+  );
+  return {
+    activeF3,
+    f4List,
+    activeAll: [...f4List, ...activeF3],
+    excludedIds,
+    excludedReasons,
+  };
+}
+
+function computeLiveDemand(studentsList, subjects) {
+  const nSubj = subjects.length;
+  const demand = {};
+  subjects.forEach((subj, sIdx) => {
+    const byRank = {};
+    for (let r = 1; r <= nSubj; r++) {
+      byRank[String(r)] = studentsList.filter((st) => st.ranks && st.ranks[sIdx] === r).length;
+    }
+    const entry = {
+      "1st": byRank["1"] || 0,
+      "2nd": byRank["2"] || 0,
+      "3rd": byRank["3"] || 0,
+      "4th": byRank["4"] || 0,
+      "5th": byRank["5"] || 0,
+      by_rank: byRank,
+    };
+    for (let k = 2; k <= Math.min(5, nSubj); k++) {
+      let tot = 0;
+      for (let r = 1; r <= k; r++) tot += byRank[String(r)] || 0;
+      entry[`top_${k}`] = tot;
+    }
+    demand[subj] = entry;
+  });
+  return demand;
+}
+
 // ---------------------------------------------------------------------------
 // Cohort & Order loading
 // ---------------------------------------------------------------------------
@@ -187,6 +248,30 @@ function applyCohort(cohortData) {
   state.activeScenarioSlug = null;
   state.order = null;
   state.orderRawFile = null;
+  state.excludedMap = {};
+  state.f4Repeaters = [];
+  state.editingF4Idx = null;
+
+  // Populate pre-marked excluded F3 repeaters and F4 priority repeaters from choices file
+  (cohortData.excluded_candidates || []).forEach((cand) => {
+    state.excludedMap[cand.id_str] = {
+      id_str: cand.id_str,
+      class: cand.class || "",
+      num: cand.num || 0,
+      name: cand.name || "",
+      chi_name: cand.chi_name || "",
+      reason: cand.reason || "Marked Excluded",
+      excluded: true,
+    };
+  });
+  (cohortData.f4_repeaters || []).forEach((rep, idx) => {
+    state.f4Repeaters.push({
+      ...rep,
+      priority_tier: 1,
+      is_f4_repeater: true,
+      priority_rank: rep.priority_rank || idx + 1,
+    });
+  });
 
   const nBlocks = state.blockNames.length;
   state.subjectsConfig = buildSuggestedSubjectsConfig(cohortData, nBlocks, Number($("defaultCapInput").value) || 32);
@@ -195,7 +280,7 @@ function applyCohort(cohortData) {
   const clsSummary = Object.entries(cohortData.class_counts)
     .map(([cls, cnt]) => `${cls} ${cnt}`)
     .join(", ");
-  $("cohortStatusBadge").textContent = `${cohortData.total_students} students (${cohortData.subjects.length} subjects)`;
+  updateHeaderStatus();
   $("setupSummaryLine").textContent = `${cohortData.filename}: ${cohortData.total_students} students across ${clsSummary}.`;
 
   // Render choices meta tags
@@ -206,6 +291,9 @@ function applyCohort(cohortData) {
       ([c, n]) => `<span class="tag">${escapeHtml(c)}: ${n}</span>`
     ),
   ];
+  if (cohortData.deduplicated_submissions > 0) {
+    metaParts.push(`<span class="tag">${cohortData.deduplicated_submissions} duplicate submission(s) deduplicated</span>`);
+  }
   $("choicesMeta").innerHTML = metaParts.join("");
 
   // External-elective summary badge
@@ -258,6 +346,12 @@ function applyCohort(cohortData) {
 
   renderOrderMeta();
   renderBlockNameInputs();
+  renderRepeatersUI();
+  if (Object.keys(state.excludedMap).length > 0 || state.f4Repeaters.length > 0) {
+    $("repeatersDisclosure").open = true;
+  } else {
+    $("repeatersDisclosure").open = false;
+  }
   renderSubjectsConfigTable();
   updateScoringTargetLabels();
   updateCapacitySummary();
@@ -302,20 +396,52 @@ function buildSuggestedSubjectsConfig(cohortData, nBlocks, defaultCap) {
 
 function applyOrder(orderData) {
   state.order = orderData;
+
+  // Automatically surface choices students absent from Master Marksheet / Allocation Order as excluded candidates
+  let newlyFlagged = 0;
+  if (orderData && orderData.active && Array.isArray(orderData.excluded_candidates)) {
+    orderData.excluded_candidates.forEach((cand) => {
+      if (!state.excludedMap[cand.id_str]) {
+        state.excludedMap[cand.id_str] = {
+          id_str: cand.id_str,
+          class: cand.class || "",
+          num: cand.num || 0,
+          name: cand.name || "",
+          chi_name: cand.chi_name || "",
+          reason: cand.reason || "Absent from Marksheet / Order",
+          excluded: true,
+        };
+        newlyFlagged += 1;
+      }
+    });
+  }
+
   renderOrderMeta();
+  renderRepeatersUI();
+  if (newlyFlagged > 0 || ((orderData && orderData.detected_priority_entrants) || []).some((p) => !p.in_choices)) {
+    $("repeatersDisclosure").open = true;
+  }
+  renderSubjectsConfigTable();
+  updateCapacitySummary();
+  updateHeaderStatus();
 }
 
 function renderOrderMeta() {
   const el = $("orderMeta");
   const clearBtn = $("btnClearOrder");
+  const formulaDisc = $("orderFormulaDisclosure");
+  const formulaBody = $("orderFormulaBody");
+
   if (!state.order || !state.order.active) {
     el.innerHTML = `<span class="tag">Blank mock mode (pure preference optimization)</span>`;
     clearBtn.disabled = true;
+    if (formulaDisc) formulaDisc.hidden = true;
     return;
   }
 
   clearBtn.disabled = false;
   const fmtNames = {
+    master_marksheet: "Master Marksheet (Auto-formulas)",
     matrix_rank: "Matrix (Ranks)",
     matrix_mark: "Matrix (Marks)",
     ordered_lists: "Ordered Lists",
@@ -333,15 +459,408 @@ function renderOrderMeta() {
     <span class="tag">${escapeHtml(fmtLabel)}</span>
     <span class="tag">${state.order.total_matched_students}/${totalStu} students matched</span>
   `;
+  if (state.order.missing_from_order_ids && state.order.missing_from_order_ids.length > 0) {
+    html += `<span class="tag tag--backup">${state.order.missing_from_order_ids.length} absent from order (flagged for F3 exclusion)</span>`;
+  }
   if (state.order.has_overall_fallback) {
-    html += `<span class="tag">Overall fallback active</span>`;
+    html += `<span class="tag">${state.order.detected_format === "master_marksheet" ? "Average Score tie-break active" : "Overall fallback active"}</span>`;
   }
   if (state.order.unmatched_id_count > 0) {
     const preview = (state.order.unmatched_ids || []).slice(0, 5).join(", ");
-    html += `<span class="tag tag--error">${state.order.unmatched_id_count} unmatched IDs (${escapeHtml(preview)})</span>`;
+    html += `<span class="tag tag--error">${state.order.unmatched_id_count} extra IDs in order file (${escapeHtml(preview)})</span>`;
   }
   html += subjTags;
   el.innerHTML = html;
+
+  // Formula rules summary when Master Marksheet is loaded
+  const rules = state.order.formula_rules || [];
+  if (formulaDisc && formulaBody && state.order.detected_format === "master_marksheet" && rules.length > 0) {
+    formulaDisc.hidden = false;
+    formulaBody.innerHTML =
+      rules
+        .map(
+          (r) => `
+            <div class="formula-row">
+              <strong>${escapeHtml(r.subject)}</strong>
+              <span class="formula-row__expr">${escapeHtml(r.formula)}</span>
+            </div>
+          `
+        )
+        .join("") +
+      `<div class="formula-row"><span>Tie-break order</span><span class="formula-row__expr">Subject score desc → Average Score desc → Row order</span></div>`;
+  } else if (formulaDisc) {
+    formulaDisc.hidden = true;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Repeaters & Cohort Adjustments (F3 Excluded / F4 Priority Entrants)
+// ---------------------------------------------------------------------------
+
+function renderRepeatersUI() {
+  if (!state.cohort) return;
+  const part = getActiveParticipants();
+
+  // Badges on summary bar & column headers
+  const exclCnt = part.excludedIds.length;
+  const f4Cnt = state.f4Repeaters.length;
+  $("excludedCountBadge").textContent = `${exclCnt} excluded`;
+  $("f4CountBadge").textContent = `${f4Cnt} added`;
+  const badges = [];
+  if (exclCnt > 0) badges.push(`<span class="tag tag--error">${exclCnt} F3 excluded (0 seats)</span>`);
+  if (f4Cnt > 0) badges.push(`<span class="tag tag--accent">${f4Cnt} F4 top priority (1..${f4Cnt})</span>`);
+  if (!badges.length) badges.push(`<span class="tag">None configured</span>`);
+  $("repeatersSummaryBadges").innerHTML = badges.join("");
+
+  renderExcludedChecklist();
+  renderExcludeStudentPicker();
+  renderF4RanksGrid();
+  renderF4Table();
+  renderOrderPriorityHint();
+}
+
+function renderExcludedChecklist() {
+  const el = $("excludedChecklist");
+  const entries = Object.values(state.excludedMap);
+  if (!entries.length) {
+    el.innerHTML = `<span class="merit-note">No F3 students flagged for exclusion. Upload a Master Marksheet to auto-detect absent students, or select any student below.</span>`;
+    return;
+  }
+  el.innerHTML = entries
+    .map(
+      (item) => `
+        <div class="excluded-item">
+          <label>
+            <input type="checkbox" data-excl-id="${escapeHtml(item.id_str)}" ${item.excluded ? "checked" : ""}>
+            <span><strong>${escapeHtml(item.class)} #${item.num}</strong> · ${escapeHtml(item.id_str)} · ${escapeHtml(item.name)} ${escapeHtml(item.chi_name || "")}</span>
+          </label>
+          <span class="tag">${escapeHtml(item.reason || "Excluded")}</span>
+        </div>
+      `
+    )
+    .join("");
+
+  el.querySelectorAll("input[data-excl-id]").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      const id = cb.dataset.exclId;
+      if (state.excludedMap[id]) {
+        state.excludedMap[id].excluded = cb.checked;
+      }
+      renderRepeatersUI();
+      renderSubjectsConfigTable();
+      updateCapacitySummary();
+      updateHeaderStatus();
+    });
+  });
+}
+
+function renderExcludeStudentPicker() {
+  const sel = $("excludeStudentSelect");
+  if (!state.cohort) return;
+  const q = ($("excludeSearchInput").value || "").trim().toLowerCase();
+  const f4Ids = new Set(state.f4Repeaters.map((r) => r.id_str));
+  const candidates = (state.cohort.students || []).filter((st) => {
+    if (f4Ids.has(st.id_str)) return false;
+    if (state.excludedMap[st.id_str] && state.excludedMap[st.id_str].excluded) return false;
+    if (!q) return true;
+    const hay = `${st.class} #${st.num} ${st.id_str} ${st.name} ${st.chi_name || ""}`.toLowerCase();
+    return hay.includes(q);
+  });
+  if (!candidates.length) {
+    sel.innerHTML = `<option value="">No matching students</option>`;
+    return;
+  }
+  sel.innerHTML = candidates
+    .map(
+      (st) =>
+        `<option value="${escapeHtml(st.id_str)}">${escapeHtml(`${st.class} #${st.num} · ${st.id_str} · ${st.name}${st.chi_name ? " " + st.chi_name : ""}`)}</option>`
+    )
+    .join("");
+}
+
+function handleAddExcludedStudent() {
+  if (!state.cohort) return;
+  const sid = $("excludeStudentSelect").value;
+  if (!sid) return;
+  const st = (state.cohort.students || []).find((s) => s.id_str === sid);
+  if (!st) return;
+  const reason = $("excludeReasonInput").value.trim() || "F3 Repeater / Leaving";
+  state.excludedMap[sid] = {
+    id_str: st.id_str,
+    class: st.class,
+    num: st.num,
+    name: st.name,
+    chi_name: st.chi_name || "",
+    reason,
+    excluded: true,
+  };
+  renderRepeatersUI();
+  renderSubjectsConfigTable();
+  updateCapacitySummary();
+  updateHeaderStatus();
+}
+
+function renderF4RanksGrid(presetRanks = null) {
+  if (!state.cohort) return;
+  const grid = $("f4RanksGrid");
+  const subjs = state.cohort.subjects || [];
+  const existingVals = {};
+  if (!presetRanks) {
+    grid.querySelectorAll("input[data-f4-subj-idx]").forEach((inp) => {
+      existingVals[Number(inp.dataset.f4SubjIdx)] = inp.value;
+    });
+  }
+  grid.innerHTML = subjs
+    .map((s, idx) => {
+      const val = presetRanks
+        ? presetRanks[idx]
+        : existingVals[idx] !== undefined
+          ? existingVals[idx]
+          : idx + 1;
+      return `
+        <label class="f4-rank-cell">
+          <span>${escapeHtml(s)}</span>
+          <input type="number" class="input input--num" min="1" max="${subjs.length}" value="${val}"
+            aria-label="F4 repeater rank for ${escapeHtml(s)}" data-f4-subj-idx="${idx}">
+        </label>
+      `;
+    })
+    .join("");
+}
+
+function renderOrderPriorityHint() {
+  const hintBox = $("orderPriorityHint");
+  const bodyEl = $("orderPriorityHintBody");
+  const btnsEl = $("orderPriorityPrefillBtns");
+  const entrants = (state.order && state.order.detected_priority_entrants) || [];
+  const f4Ids = new Set(state.f4Repeaters.map((r) => r.id_str.toLowerCase()));
+  const missingEntrants = entrants.filter((p) => !p.in_choices && !f4Ids.has(String(p.id_str).toLowerCase()));
+  if (!missingEntrants.length) {
+    hintBox.hidden = true;
+    return;
+  }
+  hintBox.hidden = false;
+  bodyEl.textContent = `${missingEntrants.length} top-priority row(s) at ranks 1..${entrants.length} in the order file are not in the choices file yet. Click a student below to prefill their details and enter their subject preferences.`;
+  btnsEl.innerHTML = missingEntrants
+    .map(
+      (p, idx) =>
+        `<button type="button" class="btn btn--sm" data-prefill-prio="${idx}">Prefill #${p.priority_rank} ${escapeHtml(p.class || "")} ${escapeHtml(p.id_str)} ${escapeHtml(p.name || "")}</button>`
+    )
+    .join("");
+  btnsEl.querySelectorAll("button[data-prefill-prio]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = missingEntrants[Number(btn.dataset.prefillPrio)];
+      if (!p) return;
+      $("f4IdInput").value = p.id_str || "";
+      $("f4ClassInput").value = p.class || "4H";
+      $("f4NumInput").value = String(p.num || 1);
+      $("f4NameInput").value = p.name || "";
+      $("f4BuilderHelper").textContent = `Prefilled #${p.priority_rank} (${p.id_str}); set subject ranks and click Add F4 repeater.`;
+    });
+  });
+}
+
+function cancelF4Edit() {
+  state.editingF4Idx = null;
+  $("btnAddF4Repeater").textContent = "Add F4 repeater";
+  $("btnCancelF4Edit").hidden = true;
+  $("f4IdInput").value = "";
+  $("f4ClassInput").value = "4H";
+  $("f4NumInput").value = String(state.f4Repeaters.length + 1);
+  $("f4NameInput").value = "";
+  $("f4ChiNameInput").value = "";
+  $("f4Ext3Input").value = "";
+  $("f4Ext4Input").value = "";
+  if (state.cohort) {
+    renderF4RanksGrid(state.cohort.subjects.map((_, i) => i + 1));
+  }
+}
+
+function handleSaveF4Repeater() {
+  if (!state.cohort) return;
+  const helper = $("f4BuilderHelper");
+  helper.classList.remove("field__helper--error");
+  helper.textContent = "";
+
+  const subjs = state.cohort.subjects || [];
+  const clsVal = $("f4ClassInput").value.trim() || "4H";
+  const numVal = Math.max(1, parseInt($("f4NumInput").value, 10) || 1);
+  const idStr = $("f4IdInput").value.trim() || `${clsVal}-${String(numVal).padStart(2, "0")}`;
+  const nameVal = $("f4NameInput").value.trim() || `F4 Repeater ${idStr}`;
+  const chiVal = $("f4ChiNameInput").value.trim();
+  const ext3Raw = $("f4Ext3Input").value.trim();
+  const ext4Raw = $("f4Ext4Input").value.trim();
+  const ext3 = ext3Raw ? ext3Raw.split(/[,;]+/).map((x) => x.trim()).filter(Boolean) : [];
+  const ext4 = ext4Raw ? ext4Raw.split(/[,;]+/).map((x) => x.trim()).filter(Boolean) : [];
+
+  const ranks = [];
+  let badRank = false;
+  $("f4RanksGrid")
+    .querySelectorAll("input[data-f4-subj-idx]")
+    .forEach((inp) => {
+      const rv = parseInt(inp.value, 10);
+      if (Number.isNaN(rv) || rv < 1 || rv > subjs.length) badRank = true;
+      ranks[Number(inp.dataset.f4SubjIdx)] = Math.min(Math.max(rv || subjs.length, 1), subjs.length);
+    });
+  if (badRank || ranks.length !== subjs.length) {
+    helper.classList.add("field__helper--error");
+    helper.textContent = `Enter valid integer ranks 1..${subjs.length} for every offered subject.`;
+    return;
+  }
+
+  const entry = {
+    id: /^\d+$/.test(idStr) ? Number(idStr) : idStr,
+    id_str: idStr,
+    class: clsVal,
+    num: numVal,
+    name: nameVal,
+    chi_name: chiVal,
+    ranks,
+    external_3rd: ext3,
+    external_4th: ext4,
+    in_school_electives: null,
+    excluded: false,
+    priority_tier: 1,
+    is_f4_repeater: true,
+    priority_rank:
+      state.editingF4Idx !== null ? state.editingF4Idx + 1 : state.f4Repeaters.length + 1,
+  };
+
+  if (state.editingF4Idx !== null) {
+    state.f4Repeaters[state.editingF4Idx] = entry;
+    cancelF4Edit();
+    helper.textContent = `Updated F4 repeater ${idStr}.`;
+  } else {
+    const dupIdx = state.f4Repeaters.findIndex((r) => r.id_str === idStr);
+    if (dupIdx >= 0) {
+      state.f4Repeaters[dupIdx] = { ...entry, priority_rank: dupIdx + 1 };
+      helper.textContent = `Updated existing F4 repeater ${idStr}.`;
+    } else {
+      state.f4Repeaters.push(entry);
+      helper.textContent = `Added ${clsVal} ${nameVal} (${idStr}) at top priority #${state.f4Repeaters.length}.`;
+    }
+    cancelF4Edit();
+  }
+
+  renderRepeatersUI();
+  renderSubjectsConfigTable();
+  updateCapacitySummary();
+  updateHeaderStatus();
+}
+
+function renderF4Table() {
+  const wrap = $("f4TableWrap");
+  const tbody = $("f4TableBody");
+  if (!state.cohort || !state.f4Repeaters.length) {
+    wrap.hidden = true;
+    tbody.innerHTML = "";
+    return;
+  }
+  wrap.hidden = false;
+  const subjs = state.cohort.subjects || [];
+  tbody.innerHTML = state.f4Repeaters
+    .map((rep, idx) => {
+      const top3 = subjs
+        .map((s, si) => ({ s, r: rep.ranks[si] }))
+        .sort((a, b) => a.r - b.r)
+        .slice(0, 3)
+        .map((x) => `${x.r}.${x.s}`)
+        .join(", ");
+      const extParts = [
+        ...(rep.external_3rd || []).map((x) => `${x} (3rd)`),
+        ...(rep.external_4th || []).map((x) => `${x} (4th)`),
+      ].join(", ");
+      return `
+        <tr>
+          <td class="num"><span class="tag tag--accent">#${idx + 1}</span></td>
+          <td>
+            <div class="subj-name">${escapeHtml(rep.class)} #${rep.num} ${escapeHtml(rep.name)}</div>
+            <div class="merit-note">${escapeHtml(rep.id_str)} ${escapeHtml(rep.chi_name || "")}</div>
+          </td>
+          <td class="s2-slots-mono">${escapeHtml(top3)}</td>
+          <td>${extParts ? `<span class="tag">${escapeHtml(extParts)}</span>` : "—"}</td>
+          <td>
+            <div class="s2-actions-cell">
+              <button type="button" class="btn btn--sm" data-edit-f4="${idx}">Edit</button>
+              <button type="button" class="btn btn--sm btn--ghost" data-remove-f4="${idx}">Remove</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  tbody.querySelectorAll("button[data-edit-f4]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.editF4);
+      const rep = state.f4Repeaters[idx];
+      if (!rep) return;
+      state.editingF4Idx = idx;
+      $("f4IdInput").value = rep.id_str;
+      $("f4ClassInput").value = rep.class;
+      $("f4NumInput").value = String(rep.num);
+      $("f4NameInput").value = rep.name;
+      $("f4ChiNameInput").value = rep.chi_name || "";
+      $("f4Ext3Input").value = (rep.external_3rd || []).join(", ");
+      $("f4Ext4Input").value = (rep.external_4th || []).join(", ");
+      renderF4RanksGrid(rep.ranks);
+      $("btnAddF4Repeater").textContent = "Update F4 repeater";
+      $("btnCancelF4Edit").hidden = false;
+    });
+  });
+
+  tbody.querySelectorAll("button[data-remove-f4]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.removeF4);
+      state.f4Repeaters.splice(idx, 1);
+      state.f4Repeaters.forEach((r, i) => {
+        r.priority_rank = i + 1;
+      });
+      if (state.editingF4Idx === idx) cancelF4Edit();
+      renderRepeatersUI();
+      renderSubjectsConfigTable();
+      updateCapacitySummary();
+      updateHeaderStatus();
+    });
+  });
+}
+
+async function handleF4FileUpload(file) {
+  if (!state.cohort) {
+    showAlert("Load student choices first", "Upload student subject choices before importing F4 repeaters.");
+    return;
+  }
+  clearAlert();
+  try {
+    const b64 = await readFileAsBase64(file);
+    const data = await apiJson("/api/parse-repeaters", {
+      method: "POST",
+      body: JSON.stringify({
+        filename: file.name,
+        content_base64: b64,
+        subjects: state.cohort.subjects,
+      }),
+    });
+    const byId = new Map(state.f4Repeaters.map((r, i) => [r.id_str, i]));
+    (data.repeaters || []).forEach((rep) => {
+      if (byId.has(rep.id_str)) {
+        state.f4Repeaters[byId.get(rep.id_str)] = rep;
+      } else {
+        byId.set(rep.id_str, state.f4Repeaters.length);
+        state.f4Repeaters.push(rep);
+      }
+    });
+    state.f4Repeaters.forEach((r, i) => {
+      r.priority_rank = i + 1;
+    });
+    $("f4BuilderHelper").textContent = `Imported ${data.count} F4 repeater(s) from ${file.name}.`;
+    renderRepeatersUI();
+    renderSubjectsConfigTable();
+    updateCapacitySummary();
+    updateHeaderStatus();
+  } catch (err) {
+    showAlert("Could not parse F4 repeaters file", err.message);
+  }
 }
 
 async function handleChoicesUpload(file) {
@@ -456,10 +975,12 @@ function renderSubjectsConfigTable() {
   $("thTopK").textContent = `Top-${k}`;
   const topKey = `top_${k}`;
   const tbody = $("subjectsConfigBody");
+  const part = getActiveParticipants();
+  const liveDemand = computeLiveDemand(part.activeAll, state.cohort.subjects || []);
 
   tbody.innerHTML = state.subjectsConfig
     .map((sc, idx) => {
-      const d = state.cohort.demand[sc.subject] || {};
+      const d = liveDemand[sc.subject] || state.cohort.demand[sc.subject] || {};
       const topVal = d[topKey] !== undefined ? d[topKey] : 0;
       const blkChecks = state.blockNames
         .map((bn, bIdx) => {
@@ -543,7 +1064,8 @@ function renderSubjectsConfigTable() {
 function updateCapacitySummary() {
   if (!state.cohort) return;
   const k = state.blockNames.length;
-  const students = state.cohort.students || [];
+  const part = getActiveParticipants();
+  const students = part.activeAll;
   let needed = 0;
   let reducedCnt = 0;
   for (const st of students) {
@@ -559,8 +1081,12 @@ function updateCapacitySummary() {
   const detail =
     reducedCnt > 0
       ? `${fullCnt} x ${k} + ${reducedCnt} reduced-load`
-      : `${state.cohort.total_students} x ${k}`;
-  let msg = `Required in-school seats: ${needed} (${detail}). Offered seats: ${seatRange}. Class-count combinations: ${combos}.`;
+      : `${students.length} x ${k}`;
+  const repNotes = [];
+  if (part.f4List.length > 0) repNotes.push(`${part.f4List.length} F4 priority`);
+  if (part.excludedIds.length > 0) repNotes.push(`${part.excludedIds.length} F3 excluded`);
+  const repSuffix = repNotes.length ? ` [${repNotes.join(", ")}]` : "";
+  let msg = `Required in-school seats: ${needed} (${detail}${repSuffix}). Offered seats: ${seatRange}. Class-count combinations: ${combos}.`;
   if (maxSeats < needed) {
     msg += " Warning: offered seats are below required seats.";
   }
@@ -642,6 +1168,7 @@ async function handleRunOptimize() {
       : "Evaluating candidate block layouts under strict per-subject merit priority (Deferred Acceptance)...";
 
   try {
+    const part = getActiveParticipants();
     const payload = {
       students: state.cohort.students,
       subjects: state.cohort.subjects,
@@ -651,6 +1178,9 @@ async function handleRunOptimize() {
         scoring_target: state.scoringTarget,
         subjects_config: state.subjectsConfig,
         exhaustive,
+        excluded_ids: part.excludedIds,
+        excluded_reasons: part.excludedReasons,
+        f4_repeaters: state.f4Repeaters,
       },
       order: state.order && state.order.active ? state.order : null,
     };
@@ -959,6 +1489,31 @@ function renderActiveScenarioViews(sc) {
     envyPanel.hidden = true;
   }
 
+  // 5. Excluded Students informational panel (0 seats occupied)
+  const exclPanel = $("excludedSummaryPanel");
+  const exclList = sc.excluded_students || [];
+  if (exclPanel) {
+    if (exclList.length > 0) {
+      exclPanel.hidden = false;
+      $("excludedSummaryBody").innerHTML = exclList
+        .map(
+          (ex) => `
+            <tr>
+              <td>${escapeHtml(ex.class)}</td>
+              <td class="num">${ex.num || ""}</td>
+              <td class="num">${escapeHtml(ex.id_str || ex.id)}</td>
+              <td>${escapeHtml(ex.name)}</td>
+              <td>${escapeHtml(ex.chi_name || "")}</td>
+              <td><span class="tag">${escapeHtml(ex.reason || "Excluded")}</span></td>
+            </tr>
+          `
+        )
+        .join("");
+    } else {
+      exclPanel.hidden = true;
+    }
+  }
+
   // Populate Student Allocations filters & table
   populateStudentFilters(sc);
   renderStudentsTable(sc);
@@ -1072,10 +1627,11 @@ function renderStudentsTable(sc) {
       const extCell = st.external_elective
         ? `<span class="tag">${escapeHtml(st.external_elective)}</span>`
         : "";
+      const f4Badge = st.is_f4_repeater ? ` <span class="tag tag--accent">F4</span>` : "";
 
       return `
         <tr>
-          <td>${escapeHtml(st.class)}</td>
+          <td>${escapeHtml(st.class)}${f4Badge}</td>
           <td class="num">${st.num}</td>
           <td class="num">${escapeHtml(st.id_str)}</td>
           <td>${escapeHtml(st.name)}</td>
@@ -1279,11 +1835,17 @@ async function proceedToStage2FromScenario(slug) {
   if (!sc) return;
   clearAlert();
   try {
+    const effectiveOrder =
+      (state.results && state.results.effective_order && state.results.effective_order.active)
+        ? state.results.effective_order
+        : state.order && state.order.active
+          ? state.order
+          : null;
     const data = await apiJson("/api/stage2/baseline-from-scenario", {
       method: "POST",
       body: JSON.stringify({
         scenario: sc,
-        order: state.order && state.order.active ? state.order : null,
+        order: effectiveOrder,
         cohort: state.cohort,
       }),
     });
@@ -1321,6 +1883,16 @@ function applyStage2Baseline(baseline, initialAppeals = null) {
     `<span class="tag">Blocks: ${escapeHtml(baseline.block_names.join(", "))}</span>`,
     `<span class="tag">${baseline.subjects.length} offered subjects</span>`,
   ];
+  if (baseline.f4_repeaters_count > 0) {
+    metaTags.push(
+      `<span class="tag tag--accent">${baseline.f4_repeaters_count} F4 repeater${baseline.f4_repeaters_count === 1 ? "" : "s"} (top priority 1..${baseline.f4_repeaters_count})</span>`
+    );
+  }
+  if ((baseline.excluded_students || []).length > 0) {
+    metaTags.push(
+      `<span class="tag">${baseline.excluded_students.length} excluded (0 seats)</span>`
+    );
+  }
   if (baseline.has_external_electives) {
     metaTags.push(
       `<span class="tag">${baseline.reduced_load_students} reduced-load (external 3rd)</span>`
@@ -1372,9 +1944,17 @@ function renderS2OrderMeta() {
   }
   clearBtn.disabled = false;
   const ord = b.order;
+  const fmtNames = {
+    master_marksheet: "Master Marksheet (Auto-formulas)",
+    matrix_rank: "Matrix (Ranks)",
+    matrix_mark: "Matrix (Marks)",
+    ordered_lists: "Ordered Lists",
+    f4_priority_only: "F4 Priority Order",
+  };
+  const fmtLabel = fmtNames[ord.detected_format] || ord.detected_format;
   el.innerHTML = `
     <span class="tag tag--accent">${escapeHtml(ord.filename || "Allocation order")}</span>
-    <span class="tag">${escapeHtml(ord.detected_format)}</span>
+    <span class="tag">${escapeHtml(fmtLabel)}</span>
     <span class="tag">${ord.total_matched_students}/${b.total_students} matched</span>
   `;
 }
@@ -1440,8 +2020,9 @@ function renderS2StudentPicker(preferredId = null) {
   sel.innerHTML = matches
     .map((st) => {
       const chi = st.chi_name ? ` ${st.chi_name}` : "";
+      const f4Tag = st.is_f4_repeater ? " [F4 Priority]" : "";
       const extTag = st.required_electives < b.n_blocks ? " [Ext 3rd]" : "";
-      return `<option value="${escapeHtml(st.id_str)}">${escapeHtml(`${st.class} #${st.num} · ${st.id_str} · ${st.name}${chi}${extTag}`)}</option>`;
+      return `<option value="${escapeHtml(st.id_str)}">${escapeHtml(`${st.class} #${st.num} · ${st.id_str} · ${st.name}${chi}${f4Tag}${extTag}`)}</option>`;
     })
     .join("");
 
@@ -1472,10 +2053,13 @@ function renderS2SelectedStudentDetails(preset = null) {
     })
     .join("");
 
+  const f4Tag = st.is_f4_repeater
+    ? `<span class="tag tag--accent">F4 Priority (Tier 1)</span>`
+    : "";
   const ext4 = (st.external_4th || []).length
     ? `<span class="tag">4th Ext: ${escapeHtml(st.external_4th.join(", "))}</span>`
     : "";
-  $("s2StudentTimetable").innerHTML = `<span class="field__label">Round 1:</span> ${slotTags} ${ext4}`;
+  $("s2StudentTimetable").innerHTML = `<span class="field__label">Round 1:</span> ${f4Tag} ${slotTags} ${ext4}`;
 
   const r1InSchool = st.round1_assignments.filter((a) => !a.is_external).map((a) => a.subject);
   const r1Set = new Set(r1InSchool);
@@ -2341,6 +2925,12 @@ function init() {
 
   wireDropzone($("choicesDropzone"), $("choicesFileInput"), handleChoicesUpload);
   wireDropzone($("orderDropzone"), $("orderFileInput"), handleOrderUpload);
+  wireDropzone($("f4Dropzone"), $("f4FileInput"), handleF4FileUpload);
+
+  $("excludeSearchInput").addEventListener("input", renderExcludeStudentPicker);
+  $("btnAddExcluded").addEventListener("click", handleAddExcludedStudent);
+  $("btnAddF4Repeater").addEventListener("click", handleSaveF4Repeater);
+  $("btnCancelF4Edit").addEventListener("click", cancelF4Edit);
 
   $("orderFormatSelect").addEventListener("change", () => {
     if (state.orderRawFile) parseOrderFromSource(state.orderRawFile);
@@ -2362,6 +2952,7 @@ function init() {
     state.orderRawFile = null;
     $("orderPasteInput").value = "";
     renderOrderMeta();
+    renderOrderPriorityHint();
   });
 
   $("blockCountSelect").addEventListener("change", handleBlockCountChange);

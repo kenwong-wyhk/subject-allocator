@@ -90,8 +90,8 @@
             <h3>Per-subject allocation order (optional)</h3>
             <label id="orderDropzone" class="dropzone" for="orderFileInput">
               <span class="dropzone__copy">
-                <span class="dropzone__title">Choose or drop allocation order file</span>
-                <span class="dropzone__hint">Format A (rank/mark matrix), Format B (ordered lists per subject), or leave blank for mock mode</span>
+                <span class="dropzone__title">Choose or drop Master Marksheet or allocation order file</span>
+                <span class="dropzone__hint">Auto-detects raw F3 Master Marksheet (.xlsx), Rank/Mark Matrix, or Ordered Lists per subject</span>
               </span>
               <span class="btn btn--sm" aria-hidden="true">Browse</span>
               <input id="orderFileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
@@ -102,6 +102,7 @@
                 <label class="field__label" for="orderFormatSelect">Order format</label>
                 <select id="orderFormatSelect" class="select" name="order_format">
                   <option value="auto">Auto-detect format</option>
+                  <option value="master_marksheet">Master Marksheet (Auto-calculate formulas)</option>
                   <option value="matrix">Matrix (Student x Subject)</option>
                   <option value="ordered_lists">Ordered lists per subject</option>
                 </select>
@@ -131,6 +132,11 @@
             <div id="orderMeta" class="file-meta" aria-live="polite">
               <span class="tag">Blank mock mode (pure preference optimization)</span>
             </div>
+
+            <details id="orderFormulaDisclosure" class="disclosure" hidden>
+              <summary>Master Marksheet formula rules applied</summary>
+              <div id="orderFormulaBody" class="disclosure__body formula-list"></div>
+            </details>
           </div>
         </div>
 
@@ -208,6 +214,139 @@
               <tbody id="subjectsConfigBody"></tbody>
             </table>
           </div>
+
+          <!-- Repeaters & Cohort Adjustments (F3 Excluded / F4 Top Priority) -->
+          <details id="repeatersDisclosure" class="disclosure">
+            <summary class="repeaters-summary">
+              <span>F3 repeaters (exclude) and F4 repeaters (top priority)</span>
+              <span id="repeatersSummaryBadges" class="file-meta"></span>
+            </summary>
+            <div class="disclosure__body repeaters-grid">
+              <!-- F3 Repeaters / Excluded Students -->
+              <div class="repeaters-col">
+                <div class="s2-builder-head">
+                  <h4>F3 repeaters / excluded students (0 seats)</h4>
+                  <span id="excludedCountBadge" class="tag">0 excluded</span>
+                </div>
+                <p class="mode-hint">
+                  Students absent from the Master Marksheet / Allocation Order or marked F3 Repeater / Leaving are flagged automatically. Checked students occupy 0 seats and are recorded in the Excluded_Students export section.
+                </p>
+
+                <div id="excludedChecklist" class="excluded-checklist" aria-live="polite"></div>
+
+                <div class="inline-controls">
+                  <div class="field">
+                    <label class="field__label" for="excludeSearchInput">Exclude F3 student</label>
+                    <input id="excludeSearchInput" class="input" type="search" placeholder="Filter by ID, class, or name">
+                  </div>
+                  <div class="field">
+                    <label class="field__label" for="excludeStudentSelect">Student</label>
+                    <select id="excludeStudentSelect" class="select"></select>
+                  </div>
+                  <div class="field">
+                    <label class="field__label" for="excludeReasonInput">Reason</label>
+                    <input id="excludeReasonInput" class="input" type="text" value="F3 Repeater" placeholder="F3 Repeater / Leaving">
+                  </div>
+                  <button id="btnAddExcluded" type="button" class="btn btn--sm">Exclude</button>
+                </div>
+              </div>
+
+              <!-- F4 Repeaters / Priority Entrants -->
+              <div class="repeaters-col">
+                <div class="s2-builder-head">
+                  <h4>F4 repeaters / priority entrants (ranks 1..R ahead of F3)</h4>
+                  <span id="f4CountBadge" class="tag">0 added</span>
+                </div>
+                <p class="mode-hint">
+                  F4 repeaters automatically occupy priority ranks 1..R across every subject, shifting all participating F3 students to R+1..R+N in Mode 1 tie-breaking, Mode 2 strict merit, and Stage 2 appeals.
+                </p>
+
+                <div id="orderPriorityHint" class="alert alert--info" hidden>
+                  <div class="alert__body">
+                    <span class="alert__title">Top-priority rows detected in allocation order file</span>
+                    <p id="orderPriorityHintBody"></p>
+                    <div id="orderPriorityPrefillBtns" class="file-meta"></div>
+                  </div>
+                </div>
+
+                <div class="s2-builder">
+                  <div class="s2-builder__row">
+                    <div class="field">
+                      <label class="field__label" for="f4IdInput">ID</label>
+                      <input id="f4IdInput" class="input" type="text" placeholder="e.g. 90101">
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="f4ClassInput">Class</label>
+                      <input id="f4ClassInput" class="input" type="text" value="4H" placeholder="4H / 4K">
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="f4NumInput">#</label>
+                      <input id="f4NumInput" class="input input--num" type="number" min="1" max="99" value="1">
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="f4NameInput">Name</label>
+                      <input id="f4NameInput" class="input" type="text" placeholder="English name">
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="f4ChiNameInput">姓名 (optional)</label>
+                      <input id="f4ChiNameInput" class="input" type="text" placeholder="中文姓名">
+                    </div>
+                  </div>
+
+                  <div class="s2-builder__row">
+                    <div class="field">
+                      <label class="field__label" for="f4Ext3Input">External 3rd (optional, leaves 1 free block)</label>
+                      <input id="f4Ext3Input" class="input" type="text" placeholder="Blank or e.g. Music">
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="f4Ext4Input">External 4th (optional, keeps 3 blocks)</label>
+                      <input id="f4Ext4Input" class="input" type="text" placeholder="Blank or e.g. PE">
+                    </div>
+                  </div>
+
+                  <div class="field">
+                    <span class="field__label">Preference order across offered subjects (1 = highest)</span>
+                    <div id="f4RanksGrid" class="f4-ranks-grid"></div>
+                  </div>
+
+                  <div class="inline-controls">
+                    <button id="btnAddF4Repeater" type="button" class="btn btn--sm btn--primary">Add F4 repeater</button>
+                    <button id="btnCancelF4Edit" type="button" class="btn btn--sm" hidden>Cancel edit</button>
+                    <span id="f4BuilderHelper" class="field__helper" aria-live="polite"></span>
+                  </div>
+                </div>
+
+                <details class="disclosure">
+                  <summary>Import F4 repeaters from CSV / Excel</summary>
+                  <div class="disclosure__body">
+                    <label id="f4Dropzone" class="dropzone" for="f4FileInput">
+                      <span class="dropzone__copy">
+                        <span class="dropzone__title">Choose or drop F4 repeaters preference file</span>
+                        <span class="dropzone__hint">Columns: ID, Class (e.g. 4H/4K), #, Name, plus subject ranks</span>
+                      </span>
+                      <span class="btn btn--sm" aria-hidden="true">Browse</span>
+                      <input id="f4FileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
+                    </label>
+                  </div>
+                </details>
+
+                <div class="table-wrap" id="f4TableWrap" hidden>
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th scope="col" class="num">Priority</th>
+                        <th scope="col">Student</th>
+                        <th scope="col">Top choices</th>
+                        <th scope="col">External</th>
+                        <th scope="col">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody id="f4TableBody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </details>
 
           <div class="run-footer">
             <span id="capacityCheckMeta" class="run-footer__meta" aria-live="polite"></span>
@@ -344,6 +483,25 @@
                 </tr>
               </thead>
               <tbody id="envyAuditBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="excludedSummaryPanel" class="sub-panel" hidden>
+          <h3>Excluded students (F3 repeaters / leaving, 0 seats occupied)</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Class</th>
+                  <th scope="col" class="num">#</th>
+                  <th scope="col">ID</th>
+                  <th scope="col">Name</th>
+                  <th scope="col">姓名</th>
+                  <th scope="col">Reason</th>
+                </tr>
+              </thead>
+              <tbody id="excludedSummaryBody"></tbody>
             </table>
           </div>
         </div>
@@ -494,6 +652,7 @@
                       <label class="field__label" for="s2OrderFormatSelect">Order format</label>
                       <select id="s2OrderFormatSelect" class="select">
                         <option value="auto">Auto-detect format</option>
+                        <option value="master_marksheet">Master Marksheet (Auto-calculate formulas)</option>
                         <option value="matrix">Matrix (Student x Subject)</option>
                         <option value="ordered_lists">Ordered lists per subject</option>
                       </select>

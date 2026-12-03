@@ -40,6 +40,7 @@ from allocator.parsers import (
     baseline_from_stage1_scenario,
     parse_allocation_order,
     parse_appeals,
+    parse_f4_repeaters,
     parse_round1_result,
     parse_student_choices,
     validate_appeals,
@@ -235,6 +236,8 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                 self._handle_parse_choices()
             elif path == "/api/parse-order":
                 self._handle_parse_order()
+            elif path == "/api/parse-repeaters":
+                self._handle_parse_repeaters()
             elif path == "/api/solve":
                 self._handle_solve()
             elif path == "/api/stage2/baseline-from-scenario":
@@ -348,12 +351,27 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         )
         self._send_json(result)
 
+    def _handle_parse_repeaters(self) -> None:
+        body = self._read_json_body()
+        subjects = body.get("subjects") or []
+        if not subjects:
+            raise ValueError("Load student subject choices before importing F4 repeaters.")
+        raw, filename = self._extract_body_bytes(body, "f4_repeaters.csv")
+        result = parse_f4_repeaters(raw, filename, subjects)
+        self._send_json(result)
+
     def _handle_solve(self) -> None:
         body = self._read_json_body()
         students = body.get("students") or []
         subjects = body.get("subjects") or []
-        config = body.get("config") or {}
+        config = dict(body.get("config") or {})
         order_data = body.get("order")
+        if "excluded_ids" in body and "excluded_ids" not in config:
+            config["excluded_ids"] = body["excluded_ids"]
+        if "excluded_reasons" in body and "excluded_reasons" not in config:
+            config["excluded_reasons"] = body["excluded_reasons"]
+        if "f4_repeaters" in body and "f4_repeaters" not in config:
+            config["f4_repeaters"] = body["f4_repeaters"]
 
         result = solve_scenarios(
             students=students,

@@ -856,29 +856,35 @@ def solve_appeals(
     if base_witness is None:
         raise _diagnose_forced_conflicts()
 
-    # Priority key for merit_priority and envy audit
+    # Priority key for merit_priority and envy audit (F4 repeaters / Tier-1 always precede Tier-2 F3)
+    def _stu_tier(req: dict[str, Any]) -> int:
+        st = students[req["student_idx"]]
+        return 1 if (st.get("is_f4_repeater") or int(st.get("priority_tier") or 2) == 1) else 2
+
     def request_priority_key(req: dict[str, Any], is_backup: bool = False) -> tuple[Any, ...]:
         target_s = req["backup_subj"] if is_backup else req["add_subj"]
         if target_s is None:
             # Dropping to External 3rd frees an in-school seat (never competes for scarce Add seat)
-            return (0, 0, 0, -req["r1_max_rank"], req["student_idx"], req["pair_index"])
+            return (0, 0, 0, 0, -req["r1_max_rank"], req["student_idx"], req["pair_index"])
         p_rank = req["backup_pref_rank"] if is_backup else req["add_pref_rank"]
         p_imp = req["backup_pref_improvement"] if is_backup else req["pref_improvement"]
+        tier = _stu_tier(req)
         if merit_active:
             m_rank = req["backup_merit_rank"] if is_backup else req["add_merit_rank"]
             m_val = m_rank if m_rank is not None else (n_students + 1)
-            return (1, m_val, p_rank if p_rank is not None else 99, -p_imp, -req["r1_max_rank"], req["student_idx"], req["pair_index"])
-        return (1, -p_imp, p_rank if p_rank is not None else 99, -req["r1_max_rank"], req["student_idx"], req["pair_index"])
+            return (1, tier, m_val, p_rank if p_rank is not None else 99, -p_imp, -req["r1_max_rank"], req["student_idx"], req["pair_index"])
+        return (1, tier, -p_imp, p_rank if p_rank is not None else 99, -req["r1_max_rank"], req["student_idx"], req["pair_index"])
 
     def same_subject_claim_key(req: dict[str, Any], is_backup: bool = False) -> tuple[Any, ...]:
         """Priority comparison for two appellants competing for the SAME Add subject S."""
         p_rank = req["backup_pref_rank"] if is_backup else req["add_pref_rank"]
         p_imp = req["backup_pref_improvement"] if is_backup else req["pref_improvement"]
+        tier = _stu_tier(req)
         if merit_active:
             m_rank = req["backup_merit_rank"] if is_backup else req["add_merit_rank"]
             m_val = m_rank if m_rank is not None else (n_students + 1)
-            return (m_val, p_rank if p_rank is not None else 99, -p_imp)
-        return (-p_imp, p_rank if p_rank is not None else 99, -req["r1_max_rank"])
+            return (tier, m_val, p_rank if p_rank is not None else 99, -p_imp)
+        return (tier, -p_imp, p_rank if p_rank is not None else 99, -req["r1_max_rank"])
 
     # -----------------------------------------------------------------------
     # Solve according to Toggle B (appeal_priority_mode)
@@ -1757,6 +1763,9 @@ def solve_appeals(
                 "id_str": st["id_str"],
                 "name": st["name"],
                 "chi_name": st["chi_name"],
+                "priority_tier": 1 if (st.get("is_f4_repeater") or int(st.get("priority_tier") or 2) == 1) else 2,
+                "is_f4_repeater": bool(st.get("is_f4_repeater") or int(st.get("priority_tier") or 2) == 1),
+                "priority_rank": st.get("priority_rank"),
                 "required_electives": fin_k_i,
                 "external_3rd": fin_ext3,
                 "external_4th": ext_4th,
@@ -1892,6 +1901,8 @@ def solve_appeals(
         "n_blocks": n_blocks,
         "subjects": subjects,
         "excluded_subjects": list(baseline.get("excluded_subjects") or []),
+        "excluded_students": list(baseline.get("excluded_students") or []),
+        "f4_repeaters_count": sum(1 for st in final_students if st.get("is_f4_repeater")),
         "ranks_shifted": bool(baseline.get("ranks_shifted")),
         "n_students": n_students,
         "merit_active": merit_active,

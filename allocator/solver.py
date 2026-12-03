@@ -23,7 +23,7 @@ import math
 import time
 from typing import Any
 
-from .parsers import rank_ordinal, student_required_electives
+from .parsers import prepare_cohort_and_order, rank_ordinal, student_required_electives
 
 # ---------------------------------------------------------------------------
 # Cost functions & unoffered-subject rank shifting
@@ -442,12 +442,13 @@ def build_layout_tuples(
         stu_opts: list[list[tuple[int, int, tuple[int, ...], tuple[int | None, ...]]]] = []
         for i, st in enumerate(students):
             ranks = st["ranks"]
+            m_len = len(ranks)
             k_i = k_list[i]
             mr = merit_ranks[i] if merit_ranks is not None else None
             opts = [
                 (
                     cost_fn(ranks, active_s, n_blocks),
-                    sum(mr[s] for s in active_s) if mr is not None else 0,
+                    sum((m_len + 1 - ranks[s]) * mr[s] for s in active_s) if mr is not None else 0,
                     c_tup,
                     blk_s_tup,
                 )
@@ -478,6 +479,7 @@ def build_layout_tuples(
                         keep_s.append(s)
                 pruned_b.append(keep_s)
 
+            m_len = len(ranks)
             opts = []
             for active_blocks in itertools.combinations(range(n_blocks), k_i):
                 slot_subjs = [None] * n_blocks
@@ -488,7 +490,7 @@ def build_layout_tuples(
                         opts.append(
                             (
                                 cost_fn(ranks, active_s, n_blocks),
-                                sum(mr[s] for s in active_s) if mr is not None else 0,
+                                sum((m_len + 1 - ranks[s]) * mr[s] for s in active_s) if mr is not None else 0,
                                 tuple(cc),
                                 tuple(slot_subjs),
                             )
@@ -1433,6 +1435,8 @@ def package_scenario_result(
     scoring_target: str = "linear",
     scoring_target_label: str = "Linear across all ranks",
     excluded_subjects: list[str] | None = None,
+    excluded_students: list[dict[str, Any]] | None = None,
+    f4_repeaters_count: int = 0,
 ) -> dict[str, Any]:
     """Assemble full structured dashboard & export payload for one solved scenario."""
     n_blocks = len(block_names)
@@ -1440,6 +1444,7 @@ def package_scenario_result(
     n_subj = len(subjects)
     m_offered = n_subj
     excluded_list = list(excluded_subjects or [])
+    excluded_students_list = list(excluded_students or [])
 
     # Effective merit matrix for envy audit (even if blank, use deterministic fallback only when merit_active)
     assign_subjs = [stu_opts[i][assign[i]][3] for i in range(n_students)]
@@ -1555,6 +1560,9 @@ def package_scenario_result(
             "id_str": st["id_str"],
             "name": st["name"],
             "chi_name": st["chi_name"],
+            "priority_tier": int(st.get("priority_tier") or 2),
+            "is_f4_repeater": bool(st.get("is_f4_repeater")),
+            "priority_rank": st.get("priority_rank"),
             "required_electives": k_i,
             "external_3rd": ext_3rd,
             "external_4th": ext_4th,
@@ -1721,6 +1729,9 @@ def package_scenario_result(
         "class_counts": class_counts_map,
         "offered_subjects": list(subjects),
         "excluded_subjects": excluded_list,
+        "excluded_students": excluded_students_list,
+        "excluded_students_count": len(excluded_students_list),
+        "f4_repeaters_count": int(f4_repeaters_count),
         "m_offered": m_offered,
         "ranks_shifted": len(excluded_list) > 0,
         "block_names": block_names,
@@ -1826,6 +1837,16 @@ def solve_scenarios(
     n_blocks = len(block_names)
     if not (2 <= n_blocks <= 5):
         raise ValueError(f"Number of time blocks must be between 2 and 5 (got {n_blocks}).")
+
+    # Apply F3 repeater exclusions (0 seats) and F4 repeater top-priority ranks 1..R ahead of F3
+    students, order_data, excluded_students_list, f4_repeaters_count = prepare_cohort_and_order(
+        students=students,
+        subjects=subjects,
+        order_data=order_data,
+        excluded_ids=config.get("excluded_ids"),
+        f4_repeaters=config.get("f4_repeaters"),
+        excluded_reasons=config.get("excluded_reasons"),
+    )
 
     n_students = len(students)
     n_subj = len(subjects)
@@ -2189,6 +2210,8 @@ def solve_scenarios(
                         scoring_target=opt_code,
                         scoring_target_label=opt_title,
                         excluded_subjects=excluded_subjects,
+                        excluded_students=excluded_students_list,
+                        f4_repeaters_count=f4_repeaters_count,
                     )
                 )
         else:
@@ -2278,6 +2301,8 @@ def solve_scenarios(
                     scoring_target=m2_target,
                     scoring_target_label=f"Strict Merit ({m2_target_label})",
                     excluded_subjects=excluded_subjects,
+                    excluded_students=excluded_students_list,
+                    f4_repeaters_count=f4_repeaters_count,
                 )
             )
 
@@ -2292,6 +2317,9 @@ def solve_scenarios(
         "n_blocks": n_blocks,
         "subjects": subjects,
         "merit_active": merit_active,
+        "effective_order": order_data if (order_data and order_data.get("active")) else None,
+        "excluded_students": excluded_students_list,
+        "f4_repeaters_count": f4_repeaters_count,
         "total_solve_seconds": round(time.time() - t_start, 2),
         "infeasible_notes": infeasible_notes,
         "scenarios": scenarios,

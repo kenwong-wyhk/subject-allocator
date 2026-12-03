@@ -1,16 +1,19 @@
 """Unified pure-Python parsers for .numbers, .xlsx, and .csv/.tsv files.
 
 Supports:
-1. Student subject preferences (multi-sheet or single-sheet).
-2. Per-subject student allocation order in three formats:
+1. Student subject preferences (multi-sheet, single-sheet, and native Google Form CSVs).
+2. Per-subject student allocation order in four formats:
    - Format A: Rank or Mark Matrix (Student x Subject, with optional Overall fallback)
    - Format B: Ordered Student Lists per Subject (each column is a subject header)
    - Format C: Blank / Mock Mode (omitted)
+   - Format D: Master Marksheet (auto-calculates school composite priority formulas)
+3. F3 repeater exclusion and F4 repeater / priority entrant ordering (ranks 1..R ahead of F3).
 """
 
 from __future__ import annotations
 
 import csv
+from datetime import datetime
 import io
 import math
 import re
@@ -67,8 +70,13 @@ def parse_rank_value(val: Any) -> int | None:
     return None
 
 
+MISSING_NUMERIC_TOKENS = {
+    "null", "n/a", "na", "-", "--", "—", "–", "nil", "none", "abs", "ex", "exempt", "#n/a", "#value!", "#ref!",
+}
+
+
 def parse_float_value(val: Any) -> float | None:
-    """Parse a numeric value (int, float, numeric string, or ordinal) into float."""
+    """Parse a numeric value (int, float, '*' adjusted mark, numeric string, or ordinal) into float."""
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
@@ -77,13 +85,15 @@ def parse_float_value(val: Any) -> float | None:
     s = str(val).strip()
     if not s:
         return None
-    # Strip trailing % or ordinal suffix if present
-    s_clean = s.rstrip("%").strip()
+    # Strip leading '*' adjustment markers (e.g. '*138.816', '*80.689') and trailing '%'
+    s_clean = re.sub(r"^\*+\s*", "", s).rstrip("%").strip()
+    if not s_clean or s_clean.lower() in MISSING_NUMERIC_TOKENS:
+        return None
     try:
         fv = float(s_clean)
         return None if (math.isnan(fv) or math.isinf(fv)) else fv
     except ValueError:
-        m = ORDINAL_RE.match(s)
+        m = ORDINAL_RE.match(s_clean)
         if m:
             return float(int(m.group(1)))
         return None
@@ -581,7 +591,21 @@ def read_spreadsheet_sheets(data: bytes, filename: str) -> list[tuple[str, list[
 
 CLASS_HEADERS = {"class", "cls", "form", "homeroom", "班", "班別", "class_name"}
 NUM_HEADERS = {"#", "no", "no.", "num", "number", "class no", "class no.", "class_no", "class number", "班號", "學號"}
-ID_HEADERS = {"id", "student id", "student_id", "regno", "reg no", "reg_no", "strn", "學生編號", "studentid"}
+ID_HEADERS = {
+    "id", "student id", "student_id", "regno", "reg no", "reg_no", "strn", "學生編號", "studentid",
+    "adm no", "adm no.", "adm_no", "admission no", "admission no.", "admission_no",
+    "student no", "student no.", "student_no", "student number", "student_number",
+}
+EMAIL_HEADERS = {"email", "email address", "email_address", "e-mail", "student email", "student_email"}
+TIMESTAMP_HEADERS = {"timestamp", "time", "submitted", "submitted at", "submission time", "submission_time"}
+STATUS_HEADERS = {
+    "status", "student_status", "student status", "repeater", "repeater_status", "repeater status",
+    "exclude", "excluded", "allocation_status", "allocation status", "student_type", "student type", "cohort_role",
+}
+PRIORITY_TIER_HEADERS = {
+    "priority_tier", "priority tier", "tier", "priority", "priority_group", "priority group",
+    "priority_rank", "priority rank",
+}
 NAME_HEADERS = {"name", "eng name", "english name", "student name", "full name", "eng_name", "英文姓名"}
 CHI_NAME_HEADERS = {"姓名", "中文姓名", "chi name", "chi_name", "chinese name", "cname"}
 ELECTIVE_COUNT_HEADERS = {
@@ -610,6 +634,45 @@ IGNORED_HEADERS = {
     "x1_rank", "x2_rank", "x3_rank", "gender", "sex",
 }
 
+BRACKET_SUBJ_RE = re.compile(r"\[([^\[\]]+)\]\s*$")
+ORDER_SUFFIX_RE = re.compile(r"\s*(?:\(?\s*(?:order|rank|score|marks?|priority)\s*\)?)\s*$", re.IGNORECASE)
+WEIGHT_TAG_RE = re.compile(r"\s*\[[^\]]*\]\s*$")
+EMAIL_ID_RE = re.compile(r"^[sS]?(\d{4,6})@")
+F4_CLASS_RE = re.compile(r"^(?:[FS]?4)[A-Za-z0-9]*$", re.IGNORECASE)
+
+CANONICAL_SUBJECT_ALIASES: dict[str, str] = {
+    "phy": "Phy",
+    "physics": "Phy",
+    "chem": "Chem",
+    "chemistry": "Chem",
+    "bio": "Bio",
+    "biology": "Bio",
+    "econ": "Econ",
+    "economics": "Econ",
+    "bafs": "BAFS",
+    "bads": "BAFS",
+    "business accounting and financial studies": "BAFS",
+    "business, accounting and financial studies": "BAFS",
+    "geog": "Geog",
+    "geo": "Geog",
+    "geography": "Geog",
+    "hist": "Hist",
+    "history": "Hist",
+    "c.hist": "C.Hist",
+    "chist": "C.Hist",
+    "chis": "C.Hist",
+    "chinese history": "C.Hist",
+    "chin hist": "C.Hist",
+    "chin. hist": "C.Hist",
+    "chi hist": "C.Hist",
+    "ict": "ICT",
+    "information and communication technology": "ICT",
+    "information & communication technology": "ICT",
+    "va": "VA",
+    "visual arts": "VA",
+    "visual art": "VA",
+}
+
 EXT_3RD_RE = re.compile(r"\b(?:3rd|third|replace|replacing|replacement)\b", re.IGNORECASE)
 EXT_4TH_RE = re.compile(r"\b(?:4th|5th|fourth|fifth|extra|additional)\b", re.IGNORECASE)
 EXT_GENERIC_SUBJ_RE = re.compile(
@@ -618,9 +681,189 @@ EXT_GENERIC_SUBJ_RE = re.compile(
     re.IGNORECASE,
 )
 
+EXCLUDED_STATUS_TOKENS = {
+    "exclude", "excluded", "f3 repeater", "s3 repeater", "f3 repeat", "s3 repeat",
+    "repeating f3", "repeat f3", "repeater (f3)", "repeater f3",
+    "leaving", "leave", "left", "withdrawn", "withdraw", "not joining", "drop", "dropped",
+}
+F4_STATUS_TOKENS = {
+    "f4 repeater", "s4 repeater", "f4 repeat", "s4 repeat", "repeating f4", "repeat f4",
+    "repeater (f4)", "repeater f4", "f4", "s4", "priority", "priority entrant",
+    "top priority", "tier 1", "tier1", "1",
+}
+
 
 def _norm_header(val: Any) -> str:
     return re.sub(r"\s+", " ", _clean_str(val)).strip().lower()
+
+
+def extract_email_student_id(val: Any) -> str | None:
+    """Extract numeric student admission ID from school email (e.g. 's90123@school.edu.hk' -> '90123')."""
+    s = _clean_str(val)
+    if not s:
+        return None
+    m = EMAIL_ID_RE.match(s)
+    return m.group(1) if m else None
+
+
+def canonicalize_subject_name(raw_header: str) -> str:
+    """Extract Google Form bracketed [Subject] and normalize known subject aliases cleanly."""
+    s = _clean_str(raw_header)
+    if not s:
+        return ""
+    m = BRACKET_SUBJ_RE.search(s)
+    if m:
+        inner = m.group(1).strip()
+        # Distinguish Google Form '[Phy]' / '[C.Hist]' from marksheet weights '[100]' / '[F]'
+        if inner and not inner.isdigit() and inner.upper() != "F":
+            s = inner
+    key = re.sub(r"\s+", " ", s).strip().lower()
+    if key in CANONICAL_SUBJECT_ALIASES:
+        return CANONICAL_SUBJECT_ALIASES[key]
+    compact = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", key)
+    if compact in CANONICAL_SUBJECT_ALIASES:
+        return CANONICAL_SUBJECT_ALIASES[compact]
+    return s
+
+
+def _match_subject_to_cohort(header_str: str, subjects: list[str]) -> str | None:
+    """Match an allocation-order or marksheet header against cohort subject names and aliases."""
+    s = _clean_str(header_str)
+    if not s:
+        return None
+    by_lower = {subj.lower(): subj for subj in subjects}
+    by_compact = {re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", subj.lower()): subj for subj in subjects}
+    by_canon = {canonicalize_subject_name(subj).lower(): subj for subj in subjects}
+
+    if s.lower() in by_lower:
+        return by_lower[s.lower()]
+
+    # Strip trailing Order / Rank / Score / Marks / Priority and weight tags like [100]
+    cleaned = ORDER_SUFFIX_RE.sub("", s).strip()
+    m_br = BRACKET_SUBJ_RE.search(cleaned)
+    if m_br:
+        inner = m_br.group(1).strip()
+        if inner.isdigit() or inner.upper() == "F":
+            cleaned = WEIGHT_TAG_RE.sub("", cleaned).strip()
+        else:
+            cleaned = inner
+
+    low = re.sub(r"\s+", " ", cleaned).strip().lower()
+    if low in by_lower:
+        return by_lower[low]
+    comp = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", low)
+    if comp in by_compact:
+        return by_compact[comp]
+    canon = canonicalize_subject_name(cleaned).lower()
+    if canon in by_canon:
+        return by_canon[canon]
+    return None
+
+
+def _parse_timestamp_sort_key(val: Any) -> tuple[int, float]:
+    """Parse Google Form or ISO timestamp string into (1, epoch_seconds), or (0, 0.0) if unparseable."""
+    s = _clean_str(val)
+    if not s:
+        return (0, 0.0)
+    # Collapse internal spaces
+    s_norm = re.sub(r"\s+", " ", s).strip()
+    try:
+        dt = datetime.fromisoformat(s_norm.replace("Z", "+00:00"))
+        return (1, dt.timestamp())
+    except ValueError:
+        pass
+    for fmt in (
+        "%m/%d/%Y %H:%M:%S",
+        "%m/%d/%Y %H:%M",
+        "%m/%d/%Y %I:%M:%S %p",
+        "%m/%d/%Y %I:%M %p",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%d-%m-%Y %H:%M:%S",
+        "%d-%m-%Y %H:%M",
+    ):
+        try:
+            dt = datetime.strptime(s_norm, fmt)
+            return (1, dt.timestamp())
+        except ValueError:
+            continue
+    return (0, 0.0)
+
+
+def _is_f4_class_name(cls_val: str) -> bool:
+    """Return True if a class code represents an F4/S4 repeater class (e.g. '4H', '4K', 'F4A')."""
+    s = _clean_str(cls_val)
+    return bool(s and F4_CLASS_RE.match(s))
+
+
+def _classify_student_status(
+    cls_val: str,
+    status_header: str,
+    status_val: Any,
+    tier_header: str,
+    tier_val: Any,
+) -> tuple[bool, str, int, int | None]:
+    """Return (excluded, exclude_reason, priority_tier, priority_rank) from row status/tier/class."""
+    excluded = False
+    exclude_reason = ""
+    priority_tier = 2
+    priority_rank: int | None = None
+
+    st_str = re.sub(r"\s+", " ", _clean_str(status_val)).strip()
+    st_low = st_str.lower()
+    st_hdr_low = _norm_header(status_header)
+    tr_str = re.sub(r"\s+", " ", _clean_str(tier_val)).strip()
+    tr_low = tr_str.lower()
+    tr_hdr_low = _norm_header(tier_header)
+
+    if st_low:
+        if st_low in EXCLUDED_STATUS_TOKENS or (
+            st_hdr_low in {"exclude", "excluded"} and st_low in {"yes", "y", "true", "1"}
+        ):
+            excluded = True
+            exclude_reason = f"Marked {st_str}" if st_low not in {"yes", "y", "true", "1"} else "Marked Excluded"
+        elif st_low in F4_STATUS_TOKENS or (
+            "f4" in st_low and ("repeat" in st_low or "priority" in st_low)
+        ):
+            priority_tier = 1
+
+    explicit_regular_tier = False
+    if tr_low:
+        if tr_hdr_low in {"priority_rank", "priority rank"}:
+            pr = parse_rank_value(tr_str)
+            if pr is not None:
+                priority_tier = 1
+                priority_rank = pr
+        elif tr_low in F4_STATUS_TOKENS or tr_low in {"yes", "y", "true"}:
+            priority_tier = 1
+        elif tr_low in {"2", "tier 2", "tier2", "f3", "s3", "regular", "normal", "standard", "no", "false"}:
+            explicit_regular_tier = True
+            priority_tier = 2
+
+    if not excluded and not explicit_regular_tier and priority_tier != 1 and _is_f4_class_name(cls_val):
+        priority_tier = 1
+
+    return excluded, exclude_reason, priority_tier, priority_rank
+
+
+def _header_external_kind(col_header: str) -> str | None:
+    """Detect whether a long Google Form question header asks about a 3rd or 4th elective subject."""
+    hn = _norm_header(col_header)
+    if not hn:
+        return None
+    if "elective" in hn or "subject" in hn:
+        # Exclude Category C language interest or F5/F6 ApL interest questions
+        if "category c" in hn or "applied learning" in hn:
+            return None
+        if EXT_4TH_RE.search(hn):
+            return "4th"
+        if EXT_3RD_RE.search(hn):
+            return "3rd"
+    return None
 
 
 def _parse_external_cell(col_header: str, cell_val: Any) -> tuple[str | None, str | None]:
@@ -638,17 +881,27 @@ def _parse_external_cell(col_header: str, cell_val: Any) -> tuple[str | None, st
     elif EXT_4TH_RE.search(low):
         kind = "4th"
     else:
-        return None, None
+        hdr_kind = _header_external_kind(col_header)
+        if hdr_kind is not None:
+            kind = hdr_kind
+        else:
+            return None, None
 
     hn = _norm_header(col_header)
+    is_long_prompt = len(col_header.strip()) > 28 or "?" in col_header
     label = col_header.strip()
-    if hn in GENERIC_EXTERNAL_HEADERS:
+    if hn in GENERIC_EXTERNAL_HEADERS or is_long_prompt:
         cleaned = re.sub(r"^\s*yes\s*,?\s*", "", text, flags=re.IGNORECASE).strip()
         m = EXT_GENERIC_SUBJ_RE.match(cleaned)
         if m:
             cand = m.group(1).strip(" ,:-()")
             if cand and cand.lower() not in {"yes", "y", "true", "as", "a", "an", "the", "elective", "subject", "external"}:
                 label = cand
+        elif cleaned and cleaned.lower() not in {"yes", "y", "true"}:
+            label = cleaned
+        else:
+            # Concise fallback label if student answered plain 'Yes' to a long prompt
+            label = "4th Elective" if kind == "4th" else "External 3rd"
     return kind, label
 
 
@@ -680,6 +933,14 @@ def _detect_columns(
             id_cols["num"] = c_idx
         elif hn in ID_HEADERS and "id" not in id_cols:
             id_cols["id"] = c_idx
+        elif hn in EMAIL_HEADERS and "email" not in id_cols:
+            id_cols["email"] = c_idx
+        elif hn in TIMESTAMP_HEADERS and "timestamp" not in id_cols:
+            id_cols["timestamp"] = c_idx
+        elif hn in STATUS_HEADERS and "status" not in id_cols:
+            id_cols["status"] = c_idx
+        elif hn in PRIORITY_TIER_HEADERS and "priority_tier" not in id_cols:
+            id_cols["priority_tier"] = c_idx
         elif hn in NAME_HEADERS and "name" not in id_cols:
             id_cols["name"] = c_idx
         elif hn in CHI_NAME_HEADERS and "chi_name" not in id_cols:
@@ -721,6 +982,7 @@ def _detect_columns(
                 ext_like += 1
 
         hn = _norm_header(h_str)
+        hdr_ext = _header_external_kind(h_str)
         fill_rate = (non_empty / n_data_rows) if n_data_rows > 0 else 0.0
         is_sparse_external = (
             (n_data_rows >= 3 and fill_rate < 0.5)
@@ -732,9 +994,10 @@ def _detect_columns(
                 and rank_vals.issubset({3, 4, 5})
             )
         )
-        if non_empty > 0 and rank_like / non_empty >= 0.5 and not is_sparse_external:
-            subject_cols.append((c_idx, h_str))
-        elif ext_like > 0 or hn in EXTERNAL_SUBJECT_HINTS:
+        if non_empty > 0 and rank_like / non_empty >= 0.5 and not is_sparse_external and hdr_ext is None:
+            canon_subj = canonicalize_subject_name(h_str)
+            subject_cols.append((c_idx, canon_subj))
+        elif ext_like > 0 or hn in EXTERNAL_SUBJECT_HINTS or hdr_ext is not None:
             external_cols.append((c_idx, h_str))
 
     if len(subject_cols) < 2:
@@ -795,11 +1058,13 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
     seen_ext_cols: set[str] = set()
     validation_issues: list[dict[str, Any]] = []
     skipped_rows: list[dict[str, Any]] = []
-    class_counts: dict[str, int] = {}
-    class_order: list[str] = []
     multi_sheet = len(sheets) > 1
     seq_per_class: dict[str, int] = {}
     seen_ids: set[str] = set()
+    student_idx_by_id: dict[str, int] = {}
+    student_ts_by_id: dict[str, tuple[tuple[int, float], int]] = {}
+    row_seq = 0
+    dedup_count = 0
 
     for sheet_name, grid in sheets:
         if not grid or all(all(c is None or _clean_str(c) == "" for c in row) for row in grid):
@@ -813,6 +1078,11 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
                 )
                 continue
             raise
+
+        header_row = grid[header_idx]
+        status_hdr_name = _clean_str(header_row[id_cols["status"]]) if "status" in id_cols and id_cols["status"] < len(header_row) else ""
+        tier_hdr_name = _clean_str(header_row[id_cols["priority_tier"]]) if "priority_tier" in id_cols and id_cols["priority_tier"] < len(header_row) else ""
+        is_form_sheet = ("timestamp" in id_cols) or ("email" in id_cols)
 
         for _, ext_h in sheet_ext_cols:
             if ext_h.lower() not in seen_ext_cols:
@@ -845,6 +1115,7 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
                 skipped_rows.append({"sheet": sheet_name, "row": r_idx + 1, "reason": "Empty subject rankings"})
                 continue
 
+            row_seq += 1
             cls_val = (
                 _clean_str(row[id_cols["class"]])
                 if "class" in id_cols and id_cols["class"] < len(row) and _clean_str(row[id_cols["class"]])
@@ -856,21 +1127,56 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
             num_parsed = parse_rank_value(raw_num)
             num_val = num_parsed if num_parsed is not None else seq_per_class[cls_val]
 
+            raw_email = row[id_cols["email"]] if "email" in id_cols and id_cols["email"] < len(row) else None
+            email_val = _clean_str(raw_email)
+            email_id = extract_email_student_id(email_val)
+
             raw_id = row[id_cols["id"]] if "id" in id_cols and id_cols["id"] < len(row) else None
-            id_str = _clean_id(raw_id)
-            if not id_str:
-                id_str = f"{cls_val}-{num_val:02d}"
+            explicit_id = _clean_id(raw_id)
+            if explicit_id and "@" in explicit_id:
+                extracted = extract_email_student_id(explicit_id)
+                if extracted:
+                    explicit_id = extracted
+
+            has_real_id = bool(explicit_id or email_id)
+            id_str = explicit_id or email_id or f"{cls_val}-{num_val:02d}"
+
+            raw_ts = row[id_cols["timestamp"]] if "timestamp" in id_cols and id_cols["timestamp"] < len(row) else None
+            ts_key = _parse_timestamp_sort_key(raw_ts)
+
+            replacing_idx: int | None = None
             if id_str in seen_ids:
-                validation_issues.append(
-                    {
-                        "severity": "warning",
-                        "sheet": sheet_name,
-                        "row": r_idx + 1,
-                        "student": id_str,
-                        "message": f"Duplicate student ID '{id_str}'; disambiguated automatically.",
-                    }
-                )
-                id_str = f"{id_str}_{r_idx + 1}"
+                if is_form_sheet and has_real_id and id_str in student_idx_by_id:
+                    prev_ts, prev_seq = student_ts_by_id[id_str]
+                    dedup_count += 1
+                    validation_issues.append(
+                        {
+                            "severity": "warning",
+                            "sheet": sheet_name,
+                            "row": r_idx + 1,
+                            "student": id_str,
+                            "message": f"Duplicate form submission for student ID '{id_str}'; kept latest submission.",
+                        }
+                    )
+                    # Keep latest timestamp (or later row if timestamps are equal/unparseable)
+                    if ts_key[0] == 1 and prev_ts[0] == 1:
+                        new_is_newer = (ts_key[1], row_seq) >= (prev_ts[1], prev_seq)
+                    else:
+                        new_is_newer = row_seq >= prev_seq
+                    if not new_is_newer:
+                        continue
+                    replacing_idx = student_idx_by_id[id_str]
+                else:
+                    validation_issues.append(
+                        {
+                            "severity": "warning",
+                            "sheet": sheet_name,
+                            "row": r_idx + 1,
+                            "student": id_str,
+                            "message": f"Duplicate student ID '{id_str}'; disambiguated automatically.",
+                        }
+                    )
+                    id_str = f"{id_str}_{r_idx + 1}"
             seen_ids.add(id_str)
 
             name_val = (
@@ -926,11 +1232,6 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
 
             final_ranks = [min(max(r, 1), n_subj) if r is not None else n_subj for r in parsed_ranks]
 
-            if cls_val not in class_counts:
-                class_counts[cls_val] = 0
-                class_order.append(cls_val)
-            class_counts[cls_val] += 1
-
             # Preserve integer ID when purely numeric for compatibility with Form A exports
             id_out: int | str = int(id_str) if id_str.isdigit() else id_str
 
@@ -942,9 +1243,11 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
                     continue
                 kind, label = _parse_external_cell(ext_h, row[ext_c_idx])
                 if kind == "3rd" and label:
-                    external_3rd.append(label)
+                    if label not in external_3rd:
+                        external_3rd.append(label)
                 elif kind == "4th" and label:
-                    external_4th.append(label)
+                    if label not in external_4th:
+                        external_4th.append(label)
 
             in_school_override: int | None = None
             if "in_school_count" in id_cols and id_cols["in_school_count"] < len(row):
@@ -952,31 +1255,77 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
                 if raw_cnt is not None and raw_cnt >= 1:
                     in_school_override = raw_cnt
 
-            students.append(
-                {
-                    "class": cls_val,
-                    "num": num_val,
-                    "id": id_out,
-                    "id_str": id_str,
-                    "name": name_val,
-                    "chi_name": chi_val,
-                    "ranks": final_ranks,
-                    "external_3rd": external_3rd,
-                    "external_4th": external_4th,
-                    "in_school_electives": in_school_override,
-                }
+            raw_status = row[id_cols["status"]] if "status" in id_cols and id_cols["status"] < len(row) else None
+            raw_tier = row[id_cols["priority_tier"]] if "priority_tier" in id_cols and id_cols["priority_tier"] < len(row) else None
+            is_excluded, excl_reason, priority_tier, priority_rank = _classify_student_status(
+                cls_val, status_hdr_name, raw_status, tier_hdr_name, raw_tier
             )
+
+            student_obj: dict[str, Any] = {
+                "class": cls_val,
+                "num": num_val,
+                "id": id_out,
+                "id_str": id_str,
+                "name": name_val,
+                "chi_name": chi_val,
+                "ranks": final_ranks,
+                "external_3rd": external_3rd,
+                "external_4th": external_4th,
+                "in_school_electives": in_school_override,
+                "email": email_val,
+                "excluded": is_excluded,
+                "exclude_reason": excl_reason,
+                "priority_tier": priority_tier,
+                "is_f4_repeater": priority_tier == 1,
+                "priority_rank": priority_rank,
+                "has_explicit_id": has_real_id,
+            }
+
+            if replacing_idx is not None:
+                students[replacing_idx] = student_obj
+                student_ts_by_id[id_str] = (ts_key, row_seq)
+            else:
+                student_idx_by_id[id_str] = len(students)
+                student_ts_by_id[id_str] = (ts_key, row_seq)
+                students.append(student_obj)
 
     if not students or not subjects:
         raise ValueError("No valid student rows were found in the uploaded file.")
 
-    # Compute live demand summary per subject
+    # Compute class counts and ordering after deduplication
+    class_counts: dict[str, int] = {}
+    class_order: list[str] = []
+    excluded_candidates: list[dict[str, Any]] = []
+    f4_repeaters: list[dict[str, Any]] = []
+    for st in students:
+        cls_val = st["class"]
+        if cls_val not in class_counts:
+            class_counts[cls_val] = 0
+            class_order.append(cls_val)
+        class_counts[cls_val] += 1
+        if st.get("excluded"):
+            excluded_candidates.append(
+                {
+                    "id": st["id"],
+                    "id_str": st["id_str"],
+                    "class": st["class"],
+                    "num": st["num"],
+                    "name": st["name"],
+                    "chi_name": st["chi_name"],
+                    "reason": st.get("exclude_reason") or "Marked Excluded",
+                }
+            )
+        if st.get("is_f4_repeater") and not st.get("excluded"):
+            f4_repeaters.append(st)
+
+    # Compute live demand summary per subject (excluding explicitly marked F3 repeaters/leavers)
+    active_for_stats = [st for st in students if not st.get("excluded")] or students
     n_subj = len(subjects)
     demand: dict[str, dict[str, int]] = {}
     for s_idx, subj in enumerate(subjects):
         by_rank: dict[str, int] = {}
         for r in range(1, n_subj + 1):
-            by_rank[str(r)] = sum(1 for st in students if st["ranks"][s_idx] == r)
+            by_rank[str(r)] = sum(1 for st in active_for_stats if st["ranks"][s_idx] == r)
         entry: dict[str, int] = {
             "1st": by_rank.get("1", 0),
             "2nd": by_rank.get("2", 0),
@@ -995,7 +1344,7 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
     reduced_load_students = 0
     extra_elective_students = 0
     required_in_school_seats = 0
-    for st in students:
+    for st in active_for_stats:
         k_default = student_required_electives(st, n_blocks=3)
         required_in_school_seats += k_default
         if k_default < 3 or st["external_3rd"]:
@@ -1012,11 +1361,15 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
     return {
         "filename": filename,
         "total_students": len(students),
+        "active_students_count": len(active_for_stats),
         "subjects": subjects,
         "classes": class_order,
         "class_counts": class_counts,
         "demand": demand,
         "students": students,
+        "excluded_candidates": excluded_candidates,
+        "f4_repeaters": f4_repeaters,
+        "deduplicated_submissions": dedup_count,
         "required_in_school_seats": required_in_school_seats,
         "reduced_load_students": reduced_load_students,
         "extra_elective_students": extra_elective_students,
@@ -1035,6 +1388,7 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
             "warning_count": sum(1 for item in validation_issues if item["severity"] == "warning"),
             "issues": validation_issues[:50],
             "skipped_rows": len(skipped_rows),
+            "deduplicated_submissions": dedup_count,
             "required_in_school_seats": required_in_school_seats,
             "reduced_load_students": reduced_load_students,
             "extra_elective_students": extra_elective_students,
@@ -1043,35 +1397,130 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Per-Subject Student Allocation Order Parser (Formats A, B, C)
+# Per-Subject Student Allocation Order Parser (Formats A, B, C, & Master Marksheet)
 # ---------------------------------------------------------------------------
 
-OVERALL_HEADERS = {"overall", "total", "average", "avg", "omf", "overall_rank", "overall rank", "overall_mark", "overall mark", "score", "rank"}
+OVERALL_HEADERS = {
+    "overall", "total", "average", "avg", "omf", "overall_rank", "overall rank",
+    "overall_mark", "overall mark", "score", "rank", "average score", "avg score", "grand total",
+}
+
+MASTER_MARKSHEET_DIRECT_CANON: dict[str, str] = {
+    "physics": "Phy",
+    "phy": "Phy",
+    "chemistry": "Chem",
+    "chem": "Chem",
+    "biology": "Bio",
+    "bio": "Bio",
+    "geography": "Geog",
+    "geog": "Geog",
+    "geo": "Geog",
+    "chinese history": "C.Hist",
+    "c hist": "C.Hist",
+    "chist": "C.Hist",
+    "chis": "C.Hist",
+    "chin hist": "C.Hist",
+    "history": "Hist",
+    "hist": "Hist",
+    "visual arts": "VA",
+    "visual art": "VA",
+    "va": "VA",
+}
+
+MASTER_MARKSHEET_FORMULA_DESC: dict[str, str] = {
+    "Econ": "Eng. (Total) + Maths. (Total)",
+    "BAFS": "Eng. (Total) + Maths. (Total)",
+    "ICT": "4 × Computer Literacy + Eng. (Total) + Maths. (Total)",
+    "Phy": "Physics",
+    "Chem": "Chemistry",
+    "Bio": "Biology",
+    "Geog": "Geography",
+    "Hist": "History",
+    "C.Hist": "Chinese History",
+    "VA": "Visual Arts",
+}
+
+
+def _student_is_f4_priority(st: dict[str, Any]) -> bool:
+    """Return True if a student dict is an F4 repeater / Tier-1 priority entrant."""
+    if st.get("is_f4_repeater"):
+        return True
+    pt = st.get("priority_tier")
+    if pt is not None:
+        try:
+            return int(pt) == 1
+        except (TypeError, ValueError):
+            pass
+    return _is_f4_class_name(str(st.get("class") or ""))
 
 
 def _build_student_lookup(students: list[dict[str, Any]]) -> tuple[dict[str, int], dict[tuple[str, int], int]]:
     """Build multi-key lookup maps from normalized ID / Class-# / (Class, #) to student index."""
     by_key: dict[str, int] = {}
     by_cls_num: dict[tuple[str, int], int] = {}
+    # Insert Class-# keys first, then real IDs second so explicit IDs always win any collision
     for idx, st in enumerate(students):
         cls_u = str(st["class"]).strip().upper()
         num = int(st["num"])
-        id_s = _clean_id(st["id"])
         by_cls_num[(cls_u, num)] = idx
-        keys = {
-            id_s.lower(),
-            id_s.lstrip("0").lower() if id_s.isdigit() else id_s.lower(),
+        cls_keys = (
             f"{cls_u}-{num}".lower(),
             f"{cls_u}-{num:02d}".lower(),
             f"{cls_u} {num}".lower(),
             f"{cls_u} #{num}".lower(),
             f"{cls_u}{num}".lower(),
             f"{cls_u}{num:02d}".lower(),
-        }
-        for k in keys:
+        )
+        for k in cls_keys:
+            if k:
+                by_key[k] = idx
+    for idx, st in enumerate(students):
+        id_s = _clean_id(st.get("id_str") or st.get("id"))
+        if not id_s:
+            continue
+        id_keys = {id_s.lower()}
+        if id_s.isdigit():
+            id_keys.add(id_s.lstrip("0").lower())
+            id_keys.add(f"s{id_s}".lower())
+        em = _clean_str(st.get("email"))
+        if em:
+            id_keys.add(em.lower())
+            em_id = extract_email_student_id(em)
+            if em_id:
+                id_keys.add(em_id.lower())
+                id_keys.add(f"s{em_id}".lower())
+        for k in id_keys:
             if k:
                 by_key[k] = idx
     return by_key, by_cls_num
+
+
+def _build_id_only_lookup(students: list[dict[str, Any]]) -> tuple[dict[str, int], bool]:
+    """Build an ID/email-only lookup map so ID matching strictly takes precedence over Class No."""
+    by_id: dict[str, int] = {}
+    explicit_count = 0
+    for idx, st in enumerate(students):
+        cls_u = str(st["class"]).strip().upper()
+        num = int(st["num"])
+        id_s = _clean_id(st.get("id_str") or st.get("id"))
+        synth_id = f"{cls_u}-{num:02d}".lower()
+        is_explicit = bool(st.get("has_explicit_id")) or (bool(id_s) and id_s.lower() != synth_id)
+        if is_explicit:
+            explicit_count += 1
+        if id_s:
+            by_id[id_s.lower()] = idx
+            if id_s.isdigit():
+                by_id[id_s.lstrip("0").lower()] = idx
+                by_id[f"s{id_s}".lower()] = idx
+        em = _clean_str(st.get("email"))
+        if em:
+            by_id[em.lower()] = idx
+            em_id = extract_email_student_id(em)
+            if em_id:
+                by_id[em_id.lower()] = idx
+                by_id[f"s{em_id}".lower()] = idx
+    has_explicit_ids = explicit_count >= max(1, len(students) // 2)
+    return by_id, has_explicit_ids
 
 
 def _match_student_key(raw_val: Any, by_key: dict[str, int]) -> int | None:
@@ -1081,12 +1530,141 @@ def _match_student_key(raw_val: Any, by_key: dict[str, int]) -> int | None:
     low = re.sub(r"\s+", " ", s).strip().lower()
     if low in by_key:
         return by_key[low]
+    if "@" in low:
+        em_id = extract_email_student_id(low)
+        if em_id and em_id.lower() in by_key:
+            return by_key[em_id.lower()]
+    if low.startswith("s") and low[1:].isdigit() and low[1:] in by_key:
+        return by_key[low[1:]]
     compact = re.sub(r"[\s#_-]+", "", low)
     if compact in by_key:
         return by_key[compact]
     if low.isdigit() and low.lstrip("0") in by_key:
         return by_key[low.lstrip("0")]
     return None
+
+
+def _detect_master_marksheet_columns(header_row: list[Any]) -> dict[str, Any]:
+    """Identify Master Marksheet component & subject columns (skipping Rank columns)."""
+    col_id: int | None = None
+    col_cls: int | None = None
+    col_num: int | None = None
+    col_name: int | None = None
+    col_eng: int | None = None
+    col_eng_fallback: int | None = None
+    col_math: int | None = None
+    col_math_fallback: int | None = None
+    col_cl: int | None = None
+    col_avg: int | None = None
+    col_avg_fallback: int | None = None
+    direct_cols: dict[str, int] = {}
+    direct_headers: dict[str, str] = {}
+    extra_direct_cols: dict[str, tuple[int, str]] = {}
+    has_explicit_econ_or_bafs = False
+
+    for c_idx, raw_h in enumerate(header_row):
+        h_str = _clean_str(raw_h)
+        if not h_str:
+            continue
+        hn = _norm_header(h_str)
+        if hn in ID_HEADERS and col_id is None:
+            col_id = c_idx
+            continue
+        if hn in CLASS_HEADERS and col_cls is None:
+            col_cls = c_idx
+            continue
+        if hn in NUM_HEADERS and col_num is None:
+            col_num = c_idx
+            continue
+        if hn in NAME_HEADERS and col_name is None:
+            col_name = c_idx
+            continue
+        if hn in CHI_NAME_HEADERS or hn in IGNORED_HEADERS:
+            continue
+
+        # Ignore '... Rank' columns completely
+        if re.search(r"\brank\b\s*$", hn):
+            continue
+
+        base_no_tag = WEIGHT_TAG_RE.sub("", hn).strip()
+        base_clean = re.sub(r"[.\(\)]+", " ", base_no_tag)
+        base_clean = re.sub(r"\s+", " ", base_clean).strip()
+
+        if base_clean in {"econ", "economics", "bafs", "bads"} or base_clean.startswith(("econ ", "bafs ")):
+            has_explicit_econ_or_bafs = True
+
+        # English Total
+        if base_clean in {"eng total", "english total", "english language total"} and col_eng is None:
+            col_eng = c_idx
+            continue
+        if base_clean in {"eng", "english", "english language"} and col_eng_fallback is None:
+            col_eng_fallback = c_idx
+            continue
+
+        # Maths Total
+        if base_clean in {"maths total", "math total", "mathematics total"} and col_math is None:
+            col_math = c_idx
+            continue
+        if base_clean in {"maths", "math", "mathematics"} and col_math_fallback is None:
+            col_math_fallback = c_idx
+            continue
+
+        # Computer Literacy
+        if (
+            base_clean in {"computer literacy", "comp lit", "computer", "cl"}
+            or base_clean.startswith("computer literacy")
+        ) and col_cl is None:
+            col_cl = c_idx
+            continue
+
+        # Average Score
+        if base_clean in {"average score", "avg score", "overall average", "average", "avg"} and col_avg is None:
+            col_avg = c_idx
+            continue
+        if base_clean in {"grand total", "overall total", "overall score"} and col_avg_fallback is None:
+            col_avg_fallback = c_idx
+            continue
+
+        # Direct subjects (Physics, Chemistry, Biology, Geography, History, Chinese History, Visual Arts)
+        if base_clean in MASTER_MARKSHEET_DIRECT_CANON:
+            canon = MASTER_MARKSHEET_DIRECT_CANON[base_clean]
+            if canon not in direct_cols:
+                direct_cols[canon] = c_idx
+                direct_headers[canon] = h_str
+            continue
+
+        # Track other non-component subject columns (e.g. Music [50], Physical Education [50])
+        if base_clean and not any(tok in base_clean for tok in ("chin ", "ncs ", "eng ", "maths ", "math ", "late", "absence", "conduct", "star", "pass ", "fail ", "promotion", "ideea", "wamfo")):
+            extra_direct_cols.setdefault(base_clean, (c_idx, h_str))
+
+    eff_eng = col_eng if col_eng is not None else col_eng_fallback
+    eff_math = col_math if col_math is not None else col_math_fallback
+    eff_avg = col_avg if col_avg is not None else col_avg_fallback
+
+    is_marksheet = bool(
+        eff_eng is not None
+        and eff_math is not None
+        and not has_explicit_econ_or_bafs
+        and (col_cl is not None or eff_avg is not None or len(direct_cols) >= 2)
+    )
+    return {
+        "is_marksheet": is_marksheet,
+        "col_id": col_id,
+        "col_cls": col_cls,
+        "col_num": col_num,
+        "col_name": col_name,
+        "col_eng": eff_eng,
+        "col_eng_header": _clean_str(header_row[eff_eng]) if eff_eng is not None else "",
+        "col_math": eff_math,
+        "col_math_header": _clean_str(header_row[eff_math]) if eff_math is not None else "",
+        "col_cl": col_cl,
+        "col_cl_header": _clean_str(header_row[col_cl]) if col_cl is not None else "",
+        "col_avg": eff_avg,
+        "col_avg_header": _clean_str(header_row[eff_avg]) if eff_avg is not None else "",
+        "direct_cols": direct_cols,
+        "direct_headers": direct_headers,
+        "extra_direct_cols": extra_direct_cols,
+    }
 
 
 def parse_allocation_order(
@@ -1097,15 +1675,15 @@ def parse_allocation_order(
     format_hint: str = "auto",
     value_type: str = "rank",
 ) -> dict[str, Any]:
-    """Parse per-subject student allocation order in Format A, B, or C.
+    """Parse per-subject student allocation order in Matrix, Ordered Lists, Master Marksheet, or Blank mode.
 
     Args:
-        data: File bytes or None/empty for Format C (blank mock mode).
+        data: File bytes or None/empty for Blank mock mode.
         filename: Original filename (or 'pasted.csv').
-        students: Parsed student list from parse_student_choices.
-        subjects: Subject names list from parse_student_choices.
-        format_hint: 'auto' | 'matrix' | 'ordered_lists' | 'blank'
-        value_type: For Format A (Matrix): 'rank' (1 = highest) or 'mark' (higher = highest).
+        students: Parsed student list from parse_student_choices (or Stage 2 baseline).
+        subjects: Subject names list.
+        format_hint: 'auto' | 'master_marksheet' | 'matrix' | 'ordered_lists' | 'blank'
+        value_type: For Matrix format: 'rank' (1 = highest) or 'mark' (higher = highest).
     """
     if not data or not data.strip() or format_hint == "blank":
         return {
@@ -1116,20 +1694,25 @@ def parse_allocation_order(
             "matched_per_subject": {s: 0 for s in subjects},
             "total_matched_students": 0,
             "unmatched_ids": [],
+            "unmatched_id_count": 0,
             "unmatched_subjects": [],
             "has_overall_fallback": False,
             "order_ranks": {},
             "order_raw": {},
+            "missing_from_order_ids": [],
+            "excluded_candidates": [],
+            "f4_repeater_ids": [],
+            "detected_priority_entrants": [],
+            "formula_rules": [],
         }
 
     sheets = read_spreadsheet_sheets(data, filename or "order.csv")
     if not sheets:
         raise ValueError("Allocation order file contains no readable tables.")
 
-    # Combine or locate primary table across sheets
-    subj_by_lower = {s.lower(): s for s in subjects}
     n_students = len(students)
     by_key, by_cls_num = _build_student_lookup(students)
+    by_id, has_explicit_ids = _build_id_only_lookup(students)
 
     # Pick all non-empty grids (supports multi-sheet matrices like 3W, 3Y, 3H, 3K!)
     usable_grids: list[tuple[str, int, list[list[Any]]]] = []
@@ -1144,29 +1727,32 @@ def parse_allocation_order(
 
     first_header = usable_grids[0][2][usable_grids[0][1]]
     header_norms = [_norm_header(c) for c in first_header]
+    mm_probe = _detect_master_marksheet_columns(first_header)
 
     has_id_col = any(h in ID_HEADERS for h in header_norms)
     has_cls_col = any(h in CLASS_HEADERS for h in header_norms)
     has_num_col = any(h in NUM_HEADERS for h in header_norms)
     has_overall_col = any(h in OVERALL_HEADERS for h in header_norms)
 
-    # Determine Format A vs Format B
-    if format_hint == "matrix":
+    # Determine format: master_marksheet vs ordered_lists vs matrix
+    if format_hint == "master_marksheet":
+        detected_kind = "master_marksheet"
+    elif format_hint == "matrix":
         detected_kind = "matrix"
     elif format_hint == "ordered_lists":
         detected_kind = "ordered_lists"
     else:
-        if has_id_col or (has_cls_col and has_num_col) or has_overall_col:
+        if mm_probe["is_marksheet"]:
+            detected_kind = "master_marksheet"
+        elif has_id_col or (has_cls_col and has_num_col) or has_overall_col:
             detected_kind = "matrix"
         else:
-            # Check if headers match subjects and data cells look like student IDs / Class-#
-            matched_hdrs = [c for c in first_header if _clean_str(c).lower() in subj_by_lower]
+            matched_hdrs = [c for c in first_header if _match_subject_to_cohort(_clean_str(c), subjects) is not None]
             if matched_hdrs:
-                # Inspect first 20 non-empty data cells under matched headers
                 sample_hits = 0
                 sample_total = 0
                 for c_idx, raw_h in enumerate(first_header):
-                    if _clean_str(raw_h).lower() not in subj_by_lower:
+                    if _match_subject_to_cohort(_clean_str(raw_h), subjects) is None:
                         continue
                     for row in usable_grids[0][2][usable_grids[0][1] + 1 : usable_grids[0][1] + 25]:
                         if c_idx < len(row) and _clean_str(row[c_idx]):
@@ -1183,12 +1769,174 @@ def parse_allocation_order(
     unmatched_ids: list[str] = []
     unmatched_subjects: list[str] = []
     seen_unmatched_subj: set[str] = set()
-    # raw_values[s_name][stu_idx] = numeric score/rank (or list position)
     raw_values: dict[str, dict[int, float]] = {s: {} for s in subjects}
     overall_values: dict[int, float] = {}
+    row_order_idx: dict[int, int] = {}
     has_overall_fallback = False
+    formula_rules: list[dict[str, Any]] = []
+    detected_priority_entrants: list[dict[str, Any]] = []
+    matched_row_students: set[int] = set()
+    marksheet_rows_total = 0
 
-    if detected_kind == "ordered_lists":
+    def _resolve_row_student(
+        row: list[Any],
+        col_id: int | None,
+        col_cls: int | None,
+        col_num: int | None,
+        sheet_name: str,
+        multi_sheet: bool,
+    ) -> tuple[int | None, str]:
+        stu_idx: int | None = None
+        raw_ident = ""
+        has_row_id = col_id is not None and col_id < len(row) and bool(_clean_id(row[col_id]))
+        if has_row_id and col_id is not None:
+            raw_ident = _clean_id(row[col_id])
+            stu_idx = _match_student_key(raw_ident, by_id)
+            if stu_idx is None and not has_explicit_ids:
+                stu_idx = _match_student_key(raw_ident, by_key)
+        # Only fall back to (Class, #) when row has NO explicit ID or cohort itself has no explicit IDs
+        if stu_idx is None and (not has_row_id or not has_explicit_ids) and col_num is not None and col_num < len(row):
+            cls_s = (
+                _clean_str(row[col_cls]).upper()
+                if col_cls is not None and col_cls < len(row) and _clean_str(row[col_cls])
+                else (sheet_name.upper() if multi_sheet else "")
+            )
+            num_v = parse_rank_value(row[col_num])
+            if cls_s and num_v is not None:
+                raw_ident = raw_ident or f"{cls_s}-{num_v}"
+                stu_idx = by_cls_num.get((cls_s, num_v))
+        return stu_idx, raw_ident
+
+    if detected_kind == "master_marksheet":
+        multi_sheet = len(usable_grids) > 1
+        any_valid_mm = False
+        global_row_counter = 0
+
+        for sname, header_idx, grid in usable_grids:
+            header_row = grid[header_idx]
+            mm = _detect_master_marksheet_columns(header_row)
+            col_id = mm["col_id"]
+            col_cls = mm["col_cls"]
+            col_num = mm["col_num"]
+            col_eng = mm["col_eng"]
+            col_math = mm["col_math"]
+            col_cl = mm["col_cl"]
+            col_avg = mm["col_avg"]
+            direct_cols = mm["direct_cols"]
+            direct_headers = mm["direct_headers"]
+            extra_direct_cols = mm["extra_direct_cols"]
+
+            if col_eng is None and col_math is None and not direct_cols:
+                continue
+            any_valid_mm = True
+            if col_avg is not None:
+                has_overall_fallback = True
+
+            if not formula_rules:
+                for subj in subjects:
+                    canon = canonicalize_subject_name(subj)
+                    if canon in ("Econ", "BAFS"):
+                        src_cols = [c for c in (mm["col_eng_header"], mm["col_math_header"]) if c]
+                        formula_rules.append(
+                            {
+                                "subject": subj,
+                                "formula": MASTER_MARKSHEET_FORMULA_DESC[canon],
+                                "source_columns": src_cols,
+                            }
+                        )
+                    elif canon == "ICT":
+                        src_cols = [c for c in (mm["col_cl_header"], mm["col_eng_header"], mm["col_math_header"]) if c]
+                        formula_rules.append(
+                            {
+                                "subject": subj,
+                                "formula": MASTER_MARKSHEET_FORMULA_DESC["ICT"],
+                                "source_columns": src_cols,
+                            }
+                        )
+                    elif canon in direct_cols:
+                        formula_rules.append(
+                            {
+                                "subject": subj,
+                                "formula": MASTER_MARKSHEET_FORMULA_DESC.get(canon, direct_headers[canon]),
+                                "source_columns": [direct_headers[canon]],
+                            }
+                        )
+                    elif subj.lower() in extra_direct_cols:
+                        _, eh = extra_direct_cols[subj.lower()]
+                        formula_rules.append(
+                            {
+                                "subject": subj,
+                                "formula": eh,
+                                "source_columns": [eh],
+                            }
+                        )
+                    elif col_avg is not None:
+                        formula_rules.append(
+                            {
+                                "subject": subj,
+                                "formula": "Average Score (fallback)",
+                                "source_columns": [mm["col_avg_header"]],
+                            }
+                        )
+
+            for row in grid[header_idx + 1 :]:
+                if not row or all(c is None or _clean_str(c) == "" for c in row):
+                    continue
+                global_row_counter += 1
+                stu_idx, raw_ident = _resolve_row_student(row, col_id, col_cls, col_num, sname, multi_sheet)
+                if stu_idx is None:
+                    if raw_ident:
+                        marksheet_rows_total += 1
+                        if raw_ident not in unmatched_ids:
+                            unmatched_ids.append(raw_ident)
+                    continue
+
+                marksheet_rows_total += 1
+                matched_row_students.add(stu_idx)
+                row_order_idx[stu_idx] = global_row_counter
+
+                eng_v = parse_float_value(row[col_eng]) if (col_eng is not None and col_eng < len(row)) else None
+                math_v = parse_float_value(row[col_math]) if (col_math is not None and col_math < len(row)) else None
+                cl_v = parse_float_value(row[col_cl]) if (col_cl is not None and col_cl < len(row)) else None
+                avg_v = parse_float_value(row[col_avg]) if (col_avg is not None and col_avg < len(row)) else None
+                overall_values[stu_idx] = avg_v if avg_v is not None else -1.0
+
+                for subj in subjects:
+                    canon = canonicalize_subject_name(subj)
+                    score: float | None = None
+                    if canon in ("Econ", "BAFS"):
+                        if eng_v is not None and math_v is not None:
+                            score = eng_v + math_v
+                        else:
+                            score = -1.0
+                    elif canon == "ICT":
+                        if cl_v is not None and eng_v is not None and math_v is not None:
+                            score = 4.0 * cl_v + eng_v + math_v
+                        else:
+                            score = -1.0
+                    elif canon in direct_cols:
+                        c_i = direct_cols[canon]
+                        v = parse_float_value(row[c_i]) if c_i < len(row) else None
+                        score = v if v is not None else -1.0
+                    elif subj.lower() in extra_direct_cols:
+                        c_i, _ = extra_direct_cols[subj.lower()]
+                        v = parse_float_value(row[c_i]) if c_i < len(row) else None
+                        score = v if v is not None else -1.0
+                    elif avg_v is not None:
+                        score = avg_v
+                    else:
+                        score = -1.0
+                    raw_values[subj][stu_idx] = score
+
+        if not any_valid_mm:
+            raise ValueError(
+                "Master Marksheet columns were not found (expected headers such as Eng. (Total), Maths. (Total), "
+                "Computer Literacy, Physics/Chemistry/Biology, and Average Score)."
+            )
+        detected_format = "master_marksheet"
+        effective_value_type = "mark"
+
+    elif detected_kind == "ordered_lists":
         for sname, header_idx, grid in usable_grids:
             header_row = grid[header_idx]
             subj_cols: list[tuple[int, str]] = []
@@ -1196,8 +1944,9 @@ def parse_allocation_order(
                 hs = _clean_str(raw_h)
                 if not hs:
                     continue
-                if hs.lower() in subj_by_lower:
-                    subj_cols.append((c_idx, subj_by_lower[hs.lower()]))
+                matched_s = _match_subject_to_cohort(hs, subjects)
+                if matched_s is not None:
+                    subj_cols.append((c_idx, matched_s))
                 elif hs.lower() not in IGNORED_HEADERS and hs not in seen_unmatched_subj:
                     seen_unmatched_subj.add(hs)
                     unmatched_subjects.append(hs)
@@ -1216,18 +1965,23 @@ def parse_allocation_order(
                         if cs not in unmatched_ids:
                             unmatched_ids.append(cs)
                         continue
+                    matched_row_students.add(stu_idx)
                     if stu_idx not in raw_values[subj_name]:
                         pos += 1
                         raw_values[subj_name][stu_idx] = float(pos)
 
         detected_format = "ordered_lists"
         effective_value_type = "rank"
+
     else:
-        # Format A: Student x Subject Matrix (supports multi-sheet matrices too)
+        # Format A: Student x Subject Matrix (supports multi-sheet matrices and 'ECON Order'/'CHIS Order' aliases)
         multi_sheet = len(usable_grids) > 1
+        global_row_counter = 0
+        raw_uniform_priority_cands: list[dict[str, Any]] = []
+        min_non_uniform_rank: float | None = None
         for sname, header_idx, grid in usable_grids:
             header_row = grid[header_idx]
-            col_id = col_cls = col_num = col_overall = None
+            col_id = col_cls = col_num = col_overall = col_name = None
             subj_cols = []
             for c_idx, raw_h in enumerate(header_row):
                 hs = _clean_str(raw_h)
@@ -1240,42 +1994,62 @@ def parse_allocation_order(
                     col_cls = c_idx
                 elif hn in NUM_HEADERS and col_num is None:
                     col_num = c_idx
+                elif hn in NAME_HEADERS and col_name is None:
+                    col_name = c_idx
                 elif hn in OVERALL_HEADERS and col_overall is None:
                     col_overall = c_idx
                     has_overall_fallback = True
-                elif hs.lower() in subj_by_lower:
-                    subj_cols.append((c_idx, subj_by_lower[hs.lower()]))
-                elif hn not in NAME_HEADERS and hn not in CHI_NAME_HEADERS and hn not in IGNORED_HEADERS:
-                    if hs not in seen_unmatched_subj:
-                        seen_unmatched_subj.add(hs)
-                        unmatched_subjects.append(hs)
+                else:
+                    matched_s = _match_subject_to_cohort(hs, subjects)
+                    if matched_s is not None:
+                        subj_cols.append((c_idx, matched_s))
+                    elif hn not in CHI_NAME_HEADERS and hn not in IGNORED_HEADERS:
+                        if hs not in seen_unmatched_subj:
+                            seen_unmatched_subj.add(hs)
+                            unmatched_subjects.append(hs)
 
             if col_id is None and col_num is None:
-                # Fallback: assume column 0 is student ID / key
                 col_id = 0
 
             for row in grid[header_idx + 1 :]:
                 if not row or all(c is None or _clean_str(c) == "" for c in row):
                     continue
-                stu_idx: int | None = None
-                raw_ident = ""
-                if col_id is not None and col_id < len(row) and _clean_id(row[col_id]):
-                    raw_ident = _clean_id(row[col_id])
-                    stu_idx = _match_student_key(raw_ident, by_key)
-                if stu_idx is None and col_num is not None and col_num < len(row):
-                    cls_s = (
-                        _clean_str(row[col_cls]).upper()
-                        if col_cls is not None and col_cls < len(row) and _clean_str(row[col_cls])
-                        else (sname.upper() if multi_sheet else "")
-                    )
-                    num_v = parse_rank_value(row[col_num])
-                    if cls_s and num_v is not None:
-                        raw_ident = raw_ident or f"{cls_s}-{num_v}"
-                        stu_idx = by_cls_num.get((cls_s, num_v))
+                global_row_counter += 1
+                stu_idx, raw_ident = _resolve_row_student(row, col_id, col_cls, col_num, sname, multi_sheet)
+
+                # Detect uniform top-rank priority entrant rows (e.g. conflict.xlsx rows 146-149 with 1..4 across all subjects)
+                if value_type != "mark" and len(subj_cols) >= 2:
+                    row_sub_vals = [
+                        parse_float_value(row[c_i]) for c_i, _ in subj_cols if c_i < len(row)
+                    ]
+                    valid_sv = [v for v in row_sub_vals if v is not None]
+                    if len(valid_sv) == len(subj_cols):
+                        if len(set(valid_sv)) == 1 and 1 <= valid_sv[0] <= 20 and float(valid_sv[0]).is_integer():
+                            r_cls = _clean_str(row[col_cls]) if col_cls is not None and col_cls < len(row) else ""
+                            r_num = parse_rank_value(row[col_num]) if col_num is not None and col_num < len(row) else 1
+                            r_nm = _clean_str(row[col_name]) if col_name is not None and col_name < len(row) else ""
+                            raw_uniform_priority_cands.append(
+                                {
+                                    "id_str": raw_ident or f"{r_cls}-{r_num or 1}",
+                                    "class": r_cls,
+                                    "num": r_num or 1,
+                                    "name": r_nm,
+                                    "priority_rank": int(valid_sv[0]),
+                                    "in_choices": stu_idx is not None,
+                                }
+                            )
+                        else:
+                            row_min = min(valid_sv)
+                            if min_non_uniform_rank is None or row_min < min_non_uniform_rank:
+                                min_non_uniform_rank = row_min
+
                 if stu_idx is None:
                     if raw_ident and raw_ident not in unmatched_ids:
                         unmatched_ids.append(raw_ident)
                     continue
+
+                matched_row_students.add(stu_idx)
+                row_order_idx[stu_idx] = global_row_counter
 
                 if col_overall is not None and col_overall < len(row):
                     ov = parse_float_value(row[col_overall])
@@ -1288,60 +2062,378 @@ def parse_allocation_order(
                         if fv is not None:
                             raw_values[subj_name][stu_idx] = fv
 
+        for cand in raw_uniform_priority_cands:
+            is_f4_cls = _is_f4_class_name(cand["class"])
+            strictly_ahead = min_non_uniform_rank is not None and cand["priority_rank"] < min_non_uniform_rank
+            if is_f4_cls or strictly_ahead:
+                detected_priority_entrants.append(cand)
+
         effective_value_type = "mark" if value_type == "mark" else "rank"
         detected_format = f"matrix_{effective_value_type}"
 
-    # Convert raw values (with optional Overall fallback) into consistent 1..N per-subject ranks
+    detected_priority_entrants.sort(key=lambda x: (x["priority_rank"], x["id_str"]))
+
+    # Identify F4 repeaters / top-priority entrants among loaded students (ranks 1..R across every subject)
+    priority_in_choices_by_id = {
+        pe["id_str"].lower(): pe["priority_rank"]
+        for pe in detected_priority_entrants
+        if pe["in_choices"]
+    }
+    f4_indices: list[int] = []
+    for idx, st in enumerate(students):
+        if _student_is_f4_priority(st) or st["id_str"].lower() in priority_in_choices_by_id:
+            f4_indices.append(idx)
+
+    f4_indices.sort(
+        key=lambda idx: (
+            students[idx].get("priority_rank")
+            if students[idx].get("priority_rank") is not None
+            else priority_in_choices_by_id.get(students[idx]["id_str"].lower(), 10**6),
+            idx,
+        )
+    )
+    f4_set = set(f4_indices)
+    r_priority = len(f4_indices)
+
+    # Convert raw values into consistent contiguous per-subject ranks:
+    # - F4 repeaters occupy ranks 1..R across every subject
+    # - Matched F3 students occupy contiguous ranks R+1..R+N_matched
+    # - Unmatched F3 students (excluded candidates) follow after R+N_matched
     order_ranks: dict[str, dict[str, int]] = {st["id_str"]: {} for st in students}
-    order_raw: dict[str, dict[str, float | int | None]] = {st["id_str"]: {} for st in students}
+    order_raw: dict[str, dict[str, float | int | str | None]] = {st["id_str"]: {} for st in students}
     matched_per_subject: dict[str, int] = {}
-    matched_students_set: set[int] = set()
+    matched_students_set: set[int] = set(matched_row_students)
 
     higher_is_better = effective_value_type == "mark"
 
     for subj in subjects:
         subj_map = raw_values[subj]
         matched_count = 0
-        scored: list[tuple[int, float, float, int]] = []
+
+        # 1. Assign top ranks 1..R to F4 repeaters
+        for p_rank, f_idx in enumerate(f4_indices, start=1):
+            fid = students[f_idx]["id_str"]
+            order_ranks[fid][subj] = p_rank
+            if effective_value_type == "mark":
+                order_raw[fid][subj] = "F4 Priority"
+            else:
+                order_raw[fid][subj] = p_rank
+
+        # 2. Sort participating non-F4 students
+        scored: list[tuple[int, float, float, int, int]] = []
         for idx in range(n_students):
+            if idx in f4_set:
+                continue
             val = subj_map.get(idx)
-            used_fallback = False
-            if val is None and idx in overall_values:
+            if val is None and idx in overall_values and detected_format != "master_marksheet":
                 val = overall_values[idx]
-                used_fallback = True
+            is_matched_stu = (idx in matched_row_students) or (val is not None)
             if val is not None:
                 matched_count += 1
                 matched_students_set.add(idx)
                 primary = -val if higher_is_better else val
                 ov_val = overall_values.get(idx)
                 tie_ov = (-ov_val if higher_is_better else ov_val) if ov_val is not None else 1e12
-                # Group 0 = explicitly present (or overall fallback), Group 1 = missing
-                scored.append((0 if not used_fallback else 0, primary, tie_ov, idx))
-                raw_clean: float | int = int(val) if float(val).is_integer() else round(val, 2)
-                order_raw[students[idx]["id_str"]][subj] = raw_clean
+                r_tie = row_order_idx.get(idx, idx)
+                scored.append((0, primary, tie_ov, r_tie, idx))
+                if detected_format == "master_marksheet" and val < 0:
+                    order_raw[students[idx]["id_str"]][subj] = None
+                else:
+                    raw_clean: float | int = (
+                        int(val)
+                        if float(val).is_integer()
+                        else round(val, 3 if detected_format == "master_marksheet" else 2)
+                    )
+                    order_raw[students[idx]["id_str"]][subj] = raw_clean
+            elif is_matched_stu:
+                matched_count += 1
+                matched_students_set.add(idx)
+                ov_val = overall_values.get(idx)
+                tie_ov = (-ov_val if higher_is_better else ov_val) if ov_val is not None else 1e12
+                scored.append((0, 1e11, tie_ov, row_order_idx.get(idx, idx), idx))
+                order_raw[students[idx]["id_str"]][subj] = None
             else:
-                scored.append((1, 1e12, 1e12, idx))
+                scored.append((1, 1e12, 1e12, idx, idx))
                 order_raw[students[idx]["id_str"]][subj] = None
 
         scored.sort()
-        for rank_pos, (_, _, _, idx) in enumerate(scored, start=1):
+        for rank_pos, (_, _, _, _, idx) in enumerate(scored, start=r_priority + 1):
             order_ranks[students[idx]["id_str"]][subj] = rank_pos
-        matched_per_subject[subj] = matched_count
+        matched_per_subject[subj] = matched_count + r_priority
+
+    # Identify F3 students present in Choices but absent from Marksheet / Allocation Order
+    missing_from_order_ids: list[str] = []
+    excluded_candidates: list[dict[str, Any]] = []
+    if len(matched_students_set) > 0:
+        src_label = "Master Marksheet" if detected_format == "master_marksheet" else "Allocation Order"
+        for idx, st in enumerate(students):
+            if idx in f4_set or idx in matched_students_set:
+                continue
+            missing_from_order_ids.append(st["id_str"])
+            excluded_candidates.append(
+                {
+                    "id": st["id"],
+                    "id_str": st["id_str"],
+                    "class": st["class"],
+                    "num": st["num"],
+                    "name": st["name"],
+                    "chi_name": st["chi_name"],
+                    "reason": st.get("exclude_reason") or f"Absent from {src_label}",
+                }
+            )
 
     return {
-        "active": len(matched_students_set) > 0,
+        "active": len(matched_students_set) > 0 or r_priority > 0,
         "detected_format": detected_format,
         "value_type": effective_value_type,
         "filename": filename,
         "matched_per_subject": matched_per_subject,
         "total_matched_students": len(matched_students_set),
+        "marksheet_rows_total": marksheet_rows_total,
         "unmatched_ids": unmatched_ids[:50],
         "unmatched_id_count": len(unmatched_ids),
         "unmatched_subjects": unmatched_subjects,
         "has_overall_fallback": has_overall_fallback,
         "order_ranks": order_ranks,
         "order_raw": order_raw,
+        "missing_from_order_ids": missing_from_order_ids,
+        "excluded_candidates": excluded_candidates,
+        "f4_repeater_ids": [students[idx]["id_str"] for idx in f4_indices],
+        "detected_priority_entrants": detected_priority_entrants,
+        "formula_rules": formula_rules,
     }
+
+
+def parse_f4_repeaters(
+    data: bytes,
+    filename: str,
+    subjects: list[str],
+) -> dict[str, Any]:
+    """Parse structured F4 Repeater / Priority Entrant preferences and align them to cohort subjects."""
+    parsed = parse_student_choices(data, filename)
+    src_subjs = parsed["subjects"]
+    src_map: dict[str, int] = {}
+    for i, s in enumerate(src_subjs):
+        src_map[s.lower()] = i
+        src_map[canonicalize_subject_name(s).lower()] = i
+
+    aligned_indices: list[int] = []
+    missing_subjs: list[str] = []
+    for subj in subjects:
+        s_i = src_map.get(subj.lower())
+        if s_i is None:
+            s_i = src_map.get(canonicalize_subject_name(subj).lower())
+        if s_i is None:
+            missing_subjs.append(subj)
+        else:
+            aligned_indices.append(s_i)
+
+    if missing_subjs:
+        raise ValueError(
+            f"F4 Repeaters file is missing preference column(s) for: {', '.join(missing_subjs)}."
+        )
+
+    repeaters: list[dict[str, Any]] = []
+    m_subj = len(subjects)
+    for idx, st in enumerate(parsed["students"], start=1):
+        orig_ranks = st["ranks"]
+        # Re-normalize ranks across the cohort's offered subjects
+        raw_r = [orig_ranks[i] for i in aligned_indices]
+        order = sorted(range(m_subj), key=lambda k: (raw_r[k], k))
+        norm_ranks = [0] * m_subj
+        for pos, k in enumerate(order, start=1):
+            norm_ranks[k] = pos
+        repeaters.append(
+            {
+                **st,
+                "ranks": norm_ranks,
+                "excluded": False,
+                "exclude_reason": "",
+                "priority_tier": 1,
+                "is_f4_repeater": True,
+                "priority_rank": st.get("priority_rank") or idx,
+            }
+        )
+
+    return {
+        "filename": filename,
+        "count": len(repeaters),
+        "repeaters": repeaters,
+        "validation": parsed["validation"],
+    }
+
+
+def prepare_cohort_and_order(
+    students: list[dict[str, Any]],
+    subjects: list[str],
+    order_data: dict[str, Any] | None = None,
+    excluded_ids: list[str] | set[str] | None = None,
+    f4_repeaters: list[dict[str, Any]] | None = None,
+    excluded_reasons: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, list[dict[str, Any]], int]:
+    """Filter excluded F3 repeaters, merge F4 priority repeaters at ranks 1..R, and shift F3 ranks to R+1..R+N.
+
+    Returns (active_students, effective_order_data, excluded_students_list, f4_count).
+    """
+    excl_set = {str(x).strip() for x in (excluded_ids or []) if str(x).strip()}
+    reasons_map = dict(excluded_reasons or {})
+    n_subj = len(subjects)
+
+    # Index explicit extra F4 repeaters by id_str (so they cleanly override or append without duplicating)
+    extra_f4_by_id: dict[str, dict[str, Any]] = {}
+    extra_f4_order: list[str] = []
+    for raw_rep in (f4_repeaters or []):
+        rep_id_str = _clean_id(raw_rep.get("id_str") or raw_rep.get("id"))
+        cls_val = _clean_str(raw_rep.get("class")) or "4H"
+        num_p = parse_rank_value(raw_rep.get("num"))
+        num_val = num_p if num_p is not None else (len(extra_f4_order) + 1)
+        if not rep_id_str:
+            rep_id_str = f"{cls_val}-{num_val:02d}"
+        id_out: int | str = int(rep_id_str) if rep_id_str.isdigit() else rep_id_str
+        raw_ranks = list(raw_rep.get("ranks") or [])
+        if len(raw_ranks) != n_subj:
+            raise ValueError(
+                f"F4 repeater '{rep_id_str}' must specify {n_subj} preference ranks (got {len(raw_ranks)})."
+            )
+        norm_ranks = [min(max(int(r), 1), n_subj) for r in raw_ranks]
+        rep_obj: dict[str, Any] = {
+            "class": cls_val,
+            "num": num_val,
+            "id": id_out,
+            "id_str": rep_id_str,
+            "name": _clean_str(raw_rep.get("name")) or f"F4 Repeater {rep_id_str}",
+            "chi_name": _clean_str(raw_rep.get("chi_name")),
+            "ranks": norm_ranks,
+            "external_3rd": list(raw_rep.get("external_3rd") or []),
+            "external_4th": list(raw_rep.get("external_4th") or []),
+            "in_school_electives": raw_rep.get("in_school_electives"),
+            "email": _clean_str(raw_rep.get("email")),
+            "excluded": False,
+            "exclude_reason": "",
+            "priority_tier": 1,
+            "is_f4_repeater": True,
+            "priority_rank": raw_rep.get("priority_rank"),
+        }
+        if rep_id_str not in extra_f4_by_id:
+            extra_f4_order.append(rep_id_str)
+        extra_f4_by_id[rep_id_str] = rep_obj
+
+    excluded_students: list[dict[str, Any]] = []
+    f4_list: list[dict[str, Any]] = []
+    f3_list: list[dict[str, Any]] = []
+    seen_active_ids: set[str] = set()
+
+    for st in students:
+        sid = str(st.get("id_str") or _clean_id(st.get("id")))
+        if sid in extra_f4_by_id:
+            # Explicit F4 repeater entry supersedes any cohort row with same ID
+            continue
+        is_excl = bool(st.get("excluded")) or (sid in excl_set)
+        if is_excl:
+            excluded_students.append(
+                {
+                    "id": st.get("id", sid),
+                    "id_str": sid,
+                    "class": str(st.get("class") or ""),
+                    "num": int(st.get("num") or 0),
+                    "name": str(st.get("name") or ""),
+                    "chi_name": str(st.get("chi_name") or ""),
+                    "reason": reasons_map.get(sid) or st.get("exclude_reason") or "F3 Repeater / Excluded",
+                }
+            )
+            continue
+
+        if _student_is_f4_priority(st):
+            f4_list.append({**st, "id_str": sid, "priority_tier": 1, "is_f4_repeater": True, "excluded": False})
+        else:
+            f3_list.append({**st, "id_str": sid, "priority_tier": 2, "is_f4_repeater": False, "excluded": False})
+        seen_active_ids.add(sid)
+
+    for rid in extra_f4_order:
+        if rid in excl_set:
+            rep = extra_f4_by_id[rid]
+            excluded_students.append(
+                {
+                    "id": rep["id"],
+                    "id_str": rid,
+                    "class": rep["class"],
+                    "num": rep["num"],
+                    "name": rep["name"],
+                    "chi_name": rep["chi_name"],
+                    "reason": reasons_map.get(rid) or "Excluded",
+                }
+            )
+            continue
+        if rid not in seen_active_ids:
+            f4_list.append(extra_f4_by_id[rid])
+            seen_active_ids.add(rid)
+
+    # Sort F4 repeaters stably by explicit priority_rank if provided
+    f4_list.sort(
+        key=lambda item: (
+            item["priority_rank"] if item.get("priority_rank") is not None else 10**6,
+            item["class"],
+            item["num"],
+            item["id_str"],
+        )
+    )
+    for p_idx, rep in enumerate(f4_list, start=1):
+        rep["priority_rank"] = p_idx
+
+    r_f4 = len(f4_list)
+    active_students = f4_list + f3_list
+
+    # Re-normalize per-subject allocation order so:
+    # - F4 repeaters occupy exact ranks 1..R across every subject
+    # - Participating F3 students occupy contiguous ranks R+1..R+N_f3
+    has_active_order = bool(order_data and order_data.get("active"))
+    if not has_active_order and r_f4 == 0:
+        return active_students, order_data, excluded_students, 0
+
+    src_ranks = (order_data.get("order_ranks") or {}) if has_active_order else {}
+    src_raw = (order_data.get("order_raw") or {}) if has_active_order else {}
+    val_type = (order_data.get("value_type") or "rank") if has_active_order else "rank"
+    det_fmt = (order_data.get("detected_format") or "matrix_rank") if has_active_order else "f4_priority_only"
+
+    new_order_ranks: dict[str, dict[str, int]] = {st["id_str"]: {} for st in active_students}
+    new_order_raw: dict[str, dict[str, Any]] = {st["id_str"]: {} for st in active_students}
+    matched_per_subject: dict[str, int] = {}
+
+    for subj in subjects:
+        # 1..R for F4 repeaters
+        for p_idx, rep in enumerate(f4_list, start=1):
+            rid = rep["id_str"]
+            new_order_ranks[rid][subj] = p_idx
+            new_order_raw[rid][subj] = "F4 Priority" if val_type == "mark" else p_idx
+
+        # R+1..R+N_f3 for participating F3 students preserving their relative order
+        f3_ordered: list[tuple[int, int, str]] = []
+        for idx, st in enumerate(f3_list):
+            sid = st["id_str"]
+            orig_r = src_ranks.get(sid, {}).get(subj)
+            f3_ordered.append((int(orig_r) if orig_r is not None else 10**9, idx, sid))
+        f3_ordered.sort()
+        for pos, (orig_r, _, sid) in enumerate(f3_ordered, start=r_f4 + 1):
+            new_order_ranks[sid][subj] = pos
+            new_order_raw[sid][subj] = src_raw.get(sid, {}).get(subj) if has_active_order else None
+
+        matched_per_subject[subj] = r_f4 + sum(1 for orig_r, _, _ in f3_ordered if orig_r < 10**9)
+
+    effective_order: dict[str, Any] = {
+        **(order_data or {}),
+        "active": True,
+        "detected_format": det_fmt,
+        "value_type": val_type,
+        "filename": (order_data.get("filename") if order_data else "") or ("F4 Priority Order" if r_f4 > 0 else ""),
+        "matched_per_subject": matched_per_subject,
+        "total_matched_students": r_f4 + sum(
+            1 for st in f3_list if any(src_ranks.get(st["id_str"], {}).get(s) is not None for s in subjects)
+        ) if has_active_order else r_f4,
+        "order_ranks": new_order_ranks,
+        "order_raw": new_order_raw,
+        "f4_repeater_ids": [rep["id_str"] for rep in f4_list],
+    }
+    return active_students, effective_order, excluded_students, r_f4
 
 
 # ---------------------------------------------------------------------------
@@ -1717,6 +2809,7 @@ def baseline_from_stage1_scenario(
         if ext_4th:
             extra_cnt += 1
 
+        is_f4 = _student_is_f4_priority(st)
         students_out.append(
             {
                 "class": cls_val,
@@ -1729,6 +2822,9 @@ def baseline_from_stage1_scenario(
                 "external_3rd": ext_3rd,
                 "external_4th": ext_4th,
                 "external_elective": str(st.get("external_elective") or ""),
+                "priority_tier": 1 if is_f4 else 2,
+                "is_f4_repeater": is_f4,
+                "priority_rank": st.get("priority_rank"),
                 "round1_assignments": r1_asgns,
                 "ranks": parsed_ranks,
             }
@@ -1740,6 +2836,8 @@ def baseline_from_stage1_scenario(
 
     active_order = order_data if (order_data and order_data.get("active")) else None
     merit_active = bool(active_order) or bool(scenario.get("merit_active"))
+    excluded_students = list(scenario.get("excluded_students") or [])
+    f4_cnt = sum(1 for st in students_out if st["is_f4_repeater"])
 
     baseline: dict[str, Any] = {
         "source": "stage1_live",
@@ -1749,6 +2847,8 @@ def baseline_from_stage1_scenario(
         "n_blocks": n_blocks,
         "subjects": offered_subjects,
         "excluded_subjects": list(scenario.get("excluded_subjects") or []),
+        "excluded_students": excluded_students,
+        "f4_repeaters_count": f4_cnt,
         "ranks_shifted": bool(scenario.get("ranks_shifted")),
         "has_preference_ranks": has_ranks and len(students_out) > 0,
         "has_external_electives": reduced_cnt > 0 or extra_cnt > 0,
@@ -2046,6 +3146,7 @@ def parse_round1_result(
     all_students_sheet: tuple[str, list[list[Any]]] | None = None
     roster_grids: list[tuple[str, list[list[Any]]]] = []
     class_sheets: list[tuple[str, list[list[Any]]]] = []
+    excluded_sheet_grid: list[list[Any]] | None = None
 
     for sname, grid in sheets:
         if not grid or all(all(c is None or _clean_str(c) == "" for c in r) for r in grid):
@@ -2057,6 +3158,9 @@ def parse_round1_result(
             all_students_sheet = (sname, grid)
         elif "roster" in nk:
             roster_grids.append((sname, grid))
+        elif nk == "excludedstudents":
+            excluded_sheet_grid = grid
+            continue
         elif nk in {"appealaudit", "timetablechanges"}:
             continue
         else:
@@ -2209,6 +3313,9 @@ def parse_round1_result(
                 class_counts[cls_val] = 0
             class_counts[cls_val] += 1
 
+            is_f4 = _is_f4_class_name(cls_val) or any(
+                str(a.get("merit_raw") or "").lower().startswith("f4") for a in r1_asgns
+            )
             students_out.append(
                 {
                     "class": cls_val,
@@ -2221,6 +3328,9 @@ def parse_round1_result(
                     "external_3rd": ext_3rd,
                     "external_4th": ext_4th,
                     "external_elective": ext_label,
+                    "priority_tier": 1 if is_f4 else 2,
+                    "is_f4_repeater": is_f4,
+                    "priority_rank": None,
                     "round1_assignments": r1_asgns,
                     "ranks": ranks_list,
                 }
@@ -2345,9 +3455,38 @@ def parse_round1_result(
                 }
             )
 
+    # Parse informational Excluded_Students sheet if present in Round 1 workbook (occupies 0 seats)
+    parsed_excluded_students: list[dict[str, Any]] = []
+    if excluded_sheet_grid and len(excluded_sheet_grid) >= 2:
+        eh = [_norm_header(c) for c in excluded_sheet_grid[0]]
+        ec_cls = next((i for i, h in enumerate(eh) if h in CLASS_HEADERS), None)
+        ec_num = next((i for i, h in enumerate(eh) if h in NUM_HEADERS), None)
+        ec_id = next((i for i, h in enumerate(eh) if h in ID_HEADERS), None)
+        ec_nm = next((i for i, h in enumerate(eh) if h in NAME_HEADERS), None)
+        ec_zh = next((i for i, h in enumerate(eh) if h in CHI_NAME_HEADERS), None)
+        ec_rsn = next((i for i, h in enumerate(eh) if h in {"reason", "status", "note", "notes"}), None)
+        for erow in excluded_sheet_grid[1:]:
+            if not erow or all(c is None or _clean_str(c) == "" for c in erow):
+                continue
+            eid_s = _clean_id(erow[ec_id]) if ec_id is not None and ec_id < len(erow) else ""
+            if not eid_s:
+                continue
+            parsed_excluded_students.append(
+                {
+                    "id": int(eid_s) if eid_s.isdigit() else eid_s,
+                    "id_str": eid_s,
+                    "class": _clean_str(erow[ec_cls]) if ec_cls is not None and ec_cls < len(erow) else "",
+                    "num": parse_rank_value(erow[ec_num]) or 0 if ec_num is not None and ec_num < len(erow) else 0,
+                    "name": _clean_str(erow[ec_nm]) if ec_nm is not None and ec_nm < len(erow) else "",
+                    "chi_name": _clean_str(erow[ec_zh]) if ec_zh is not None and ec_zh < len(erow) else "",
+                    "reason": _clean_str(erow[ec_rsn]) if ec_rsn is not None and ec_rsn < len(erow) else "Excluded",
+                }
+            )
+
     n_blocks = len(block_names)
     reduced_cnt = sum(1 for st in students_out if st["required_electives"] < n_blocks or st["external_3rd"])
     extra_cnt = sum(1 for st in students_out if st["external_4th"])
+    f4_cnt = sum(1 for st in students_out if st.get("is_f4_repeater"))
 
     baseline: dict[str, Any] = {
         "source": "file_upload",
@@ -2357,6 +3496,8 @@ def parse_round1_result(
         "n_blocks": n_blocks,
         "subjects": subjects,
         "excluded_subjects": excluded_subjects,
+        "excluded_students": parsed_excluded_students,
+        "f4_repeaters_count": f4_cnt,
         "ranks_shifted": ranks_shifted,
         "has_preference_ranks": has_preference_ranks,
         "has_external_electives": reduced_cnt > 0 or extra_cnt > 0,

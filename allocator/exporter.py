@@ -243,6 +243,24 @@ def _build_summary_rows(
                 f"{scenario['total_seats']} total in-school elective seats required",
             ]
         )
+    if scenario.get("f4_repeaters_count"):
+        r_f4 = int(scenario["f4_repeaters_count"])
+        rows.append(
+            [
+                "F4 Repeaters / Priority Entrants",
+                r_f4,
+                f"Placed at top priority ranks 1..{r_f4} across every subject ahead of all F3 students",
+            ]
+        )
+    excl_students = scenario.get("excluded_students") or []
+    if excl_students:
+        rows.append(
+            [
+                "Excluded_Students (0 Seats)",
+                len(excl_students),
+                "F3 repeaters / leaving students excluded from allocation (0 seats occupied)",
+            ]
+        )
 
     rows.extend(
         [
@@ -373,7 +391,43 @@ def _build_summary_rows(
                 ]
             )
 
+    if excl_students:
+        rows.append([])
+        bold_rows.add(len(rows) + 1)
+        rows.append([f"Excluded_Students (Informational — 0 Seats Occupied, {len(excl_students)} student(s))"])
+        header_rows.add(len(rows) + 1)
+        rows.append(["Class", "#", "ID", "Name", "姓名", "Reason", "Seats_Occupied"])
+        for ex in excl_students:
+            rows.append(
+                [
+                    ex.get("class", ""),
+                    ex.get("num", ""),
+                    ex.get("id", ex.get("id_str", "")),
+                    ex.get("name", ""),
+                    ex.get("chi_name", ""),
+                    ex.get("reason", "Excluded"),
+                    0,
+                ]
+            )
+
     return rows, header_rows, bold_rows
+
+
+def _excluded_students_table_rows(excluded_students: list[dict[str, Any]]) -> tuple[list[str], list[list[Any]]]:
+    header = ["Class", "#", "ID", "Name", "姓名", "Reason", "Seats_Occupied"]
+    rows = [
+        [
+            ex.get("class", ""),
+            ex.get("num", ""),
+            ex.get("id", ex.get("id_str", "")),
+            ex.get("name", ""),
+            ex.get("chi_name", ""),
+            ex.get("reason", "Excluded"),
+            0,
+        ]
+        for ex in excluded_students
+    ]
+    return header, rows
 
 
 def build_xlsx_bytes(
@@ -381,7 +435,7 @@ def build_xlsx_bytes(
     subjects: list[str],
     all_scenarios: list[dict[str, Any]] | None = None,
 ) -> bytes:
-    """Package Summary, per-class sheets, All Students, and per-block Rosters into .xlsx bytes."""
+    """Package Summary, per-class sheets, All Students, per-block Rosters, and optional Excluded_Students into .xlsx bytes."""
     used_names: set[str] = set()
     sheets: list[tuple[str, str]] = []
 
@@ -404,6 +458,11 @@ def build_xlsx_bytes(
     for bn in scenario["block_names"]:
         blk_rows = [ros_header] + [r for r in ros_body if r[0] == bn]
         sheets.append((sanitize_sheet_name(f"{bn} Rosters", used_names), build_worksheet_xml(blk_rows, {1})))
+
+    excl_students = scenario.get("excluded_students") or []
+    if excl_students:
+        ex_h, ex_rows = _excluded_students_table_rows(excl_students)
+        sheets.append((sanitize_sheet_name("Excluded_Students", used_names), build_worksheet_xml([ex_h] + ex_rows, {1})))
 
     return _package_xlsx_sheets(sheets)
 
@@ -592,6 +651,10 @@ def build_csv_zip_bytes(
         zf.writestr(f"{slug}_students.csv", build_students_csv_bytes(scenario, subjects))
         zf.writestr(f"{slug}_rosters.csv", build_rosters_csv_bytes(scenario))
         zf.writestr("comparison_summary.csv", build_comparison_csv_bytes(all_scenarios))
+        excl_students = scenario.get("excluded_students") or []
+        if excl_students:
+            ex_h, ex_rows = _excluded_students_table_rows(excl_students)
+            zf.writestr("excluded_students.csv", _rows_to_csv_bytes(ex_h, ex_rows))
     return out.getvalue()
 
 
@@ -888,12 +951,23 @@ def _build_stage2_summary_rows(result: dict[str, Any]) -> tuple[list[list[Any]],
         for ch in result["swap_chains"]:
             rows.append([ch["chain_id"], ch["kind"], ch["length"], ch["description"]])
 
+    excl_students = result.get("excluded_students") or []
+    if excl_students:
+        rows.append([])
+        bold_rows.add(len(rows) + 1)
+        rows.append([f"Excluded_Students (Informational — 0 Seats Occupied, {len(excl_students)} student(s))"])
+        ex_h, ex_rows = _excluded_students_table_rows(excl_students)
+        header_rows.add(len(rows) + 1)
+        rows.append(ex_h)
+        rows.extend(ex_rows)
+
     return rows, header_rows, bold_rows
 
 
 def build_stage2_xlsx_bytes(result: dict[str, Any]) -> bytes:
     """Build Stage 2 multi-sheet .xlsx workbook:
-    Appeal_Summary, Appeal_Audit, Timetable_Changes, All_Students_Final, per-class sheets, Block_Rosters_Final.
+    Appeal_Summary, Appeal_Audit, Timetable_Changes, All_Students_Final, per-class sheets, Block_Rosters_Final,
+    and optional Excluded_Students.
     """
     used_names: set[str] = set()
     sheets: list[tuple[str, str]] = []
@@ -920,6 +994,11 @@ def build_stage2_xlsx_bytes(result: dict[str, Any]) -> bytes:
 
     ros_h, ros_rows = _stage2_rosters_table_rows(result)
     sheets.append((sanitize_sheet_name("Block_Rosters_Final", used_names), build_worksheet_xml([ros_h] + ros_rows, {1})))
+
+    excl_students = result.get("excluded_students") or []
+    if excl_students:
+        ex_h, ex_rows = _excluded_students_table_rows(excl_students)
+        sheets.append((sanitize_sheet_name("Excluded_Students", used_names), build_worksheet_xml([ex_h] + ex_rows, {1})))
 
     return _package_xlsx_sheets(sheets)
 
@@ -958,4 +1037,8 @@ def build_stage2_csv_zip_bytes(result: dict[str, Any]) -> bytes:
         zf.writestr("class_enrollment.csv", build_stage2_enrollment_csv_bytes(result))
         zf.writestr("all_students_final.csv", build_stage2_students_csv_bytes(result))
         zf.writestr("block_rosters_final.csv", build_stage2_rosters_csv_bytes(result))
+        excl_students = result.get("excluded_students") or []
+        if excl_students:
+            ex_h, ex_rows = _excluded_students_table_rows(excl_students)
+            zf.writestr("excluded_students.csv", _rows_to_csv_bytes(ex_h, ex_rows))
     return out.getvalue()

@@ -21,6 +21,7 @@ from allocator.exporter import (
 from allocator.parsers import (
     parse_allocation_order,
     parse_appeals,
+    parse_f4_repeaters,
     parse_round1_result,
     parse_student_choices,
     suggest_subject_config,
@@ -225,9 +226,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--order", help="Optional per-subject student allocation order file (.numbers, .xlsx, .csv)")
     parser.add_argument(
         "--order-format",
-        choices=["auto", "matrix", "ordered_lists"],
+        choices=["auto", "master_marksheet", "matrix", "ordered_lists"],
         default="auto",
-        help="Allocation order file format (default: auto)",
+        help="Allocation order file format (default: auto; supports master_marksheet, matrix, ordered_lists)",
+    )
+    parser.add_argument(
+        "--exclude-missing-order",
+        action="store_true",
+        help="Automatically exclude F3 students present in choices but absent from the Master Marksheet / Order file",
+    )
+    parser.add_argument(
+        "--exclude-id",
+        action="append",
+        default=[],
+        help="Exclude specific student ID(s) (F3 repeaters / leaving), repeatable or comma-separated",
+    )
+    parser.add_argument(
+        "--f4-repeaters",
+        help="Optional F4 Repeaters / Priority Entrants file (.numbers, .xlsx, .csv) placed at top ranks 1..R",
     )
     parser.add_argument(
         "--order-type",
@@ -333,6 +349,31 @@ def main(argv: list[str] | None = None) -> int:
             f"{order_data['total_matched_students']}/{parsed['total_students']} students matched."
         )
 
+    excluded_ids: list[str] = []
+    excluded_reasons: dict[str, str] = {}
+    for raw_spec in args.exclude_id:
+        for tok in str(raw_spec).split(","):
+            t = tok.strip()
+            if t and t not in excluded_ids:
+                excluded_ids.append(t)
+                excluded_reasons[t] = "Excluded via CLI"
+    if args.exclude_missing_order and order_data and order_data.get("missing_from_order_ids"):
+        for cand in order_data.get("excluded_candidates") or []:
+            cid = cand["id_str"]
+            if cid not in excluded_ids:
+                excluded_ids.append(cid)
+                excluded_reasons[cid] = cand.get("reason") or "Absent from Marksheet / Order"
+
+    f4_repeaters: list[dict[str, Any]] = []
+    if args.f4_repeaters:
+        f4_path = Path(args.f4_repeaters)
+        if not f4_path.is_file():
+            print(f"Error: F4 repeaters file not found: {f4_path}", file=sys.stderr)
+            return 1
+        parsed_f4 = parse_f4_repeaters(f4_path.read_bytes(), f4_path.name, parsed["subjects"])
+        f4_repeaters = parsed_f4["repeaters"]
+        print(f"Loaded {len(f4_repeaters)} F4 repeater(s) / priority entrant(s) (top ranks 1..{len(f4_repeaters)}).")
+
     scoring_target = "linear" if (args.no_option_b and args.scoring == "both") else args.scoring
     config = {
         "block_names": block_names,
@@ -340,6 +381,9 @@ def main(argv: list[str] | None = None) -> int:
         "scoring_target": scoring_target,
         "subjects_config": subj_configs,
         "exhaustive": bool(args.exhaustive),
+        "excluded_ids": excluded_ids,
+        "excluded_reasons": excluded_reasons,
+        "f4_repeaters": f4_repeaters,
     }
     res = solve_scenarios(parsed["students"], parsed["subjects"], config, order_data=order_data)
 

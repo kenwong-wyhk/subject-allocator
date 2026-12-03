@@ -14,6 +14,7 @@ from pathlib import Path
 import cli
 from allocator.appeals import AppealConflictError, solve_appeals
 from allocator.exporter import (
+    build_stage2_xlsx_bytes,
     build_students_csv_bytes,
     build_xlsx_bytes,
     verify_xlsx_bytes,
@@ -716,6 +717,87 @@ class TestStage2Appeals(unittest.TestCase):
             with zipfile.ZipFile(io.BytesIO(out_zip.read_bytes())) as zf:
                 self.assertIn("appeal_audit.csv", zf.namelist())
                 self.assertIn("timetable_changes.csv", zf.namelist())
+
+    def test_stage2_f4_repeater_top_priority_in_merit_appeals_and_excluded_export(self) -> None:
+        # Stage 1 with 5 active F3 + 1 excluded F3 repeater + 1 F4 repeater (4H).
+        # Then in Stage 2, both F4 repeater (4H) and top F3 student appeal into a contested subject with 1 open seat:
+        # F4 repeater MUST win under merit_priority with 0 appellant envy, and Stage 2 export preserves Excluded_Students & 4H tab!
+        choices_csv = (
+            "Class,#,ID,Name,姓名,Status,Phy,Chem,Bio,Econ,BAFS,Geog\n"
+            "3A,1,9101,F3 Star,甲,Active,1st,2nd,3rd,4th,5th,6th\n"
+            "3A,2,9102,F3 Two,乙,Active,1st,2nd,3rd,4th,5th,6th\n"
+            "3A,3,9103,F3 Three,丙,Active,4th,5th,6th,1st,2nd,3rd\n"
+            "3A,4,9104,F3 Four,丁,Active,4th,5th,6th,1st,2nd,3rd\n"
+            "3A,5,9105,F3 Five,戊,Active,2nd,3rd,1st,5th,4th,6th\n"
+            "3A,6,9106,F3 Out,己,F3 Repeater,1st,2nd,3rd,4th,5th,6th\n"
+            "4H,1,7201,F4 Repeater,重讀,F4 Repeater,4th,5th,6th,1st,2nd,3rd\n"
+        ).encode("utf-8")
+        cohort = parse_student_choices(choices_csv, "s2_rep.csv")
+        marks_csv = (
+            "ID,Overall,Phy,Chem,Bio,Econ,BAFS,Geog\n"
+            "9101,99,99,99,99,99,99,99\n"
+            "9102,85,85,85,85,85,85,85\n"
+            "9103,80,80,80,80,80,80,80\n"
+            "9104,75,75,75,75,75,75,75\n"
+            "9105,70,70,70,70,70,70,70\n"
+        ).encode("utf-8")
+        order = parse_allocation_order(
+            marks_csv, "m.csv", cohort["students"], cohort["subjects"], format_hint="matrix", value_type="mark"
+        )
+        cfg = {
+            "block_names": ["X1", "X2", "X3"],
+            "allocation_mode": "strict_merit",
+            "subjects_config": [
+                {"subject": s, "min_classes": 1, "max_classes": 1, "max_class_size": 4, "block_rule": "spread", "allowed_blocks": [0, 1, 2]}
+                for s in cohort["subjects"]
+            ],
+        }
+        r1 = solve_scenarios(cohort["students"], cohort["subjects"], cfg, order_data=order)
+        sc = r1["scenarios"][0]
+        bl = baseline_from_stage1_scenario(sc, order_data=r1["effective_order"], cohort_data=cohort)
+
+        self.assertEqual(bl["total_students"], 6)
+        self.assertEqual(bl["f4_repeaters_count"], 1)
+        self.assertEqual([e["id_str"] for e in bl["excluded_students"]], ["9106"])
+
+        # Find a subject held by neither 7201 (F4) nor 9103 (F3) or pick Phy:
+        # 7201 holds Econ/BAFS/Geog; 9103 holds Econ/BAFS/Geog; Phy has 3 enrolled (9101,9102,9105) and cap=4 -> 1 open seat!
+        st_f4 = next(st for st in bl["students"] if st["id_str"] == "7201")
+        st_f3 = next(st for st in bl["students"] if st["id_str"] == "9103")
+        f4_held = [a["subject"] for a in st_f4["round1_assignments"] if not a["is_external"]]
+        f3_held = [a["subject"] for a in st_f3["round1_assignments"] if not a["is_external"]]
+        self.assertNotIn("Phy", f4_held)
+        self.assertNotIn("Phy", f3_held)
+
+        # Ensure Phy has exactly 1 open seat by setting its cap = current_enrolled + 1,
+        # and have both 7201 (F4) and 9103 (F3) drop the subject currently in Phy's block so both appeals are block-feasible!
+        phy_bc = next(bc for bc in bl["block_classes"] if bc["subject"] == "Phy")
+        phy_blk = phy_bc["block"]
+        caps_ov = {f"{phy_blk}::Phy": phy_bc["enrolled"] + 1}
+        f4_drop = next(a["subject"] for a in st_f4["round1_assignments"] if a["block"] == phy_blk)
+        f3_drop = next(a["subject"] for a in st_f3["round1_assignments"] if a["block"] == phy_blk)
+
+        appeals = [
+            {"student_id": "9103", "drop_subject": f3_drop, "add_subject": "Phy", "note": "F3 appeal"},
+            {"student_id": "7201", "drop_subject": f4_drop, "add_subject": "Phy", "note": "F4 repeater appeal"},
+        ]
+        res2 = solve_appeals(
+            bl,
+            appeals,
+            block_swap_mode="allow_block_swaps",
+            appeal_priority_mode="merit_priority",
+            class_caps_override=caps_ov,
+        )
+        self.assertEqual(res2["summary"]["appellant_envy_count"], 0)
+        by_sid = {item["student_id"]: item for item in res2["appeal_audit"]}
+        self.assertTrue(by_sid["7201"]["granted"])
+        self.assertFalse(by_sid["9103"]["granted"])
+        self.assertEqual(by_sid["7201"]["add_merit_rank"], 1)
+
+        s2_xlsx = build_stage2_xlsx_bytes(res2)
+        s2_sheets = [n for n, _ in verify_xlsx_bytes(s2_xlsx)]
+        self.assertIn("4H", s2_sheets)
+        self.assertIn("Excluded_Students", s2_sheets)
 
 
 if __name__ == "__main__":

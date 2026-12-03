@@ -55,6 +55,9 @@ class TestHttpServer(unittest.TestCase):
         self.assertIn(b"btnProceedStage2", body)
         self.assertIn(b"btnS2LoadSample", body)
         self.assertIn(b"s2KpiRow", body)
+        self.assertIn(b"master_marksheet", body)
+        self.assertIn(b"repeatersDisclosure", body)
+        self.assertIn(b"btnAddF4Repeater", body)
 
         status, css, ctype = self._get("/css/app.css")
         self.assertEqual(status, 200)
@@ -313,6 +316,78 @@ class TestHttpServer(unittest.TestCase):
                 self.assertTrue(len(err_json["conflicts"]) >= 1)
             finally:
                 http_err.exception.close()
+
+    def test_master_marksheet_and_repeaters_http_api(self) -> None:
+        from tests.test_repeaters_marksheet import (
+            _build_synthetic_google_form_csv,
+            _build_synthetic_master_marksheet_xlsx,
+        )
+
+        # 1. /api/parse with Google Form CSV
+        status, body, _ = self._post_json(
+            "/api/parse",
+            {
+                "filename": "google_form.csv",
+                "content_base64": base64.b64encode(_build_synthetic_google_form_csv()).decode("ascii"),
+            },
+        )
+        self.assertEqual(status, 200)
+        cohort = json.loads(body)
+        self.assertEqual(cohort["total_students"], 7)
+
+        # 2. /api/parse-order with Master Marksheet .xlsx (auto-detected)
+        status, body, _ = self._post_json(
+            "/api/parse-order",
+            {
+                "filename": "F3_Master_Marksheet.xlsx",
+                "content_base64": base64.b64encode(_build_synthetic_master_marksheet_xlsx()).decode("ascii"),
+                "students": cohort["students"],
+                "subjects": cohort["subjects"],
+                "format_hint": "auto",
+            },
+        )
+        self.assertEqual(status, 200)
+        order = json.loads(body)
+        self.assertEqual(order["detected_format"], "master_marksheet")
+        self.assertEqual(order["missing_from_order_ids"], ["90007"])
+        self.assertGreaterEqual(len(order["formula_rules"]), 9)
+
+        # 3. /api/parse-repeaters
+        f4_text = (
+            "Class,#,ID,Name,Phy,Chem,Bio,Econ,BAFS,Geog,Hist,C.Hist,ICT\n"
+            "4K,1,7801,API F4 Repeater,1st,2nd,3rd,4th,5th,6th,7th,8th,9th\n"
+        )
+        status, body, _ = self._post_json(
+            "/api/parse-repeaters",
+            {"filename": "f4.csv", "text": f4_text, "subjects": cohort["subjects"]},
+        )
+        self.assertEqual(status, 200)
+        rep_res = json.loads(body)
+        self.assertEqual(rep_res["count"], 1)
+
+        # 4. /api/solve excluding 90007 and adding F4 repeater 7801
+        cfg = {
+            "block_names": ["X1", "X2", "X3"],
+            "allocation_mode": "strict_merit",
+            "subjects_config": [
+                {"subject": s, "min_classes": 1, "max_classes": 1, "max_class_size": 4, "block_rule": "spread", "allowed_blocks": [0, 1, 2]}
+                for s in cohort["subjects"]
+            ],
+            "excluded_ids": order["missing_from_order_ids"],
+            "f4_repeaters": rep_res["repeaters"],
+        }
+        status, body, _ = self._post_json(
+            "/api/solve",
+            {"students": cohort["students"], "subjects": cohort["subjects"], "config": cfg, "order": order},
+        )
+        self.assertEqual(status, 200)
+        solved = json.loads(body)
+        sc = solved["scenarios"][0]
+        self.assertEqual(sc["n_students"], 7)  # 6 active F3 + 1 F4
+        self.assertEqual(sc["f4_repeaters_count"], 1)
+        self.assertEqual([e["id_str"] for e in sc["excluded_students"]], ["90007"])
+        self.assertEqual(sc["justified_envy_count"], 0)
+        self.assertEqual(solved["effective_order"]["order_ranks"]["7801"]["Phy"], 1)
 
 
 if __name__ == "__main__":
