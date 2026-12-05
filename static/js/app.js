@@ -37,6 +37,14 @@ const state = {
     setupCollapsed: false,
     solving: false,
   },
+  portal: {
+    target: "simulator", // "simulator" | "firebase"
+    localConfig: null,   // Loaded from /api/portal/config
+    firebaseAuth: null,  // { app, auth, authMod }
+    teacherUser: null,   // Firebase User object when signed in
+    status: null,        // Latest fetch_submission_status payload
+    loadedOnce: false,
+  },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -107,7 +115,7 @@ function syncUrlState() {
 function readInitialUrlState() {
   const params = new URLSearchParams(window.location.search);
   const stg = params.get("stage");
-  if (stg === "appeals" || stg === "initial") {
+  if (stg === "appeals" || stg === "initial" || stg === "portal") {
     state.activeStage = stg;
   }
   const tab = params.get("tab");
@@ -127,7 +135,16 @@ function readInitialUrlState() {
 function updateHeaderStatus() {
   const badge = $("cohortStatusBadge");
   const topSampleBtn = $("btnLoadSampleTop");
-  if (state.activeStage === "appeals") {
+  if (state.activeStage === "portal") {
+    const modeLabel = state.portal.target === "firebase" ? "Live Firebase" : "Local simulator";
+    const st = state.portal.status;
+    if (st && st.total_roster > 0) {
+      badge.textContent = `Portal (${modeLabel}): ${st.submitted_count}/${st.total_roster} submitted`;
+    } else {
+      badge.textContent = `Portal: ${modeLabel}`;
+    }
+    topSampleBtn.textContent = "Load sample cohort";
+  } else if (state.activeStage === "appeals") {
     const b = state.stage2.baseline;
     if (b) {
       badge.textContent = `Stage 2: ${b.total_students} students · ${state.stage2.appeals.length} appeal${state.stage2.appeals.length === 1 ? "" : "s"}`;
@@ -151,11 +168,20 @@ function updateHeaderStatus() {
 }
 
 function setActiveStage(stageName, shouldSync = true) {
-  state.activeStage = stageName === "appeals" ? "appeals" : "initial";
+  state.activeStage =
+    stageName === "appeals" ? "appeals" : stageName === "portal" ? "portal" : "initial";
   $("stage1Workspace").hidden = state.activeStage !== "initial";
   $("stage2Workspace").hidden = state.activeStage !== "appeals";
+  $("portalWorkspace").hidden = state.activeStage !== "portal";
   $("btnStage1").setAttribute("aria-pressed", String(state.activeStage === "initial"));
   $("btnStage2").setAttribute("aria-pressed", String(state.activeStage === "appeals"));
+  $("btnStagePortal").setAttribute("aria-pressed", String(state.activeStage === "portal"));
+  if (state.activeStage === "portal") {
+    refreshPortalBridgeUI();
+    if (!state.portal.loadedOnce) {
+      loadPortalLocalConfig();
+    }
+  }
   updateHeaderStatus();
   if (shouldSync) syncUrlState();
 }
@@ -355,6 +381,10 @@ function applyCohort(cohortData) {
   renderSubjectsConfigTable();
   updateScoringTargetLabels();
   updateCapacitySummary();
+  if ($("portalSubjectsInput")) {
+    $("portalSubjectsInput").value = (cohortData.subjects || []).join(", ");
+    refreshPortalBridgeUI();
+  }
 }
 
 function buildSuggestedSubjectsConfig(cohortData, nBlocks, defaultCap) {
@@ -2904,11 +2934,640 @@ function triggerStage2ExportDownload(endpoint, extraParams = {}) {
   window.location.href = `${endpoint}?${qs.toString()}`;
 }
 
+// ---------------------------------------------------------------------------
+// Student Portal · Firebase Sync (Option A: Zero Exam Marks Online)
+// ---------------------------------------------------------------------------
+
+const PORTAL_FB_SDK_VERSION = "10.14.1";
+
+function showPortalFeedback(title, message, linksHtml = "") {
+  $("portalFeedbackTitle").textContent = title;
+  $("portalFeedbackMessage").textContent = message;
+  $("portalFeedbackLinks").innerHTML = linksHtml;
+  $("portalFeedbackBox").hidden = false;
+}
+
+function clearPortalFeedback() {
+  $("portalFeedbackBox").hidden = true;
+}
+
+function setPortalTarget(target) {
+  state.portal.target = target === "firebase" ? "firebase" : "simulator";
+  const isFb = state.portal.target === "firebase";
+  $("btnPortalTargetSim").setAttribute("aria-pressed", String(!isFb));
+  $("btnPortalTargetFirebase").setAttribute("aria-pressed", String(isFb));
+  $("portalSimTools").hidden = isFb;
+  const pid =
+    state.portal.localConfig &&
+    state.portal.localConfig.firebaseConfig &&
+    state.portal.localConfig.firebaseConfig.projectId;
+  $("portalTargetSummary").textContent = isFb
+    ? `Active target: Live Cloud Firestore (${pid || "no projectId configured yet"}).`
+    : "Active target: Local simulator (in-memory offline preview at /student).";
+  updateHeaderStatus();
+}
+
+function splitCsvList(str) {
+  return String(str || "")
+    .split(/[,;\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function isoToDatetimeLocal(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function datetimeLocalToIso(val) {
+  const txt = String(val || "").trim();
+  if (!txt) return null;
+  const d = new Date(txt);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+function collectPortalSettingsFromForm() {
+  const subjFromForm = splitCsvList($("portalSubjectsInput").value);
+  const offered =
+    subjFromForm.length > 0
+      ? subjFromForm
+      : state.cohort && Array.isArray(state.cohort.subjects)
+        ? [...state.cohort.subjects]
+        : [];
+  return {
+    schoolYear: $("portalYearInput").value.trim() || "2026-2027",
+    offeredSubjects: offered,
+    external3rdOptions: splitCsvList($("portalExt3Input").value),
+    external4thOptions: splitCsvList($("portalExt4Input").value),
+    askMathModule: Boolean($("portalAskMathCheck").checked),
+    stage: $("portalStageSelect").value || "closed",
+    stage1Deadline: datetimeLocalToIso($("portalS1DeadlineInput").value),
+    stage2Deadline: datetimeLocalToIso($("portalS2DeadlineInput").value),
+    announcement: $("portalAnnouncementInput").value.trim(),
+  };
+}
+
+function applyPortalConfigToForm(cfg) {
+  if (!cfg) return;
+  state.portal.localConfig = cfg;
+  const fb = cfg.firebaseConfig || {};
+  if (Object.keys(fb).length > 0) {
+    $("portalConfigInput").value = JSON.stringify(fb, null, 2);
+  }
+  if (cfg.schoolDomain) {
+    $("portalDomainInput").value = cfg.schoolDomain;
+  }
+  if (Array.isArray(cfg.adminEmails) && cfg.adminEmails.length > 0) {
+    $("portalAdminsInput").value = cfg.adminEmails.join(", ");
+  }
+
+  const ps = cfg.portalSettings || {};
+  if (ps.schoolYear) $("portalYearInput").value = ps.schoolYear;
+  if (ps.stage) $("portalStageSelect").value = ps.stage;
+  if (Array.isArray(ps.offeredSubjects) && ps.offeredSubjects.length > 0) {
+    $("portalSubjectsInput").value = ps.offeredSubjects.join(", ");
+  }
+  if (Array.isArray(ps.external3rdOptions)) {
+    $("portalExt3Input").value = ps.external3rdOptions.join(", ");
+  }
+  if (Array.isArray(ps.external4thOptions)) {
+    $("portalExt4Input").value = ps.external4thOptions.join(", ");
+  }
+  $("portalAskMathCheck").checked = ps.askMathModule !== false;
+  $("portalS1DeadlineInput").value = isoToDatetimeLocal(ps.stage1Deadline);
+  $("portalS2DeadlineInput").value = isoToDatetimeLocal(ps.stage2Deadline);
+  $("portalAnnouncementInput").value = ps.announcement || "";
+
+  const tags = [];
+  if (fb.projectId) {
+    tags.push(`<span class="tag tag--accent">Project: ${escapeHtml(fb.projectId)}</span>`);
+    const liveUrl = cfg.hostingUrl || `https://${fb.projectId}.web.app`;
+    $("linkOpenLivePortal").href = liveUrl;
+    $("linkOpenLivePortal").hidden = false;
+  } else {
+    tags.push(`<span class="tag">No Firebase project saved</span>`);
+    $("linkOpenLivePortal").hidden = true;
+  }
+  if (cfg.hasConfigFile) tags.push(`<span class="tag tag--success">.portal_config.json saved</span>`);
+  if (cfg.hasHostingConfigJs) tags.push(`<span class="tag tag--success">firebase-config.js ready</span>`);
+  $("portalConfigMeta").innerHTML = tags.join("");
+
+  const domain = cfg.schoolDomain || "wahyan.edu.hk";
+  $("btnPortalTeacherSignIn").textContent = `Sign in with Google (@${domain})`;
+  setPortalTarget(state.portal.target);
+}
+
+async function loadPortalLocalConfig() {
+  try {
+    const cfg = await apiJson("/api/portal/config");
+    state.portal.loadedOnce = true;
+    applyPortalConfigToForm(cfg);
+    if (state.portal.target === "simulator") {
+      await handlePortalRefreshStatus(true);
+    }
+  } catch (err) {
+    showAlert("Could not load portal config", err.message);
+  }
+}
+
+async function handlePortalSaveConfig() {
+  clearAlert();
+  clearPortalFeedback();
+  try {
+    const rawText = $("portalConfigInput").value.trim();
+    const payload = {
+      firebaseConfig: rawText,
+      schoolDomain: $("portalDomainInput").value.trim() || "wahyan.edu.hk",
+      adminEmails: splitCsvList($("portalAdminsInput").value),
+      portalSettings: collectPortalSettingsFromForm(),
+      writeHostingConfig: Boolean($("portalWriteHostingCheck").checked),
+    };
+    const saved = await apiJson("/api/portal/config", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    state.portal.firebaseAuth = null; // Re-initialize SDK if project changed
+    applyPortalConfigToForm(saved);
+    showPortalFeedback(
+      "Local configuration saved",
+      `Saved to gitignored .portal_config.json${saved.hasHostingConfigJs ? " and firebase/public/firebase-config.js" : ""}. Ready for teacher Google Sign-In or deployment.`
+    );
+  } catch (err) {
+    showAlert("Invalid Firebase config", err.message);
+  }
+}
+
+async function ensureTeacherFirebaseAuth() {
+  const cfg = state.portal.localConfig && state.portal.localConfig.firebaseConfig;
+  if (!cfg || !cfg.apiKey || !cfg.projectId) {
+    throw new Error("Paste and save a valid firebaseConfig (with apiKey and projectId) before signing in.");
+  }
+  if (state.portal.firebaseAuth) return state.portal.firebaseAuth;
+  const base = `https://www.gstatic.com/firebasejs/${PORTAL_FB_SDK_VERSION}`;
+  const [appMod, authMod] = await Promise.all([
+    import(`${base}/firebase-app.js`),
+    import(`${base}/firebase-auth.js`),
+  ]);
+  const appName = `teacher-${cfg.projectId}`;
+  const existing = appMod.getApps().find((a) => a.name === appName);
+  const app = existing || appMod.initializeApp(cfg, appName);
+  const auth = authMod.getAuth(app);
+  state.portal.firebaseAuth = { app, auth, authMod };
+  authMod.onAuthStateChanged(auth, (user) => {
+    state.portal.teacherUser = user;
+    renderPortalAuthMeta();
+  });
+  return state.portal.firebaseAuth;
+}
+
+function renderPortalAuthMeta() {
+  const u = state.portal.teacherUser;
+  if (u) {
+    $("portalAuthMeta").innerHTML =
+      `<span class="tag tag--success">Signed in: ${escapeHtml(u.email || u.displayName || "Teacher")}</span>` +
+      `<span class="tag">Fresh ID token ready</span>`;
+    $("btnPortalTeacherSignOut").hidden = false;
+  } else {
+    $("portalAuthMeta").innerHTML = `<span class="tag">Not signed in to Firebase</span>`;
+    $("btnPortalTeacherSignOut").hidden = true;
+  }
+}
+
+async function handlePortalTeacherSignIn() {
+  clearAlert();
+  try {
+    const { auth, authMod } = await ensureTeacherFirebaseAuth();
+    const domain = $("portalDomainInput").value.trim() || "wahyan.edu.hk";
+    const provider = new authMod.GoogleAuthProvider();
+    provider.setCustomParameters({ hd: domain, prompt: "select_account" });
+    const cred = await authMod.signInWithPopup(auth, provider);
+    state.portal.teacherUser = cred.user;
+    renderPortalAuthMeta();
+    setPortalTarget("firebase");
+    showPortalFeedback(
+      "Teacher signed in",
+      `Authenticated as ${cred.user.email}. Switched active target to Live Firebase.`
+    );
+  } catch (err) {
+    if (err && err.code === "auth/popup-closed-by-user") return;
+    showAlert("Teacher sign-in failed", err.message || String(err));
+  }
+}
+
+async function handlePortalTeacherSignOut() {
+  if (state.portal.firebaseAuth) {
+    await state.portal.firebaseAuth.authMod.signOut(state.portal.firebaseAuth.auth);
+  }
+  state.portal.teacherUser = null;
+  renderPortalAuthMeta();
+}
+
+async function getPortalRequestAuth() {
+  if (state.portal.target !== "firebase") {
+    return { target: "simulator", headers: {} };
+  }
+  const manual = $("portalManualTokenInput").value.trim();
+  let token = manual;
+  if (!token && state.portal.teacherUser) {
+    token = await state.portal.teacherUser.getIdToken(false);
+  }
+  if (!token) {
+    throw new Error("Sign in with Google (@wahyan.edu.hk) or switch target to Local simulator.");
+  }
+  const fb = (state.portal.localConfig && state.portal.localConfig.firebaseConfig) || {};
+  if (!fb.projectId) {
+    throw new Error("Save your firebaseConfig (with projectId) first.");
+  }
+  return {
+    target: "firebase",
+    project_id: fb.projectId,
+    headers: { Authorization: `Bearer ${token}` },
+  };
+}
+
+async function portalApiPost(endpoint, body = {}) {
+  const authInfo = await getPortalRequestAuth();
+  const payload = {
+    ...body,
+    target: authInfo.target,
+    ...(authInfo.project_id ? { project_id: authInfo.project_id } : {}),
+  };
+  return apiJson(endpoint, {
+    method: "POST",
+    headers: authInfo.headers,
+    body: JSON.stringify(payload),
+  });
+}
+
+function renderPortalStatus(data) {
+  state.portal.status = data;
+  updateHeaderStatus();
+
+  const stageNames = {
+    closed: "Closed",
+    stage1_open: "Stage 1 Open",
+    round1_published: "Round 1 Published",
+    stage2_open: "Stage 2 Open",
+    final_published: "Final Published",
+  };
+
+  if (data.config && data.config.stage) {
+    $("portalStageSelect").value = data.config.stage;
+  }
+
+  $("portalKpiRow").innerHTML = `
+    <div class="kpi-item">
+      <span class="kpi-label">Active stage</span>
+      <span class="kpi-value">${escapeHtml(stageNames[data.stage] || data.stage || "Closed")}</span>
+    </div>
+    <div class="kpi-item">
+      <span class="kpi-label">Portal roster</span>
+      <span class="kpi-value num">${data.total_roster}</span>
+    </div>
+    <div class="kpi-item">
+      <span class="kpi-label">Stage 1 submitted</span>
+      <span class="kpi-value num">${data.submitted_count} (${data.submitted_pct}%)</span>
+    </div>
+    <div class="kpi-item">
+      <span class="kpi-label">Pending</span>
+      <span class="kpi-value num">${data.pending_count}</span>
+    </div>
+    <div class="kpi-item">
+      <span class="kpi-label">Stage 2 appeals</span>
+      <span class="kpi-value num">${data.appeals_count || 0}</span>
+    </div>
+  `;
+
+  const classBody = $("portalClassProgressBody");
+  if (!data.by_class || data.by_class.length === 0) {
+    classBody.innerHTML = `<tr><td colspan="4" class="muted-cell">No student roster pushed yet.</td></tr>`;
+  } else {
+    classBody.innerHTML = data.by_class
+      .map(
+        (row) => `
+        <tr>
+          <td><strong>${escapeHtml(row.class)}</strong></td>
+          <td class="num">${row.submitted} / ${row.total}</td>
+          <td class="num">${row.pending}</td>
+          <td>
+            <div class="portal-bar-cell">
+              <div class="portal-bar" aria-hidden="true">
+                <div class="portal-bar__fill" style="width:${Math.max(0, Math.min(100, row.pct))}%"></div>
+              </div>
+              <span class="num">${row.pct}%</span>
+            </div>
+          </td>
+        </tr>`
+      )
+      .join("");
+  }
+
+  const missing = data.missing_students || [];
+  $("btnPortalCopyMissingEmails").disabled = missing.length === 0;
+  const missBody = $("portalMissingBody");
+  if (missing.length === 0) {
+    missBody.innerHTML =
+      data.total_roster > 0
+        ? `<tr><td colspan="5" class="muted-cell">All ${data.total_roster} students have submitted!</td></tr>`
+        : `<tr><td colspan="5" class="muted-cell">No roster pushed yet.</td></tr>`;
+  } else {
+    missBody.innerHTML = missing
+      .map(
+        (m) => `
+        <tr>
+          <td>${escapeHtml(m.class)}</td>
+          <td class="num">${escapeHtml(m.num)}</td>
+          <td class="num">${escapeHtml(m.studentId)}</td>
+          <td>${escapeHtml(m.name)}${m.chiName ? ` (${escapeHtml(m.chiName)})` : ""}</td>
+          <td class="s2-slots-mono">${escapeHtml(m.email)}</td>
+        </tr>`
+      )
+      .join("");
+  }
+}
+
+function refreshPortalBridgeUI() {
+  if (state.cohort && !$("portalSubjectsInput").value.trim()) {
+    $("portalSubjectsInput").value = (state.cohort.subjects || []).join(", ");
+  }
+
+  const sel = $("portalScenarioSelect");
+  const scenarios = (state.results && state.results.scenarios) || [];
+  if (scenarios.length === 0) {
+    sel.innerHTML = `<option value="">No solved Stage 1 scenario yet</option>`;
+    sel.disabled = true;
+    $("btnPortalPublishRound1").disabled = true;
+  } else {
+    sel.innerHTML = scenarios
+      .map((s) => `<option value="${escapeHtml(s.slug)}">${escapeHtml(s.label)}</option>`)
+      .join("");
+    sel.disabled = false;
+    sel.value = state.activeScenarioSlug || scenarios[0].slug;
+    $("btnPortalPublishRound1").disabled = false;
+  }
+
+  const hasBaseline = Boolean(state.stage2.baseline);
+  $("btnPortalPullStage2").disabled = !hasBaseline;
+  $("bridgeS2PullMeta").textContent = hasBaseline
+    ? `Baseline ready: ${state.stage2.baseline.total_students} students (${state.stage2.baseline.scenario_label || state.stage2.baseline.filename}).`
+    : "Carry a Stage 1 scenario or load Round 1 Excel in Stage 2 first.";
+
+  const hasS2Res = Boolean(state.stage2.results);
+  $("btnPortalPublishFinal").disabled = !hasS2Res;
+  $("bridgeS2PubMeta").textContent = hasS2Res
+    ? `Final solution ready: ${state.stage2.results.summary.granted_appeals}/${state.stage2.results.summary.total_appeals} appeal(s) granted.`
+    : "Run Stage 2 appeal optimization before publishing final results.";
+}
+
+async function handlePortalRefreshStatus(silent = false) {
+  if (!silent) clearAlert();
+  try {
+    const data = await portalApiPost("/api/portal/status", {
+      auto_seed_sample: false,
+    });
+    renderPortalStatus(data);
+  } catch (err) {
+    if (!silent) showAlert("Could not fetch portal progress", err.message);
+  }
+}
+
+async function handlePortalPushConfigOnly() {
+  clearAlert();
+  clearPortalFeedback();
+  try {
+    const settings = collectPortalSettingsFromForm();
+    const admins = splitCsvList($("portalAdminsInput").value);
+    const res = await portalApiPost("/api/portal/push-config", {
+      config: settings,
+      admin_emails: admins,
+    });
+    showPortalFeedback(
+      "Portal configuration updated",
+      `Stage set to "${res.config.stage}" with ${(res.config.offeredSubjects || []).length} offered subject(s). Zero marks transmitted.`
+    );
+    await handlePortalRefreshStatus(true);
+  } catch (err) {
+    showAlert("Could not update portal config", err.message);
+  }
+}
+
+async function handlePortalPushRosterAndConfig() {
+  clearAlert();
+  clearPortalFeedback();
+  if (!state.cohort) {
+    showAlert("No cohort loaded", "Load a student cohort in Stage 1 (or click Load sample cohort) before pushing the roster.");
+    return;
+  }
+  const part = getActiveParticipants();
+  const settings = collectPortalSettingsFromForm();
+  if (settings.offeredSubjects.length === 0) {
+    settings.offeredSubjects = [...(state.cohort.subjects || [])];
+    $("portalSubjectsInput").value = settings.offeredSubjects.join(", ");
+  }
+  try {
+    const res = await portalApiPost("/api/portal/push-roster", {
+      students: part.activeAll,
+      excluded_ids: part.excludedIds,
+      school_domain: $("portalDomainInput").value.trim() || "wahyan.edu.hk",
+      config: settings,
+      admin_emails: splitCsvList($("portalAdminsInput").value),
+    });
+    showPortalFeedback(
+      "Roster & config pushed",
+      `Pushed ${res.pushed_count} stripped student identity record(s) (skipped ${res.skipped_excluded} excluded). Only studentId, class, #, name, chiName, and email were sent.`
+    );
+    await handlePortalRefreshStatus(true);
+  } catch (err) {
+    showAlert("Could not push roster & config", err.message);
+  }
+}
+
+async function handlePortalPullStage1() {
+  clearAlert();
+  clearPortalFeedback();
+  try {
+    const subjList = splitCsvList($("portalSubjectsInput").value);
+    const res = await portalApiPost("/api/portal/pull-stage1", {
+      subjects: subjList.length > 0 ? subjList : null,
+      save_backup: true,
+    });
+    const hadOrder = Boolean(state.order && state.order.active);
+    applyCohort(res.cohort);
+    refreshPortalBridgeUI();
+
+    const dlLink = res.backup_download_url
+      ? `<a class="btn btn--sm" href="${escapeHtml(res.backup_download_url)}">Download backup CSV (${escapeHtml(res.backup_filename)})</a>`
+      : "";
+    const invNote = res.invalid_submissions.length
+      ? ` Skipped ${res.invalid_submissions.length} invalid submission(s).`
+      : "";
+    const ordNote = hadOrder ? " Re-attach your local Master Marksheet in Stage 1 if needed." : "";
+    showPortalFeedback(
+      "Stage 1 submissions loaded into Optimizer",
+      `Pulled ${res.submitted_count}/${res.total_roster} verified student choice submission(s) (${res.missing_count} pending).${invNote}${ordNote}`,
+      `${dlLink} <button id="btnJumpToStage1AfterPull" type="button" class="btn btn--primary btn--sm">Go to Stage 1 Optimizer</button>`
+    );
+    const jumpBtn = $("btnJumpToStage1AfterPull");
+    if (jumpBtn) {
+      jumpBtn.addEventListener("click", () => setActiveStage("initial", true));
+    }
+  } catch (err) {
+    showAlert("Could not pull Stage 1 submissions", err.message);
+  }
+}
+
+async function handlePortalPublishRound1() {
+  clearAlert();
+  clearPortalFeedback();
+  const scenarios = (state.results && state.results.scenarios) || [];
+  const slug = $("portalScenarioSelect").value;
+  const sc = scenarios.find((s) => s.slug === slug) || getActiveScenario();
+  if (!sc) {
+    showAlert("No scenario selected", "Solve Stage 1 first before publishing Round 1 results.");
+    return;
+  }
+  const flip = $("portalFlipRound1Check").checked ? "round1_published" : null;
+  try {
+    const res = await portalApiPost("/api/portal/publish-round1", {
+      scenario: sc,
+      flip_stage: flip,
+    });
+    showPortalFeedback(
+      "Round 1 results published",
+      `Published ${res.published_count} stripped individual timetable(s) from "${res.scenario_label}".${res.stage ? ` Portal stage flipped to "${res.stage}".` : ""} Zero marks, averages, or merit ranks were sent.`
+    );
+    await handlePortalRefreshStatus(true);
+  } catch (err) {
+    showAlert("Could not publish Round 1 results", err.message);
+  }
+}
+
+async function handlePortalPullStage2() {
+  clearAlert();
+  clearPortalFeedback();
+  if (!state.stage2.baseline) {
+    showAlert("No Round 1 baseline", "Carry a solved Stage 1 scenario to Stage 2 (or upload a Round 1 workbook) first.");
+    return;
+  }
+  try {
+    const res = await portalApiPost("/api/portal/pull-stage2", {
+      baseline: state.stage2.baseline,
+    });
+    state.stage2.appeals = res.appeals || [];
+    cancelS2Edit();
+    renderS2QueueTable();
+    const val = res.validation || {};
+    const errNote = val.error_count ? ` (${val.error_count} invalid row(s) skipped)` : "";
+    showPortalFeedback(
+      "Stage 2 appeals loaded into Queue",
+      `Pulled ${state.stage2.appeals.length} validated appeal(s) from ${res.raw_count} remote doc(s)${errNote}. Every student appeal override was strictly forced to "auto".`,
+      `<button id="btnJumpToStage2AfterPull" type="button" class="btn btn--primary btn--sm">Go to Stage 2 Queue</button>`
+    );
+    const jumpBtn = $("btnJumpToStage2AfterPull");
+    if (jumpBtn) {
+      jumpBtn.addEventListener("click", () => setActiveStage("appeals", true));
+    }
+    await handlePortalRefreshStatus(true);
+  } catch (err) {
+    showAlert("Could not pull Stage 2 appeals", err.message);
+  }
+}
+
+async function handlePortalPublishFinal() {
+  clearAlert();
+  clearPortalFeedback();
+  if (!state.stage2.results) {
+    showAlert("No Stage 2 results", "Run Stage 2 appeal optimization before publishing final results.");
+    return;
+  }
+  const flip = $("portalFlipFinalCheck").checked ? "final_published" : null;
+  try {
+    const res = await portalApiPost("/api/portal/publish-final", {
+      stage2_result: state.stage2.results,
+      baseline: state.stage2.baseline,
+      flip_stage: flip,
+    });
+    showPortalFeedback(
+      "Final results published",
+      `Published ${res.published_count} final individual timetable(s) (${res.appeals_notified} appeal outcome(s) sanitized — no classmate swap names or merit ranks included).${res.stage ? ` Portal stage flipped to "${res.stage}".` : ""}`
+    );
+    await handlePortalRefreshStatus(true);
+  } catch (err) {
+    showAlert("Could not publish final results", err.message);
+  }
+}
+
+async function handlePortalLoadAuditLogs() {
+  clearAlert();
+  try {
+    const res = await portalApiPost("/api/portal/audit-logs", { limit: 50 });
+    const logs = res.logs || [];
+    $("portalAuditMeta").textContent = `Showing ${logs.length} of ${res.total} immutable audit entry(ies).`;
+    const body = $("portalAuditLogsBody");
+    if (logs.length === 0) {
+      body.innerHTML = `<tr><td colspan="4" class="muted-cell">No audit log entries recorded yet.</td></tr>`;
+      return;
+    }
+    body.innerHTML = logs
+      .map(
+        (l) => `
+        <tr>
+          <td class="s2-slots-mono">${escapeHtml(l.createdAt || "")}</td>
+          <td class="num">${escapeHtml(l.studentId || "")}</td>
+          <td><span class="tag">${escapeHtml(l.action || "")}</span></td>
+          <td class="s2-reason-cell">${escapeHtml(l.summary || "")}</td>
+        </tr>`
+      )
+      .join("");
+  } catch (err) {
+    showAlert("Could not load audit logs", err.message);
+  }
+}
+
+async function handleSimSeedDemo(kind) {
+  clearAlert();
+  clearPortalFeedback();
+  try {
+    const body = { kind };
+    if (kind === "stage1" && state.cohort) {
+      body.students = getActiveParticipants().activeAll;
+      body.subjects = state.cohort.subjects;
+      body.schoolYear = $("portalYearInput").value.trim() || "2026-2027";
+    }
+    if (kind === "stage2" && state.stage2.baseline) {
+      body.baseline = state.stage2.baseline;
+    }
+    const res = await apiJson("/api/portal/seed-simulator-demo", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (kind === "stage1") {
+      renderPortalStatus(res);
+      showPortalFeedback(
+        "Simulated Stage 1 submissions ready",
+        `Seeded ${res.submitted_count}/${res.total_roster} sample submissions into the local simulator. You can open /student or click "Pull Stage 1 Submissions → Optimizer".`
+      );
+    } else {
+      renderPortalStatus(res.status);
+      showPortalFeedback(
+        "Simulated Stage 2 appeals ready",
+        `Seeded ${res.seeded_appeals} sample drop/add appeal(s) into the local simulator.`
+      );
+    }
+  } catch (err) {
+    showAlert("Simulator seed error", err.message);
+  }
+}
+
 function init() {
   readInitialUrlState();
 
   $("btnStage1").addEventListener("click", () => setActiveStage("initial", true));
   $("btnStage2").addEventListener("click", () => setActiveStage("appeals", true));
+  $("btnStagePortal").addEventListener("click", () => setActiveStage("portal", true));
   $("btnS2BackToStage1").addEventListener("click", () => setActiveStage("initial", true));
 
   $("btnDismissAlert").addEventListener("click", clearAlert);
@@ -3103,6 +3762,50 @@ function init() {
   $("btnS2DownloadAuditCsv").addEventListener("click", () => triggerStage2ExportDownload("/api/stage2/export/csv", { kind: "audit" }));
   $("btnS2DownloadChangesCsv").addEventListener("click", () => triggerStage2ExportDownload("/api/stage2/export/csv", { kind: "changes" }));
   $("btnS2DownloadStudentsCsv").addEventListener("click", () => triggerStage2ExportDownload("/api/stage2/export/csv", { kind: "students" }));
+
+  // --- Student Portal · Firebase Sync event wiring ---
+  $("btnDismissPortalFeedback").addEventListener("click", clearPortalFeedback);
+  $("btnPortalTargetSim").addEventListener("click", () => {
+    setPortalTarget("simulator");
+    handlePortalRefreshStatus(true);
+  });
+  $("btnPortalTargetFirebase").addEventListener("click", () => setPortalTarget("firebase"));
+  $("btnPortalSaveConfig").addEventListener("click", handlePortalSaveConfig);
+  $("btnPortalTeacherSignIn").addEventListener("click", handlePortalTeacherSignIn);
+  $("btnPortalTeacherSignOut").addEventListener("click", handlePortalTeacherSignOut);
+  $("portalPreviewStageSelect").addEventListener("change", (e) => {
+    $("linkOpenStudentPreview").href = `/student?stage=${encodeURIComponent(e.target.value)}`;
+  });
+  $("btnPortalRefreshStatus").addEventListener("click", () => handlePortalRefreshStatus(false));
+  $("btnPortalPushConfigOnly").addEventListener("click", handlePortalPushConfigOnly);
+  $("btnPortalPushRoster").addEventListener("click", handlePortalPushRosterAndConfig);
+  $("btnPortalCopyMissingEmails").addEventListener("click", async () => {
+    const missing = (state.portal.status && state.portal.status.missing_students) || [];
+    const emails = missing.map((m) => m.email).filter(Boolean).join(", ");
+    if (!emails) return;
+    try {
+      await navigator.clipboard.writeText(emails);
+      showPortalFeedback("Copied missing emails", `Copied ${missing.length} email address(es) to clipboard.`);
+    } catch (_) {
+      showPortalFeedback("Missing student emails", emails);
+    }
+  });
+  $("btnPortalLoadAuditLogs").addEventListener("click", handlePortalLoadAuditLogs);
+  $("btnPortalPullStage1").addEventListener("click", handlePortalPullStage1);
+  $("btnPortalPublishRound1").addEventListener("click", handlePortalPublishRound1);
+  $("btnPortalPullStage2").addEventListener("click", handlePortalPullStage2);
+  $("btnPortalPublishFinal").addEventListener("click", handlePortalPublishFinal);
+  $("btnSimSeedStage1").addEventListener("click", () => handleSimSeedDemo("stage1"));
+  $("btnSimSeedStage2").addEventListener("click", () => handleSimSeedDemo("stage2"));
+  $("btnSimReset").addEventListener("click", async () => {
+    try {
+      const res = await apiJson("/api/student-portal/reset-sample", { method: "POST", body: "{}" });
+      renderPortalStatus(res.status);
+      showPortalFeedback("Simulator reset", "Cleared submissions, appeals, and results; re-seeded clean sample roster.");
+    } catch (err) {
+      showAlert("Reset failed", err.message);
+    }
+  });
 
   // Apply initial stage visibility
   setActiveStage(state.activeStage, false);

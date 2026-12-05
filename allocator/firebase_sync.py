@@ -1,0 +1,1907 @@
+"""Option A Split-Architecture Firebase Firestore REST client & Privacy Firewall.
+
+Zero exam marks online: all outbound payloads to Cloud Firestore pass through strict
+field whitelists and recursive forbidden-key checks so marks, averages, merit ranks,
+cut-offs, justified-envy records, repeater flags/tiers, and classmate PII can never
+leave the teacher's local machine.
+
+Pure Python 3 standard library only (zero third-party packages).
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import csv
+import io
+import json
+import re
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .parsers import (
+    ADD_EXTERNAL_3RD,
+    DROP_NONE,
+    parse_student_choices,
+    rank_ordinal,
+    validate_appeals,
+)
+
+DEFAULT_SCHOOL_DOMAIN = "wahyan.edu.hk"
+DEFAULT_BOOTSTRAP_ADMIN = "kenwong@wahyan.edu.hk"
+
+VALID_PORTAL_STAGES = (
+    "closed",
+    "stage1_open",
+    "round1_published",
+    "stage2_open",
+    "final_published",
+)
+
+STAGE_LABELS = {
+    "closed": "Closed",
+    "stage1_open": "Stage 1 · Preference Collection Open",
+    "round1_published": "Round 1 Results Published",
+    "stage2_open": "Stage 2 · Drop/Add Appeals Open",
+    "final_published": "Final Results Published",
+}
+
+DEFAULT_EXTERNAL_3RD_OPTIONS = ["Music", "ERS", "PE"]
+DEFAULT_EXTERNAL_4TH_OPTIONS = ["VA", "Music", "ERS", "PE"]
+VALID_MATH_MODULES = ("", "Neither", "M1", "M2", "Prefer M1", "Prefer M2")
+
+# Strictly whitelisted outbound Firestore document schemas
+ALLOWED_PUBLIC_CONFIG_KEYS = frozenset(
+    {
+        "schoolYear",
+        "offeredSubjects",
+        "external3rdOptions",
+        "external4thOptions",
+        "askMathModule",
+        "stage",
+        "stage1Deadline",
+        "stage2Deadline",
+        "announcement",
+    }
+)
+ALLOWED_ADMIN_CONFIG_KEYS = frozenset({"emails", "updatedAt"})
+ALLOWED_ROSTER_KEYS = frozenset({"studentId", "class", "num", "name", "chiName", "email"})
+ALLOWED_RESULT_KEYS = frozenset(
+    {
+        "studentId",
+        "round1Assignments",
+        "round1FreeBlock",
+        "round1ExternalLabel",
+        "finalAssignments",
+        "finalFreeBlock",
+        "appealStatus",
+        "appealExplanation",
+        "publishedAt",
+    }
+)
+ALLOWED_ASSIGNMENT_KEYS = frozenset({"block", "subject", "isExternal"})
+ALLOWED_SUBMISSION_KEYS = frozenset(
+    {
+        "studentId",
+        "email",
+        "ranks",
+        "mathModule",
+        "external3rd",
+        "external4th",
+        "submittedAt",
+        "updatedAt",
+        "clientNote",
+    }
+)
+ALLOWED_APPEAL_KEYS = frozenset(
+    {
+        "studentId",
+        "email",
+        "dropSubject",
+        "addSubject",
+        "backupAdd",
+        "dropSubject2",
+        "addSubject2",
+        "note",
+        "submittedAt",
+        "updatedAt",
+    }
+)
+ALLOWED_AUDIT_LOG_KEYS = frozenset(
+    {"studentId", "email", "action", "stage", "summary", "createdAt"}
+)
+
+# Forbidden sensitive keys blocked anywhere inside outbound Firestore payloads
+FORBIDDEN_SENSITIVE_KEYS = frozenset(
+    {
+        "marks",
+        "mark",
+        "score",
+        "scores",
+        "component_scores",
+        "componentscores",
+        "average_score",
+        "averagescore",
+        "avg_score",
+        "avgscore",
+        "overall",
+        "overall_mark",
+        "overall_rank",
+        "merit_rank",
+        "meritrank",
+        "merit_raw",
+        "meritraw",
+        "merit_display",
+        "meritdisplay",
+        "add_merit_rank",
+        "add_merit_raw",
+        "add_merit_display",
+        "order_ranks",
+        "orderranks",
+        "order_raw",
+        "orderraw",
+        "cutoff_rank",
+        "cutoffrank",
+        "cutoff_raw",
+        "cutoffraw",
+        "add_r1_cutoff_rank",
+        "add_r1_cutoff_raw",
+        "add_r1_cutoff_display",
+        "subject_cutoffs",
+        "subjectcutoffs",
+        "met_r1_cutoff",
+        "justified_envy",
+        "justified_envy_count",
+        "justified_envy_details",
+        "appellant_envy_count",
+        "appellant_envy_details",
+        "excluded_candidates",
+        "excludedcandidates",
+        "is_f4_repeater",
+        "isf4repeater",
+        "f4_repeaters",
+        "f4_repeater_ids",
+        "priority_tier",
+        "prioritytier",
+        "priority_rank",
+        "priorityrank",
+        "formula_rules",
+        "rank_sum",
+        "max_rank",
+        "topk_hits",
+        "all_ranks",
+        "swap_chains",
+        "rosters",
+    }
+)
+
+TIMESTAMP_FIELD_NAMES = frozenset(
+    {
+        "stage1Deadline",
+        "stage2Deadline",
+        "publishedAt",
+        "submittedAt",
+        "updatedAt",
+        "createdAt",
+    }
+)
+
+# Keys permitted in local .portal_config.json (never stores tokens or marks)
+ALLOWED_FIREBASE_WEB_CONFIG_KEYS = (
+    "apiKey",
+    "authDomain",
+    "projectId",
+    "storageBucket",
+    "messagingSenderId",
+    "appId",
+    "measurementId",
+)
+
+
+class PrivacyViolationError(ValueError):
+    """Raised when an outbound payload contains forbidden academic or PII fields."""
+
+
+class FirestoreError(RuntimeError):
+    """Raised when a Cloud Firestore REST API call returns an HTTP error."""
+
+    def __init__(self, message: str, status_code: int = 0, body: str = "") -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.body = body
+
+
+class FirestoreTimestamp:
+    """Explicit wrapper serialized to Firestore REST timestampValue (RFC 3339 UTC)."""
+
+    def __init__(self, iso_utc: str) -> None:
+        self.iso_utc = normalize_iso_timestamp(iso_utc)
+
+    def __str__(self) -> str:
+        return self.iso_utc
+
+    def __repr__(self) -> str:
+        return f"FirestoreTimestamp({self.iso_utc!r})"
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, FirestoreTimestamp):
+            return self.iso_utc == other.iso_utc
+        if isinstance(other, str):
+            return self.iso_utc == other
+        return False
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp formatted as RFC 3339 Z string."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def normalize_iso_timestamp(value: Any) -> str:
+    """Normalize a datetime or ISO-8601 string into RFC 3339 UTC 'YYYY-MM-DDTHH:MM:SSZ'."""
+    if isinstance(value, FirestoreTimestamp):
+        return value.iso_utc
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        dt_utc = dt.astimezone(timezone.utc)
+        return dt_utc.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError("Empty timestamp value.")
+    # Support HTML datetime-local strings like "2026-06-15T23:59" (assume Asia/Hong_Kong +08:00 if naive? Use UTC if Z/offset else parse cleanly)
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        text = f"{text}T23:59:59+08:00"
+    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", text):
+        text = f"{text}:00+08:00"
+    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", text):
+        text = f"{text}+08:00"
+    elif text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    dt_utc = dt.astimezone(timezone.utc)
+    if dt_utc.microsecond:
+        return dt_utc.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_dt(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    try:
+        iso = normalize_iso_timestamp(value)
+        return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _clean_student_id(raw: Any) -> str:
+    s = str(raw if raw is not None else "").strip()
+    if s.endswith(".0") and s[:-2].isdigit():
+        s = s[:-2]
+    return s
+
+
+def _derive_student_email(student_id: str, raw_email: Any = "", domain: str = DEFAULT_SCHOOL_DOMAIN) -> str:
+    email = str(raw_email or "").strip().lower()
+    if email and "@" in email:
+        return email
+    sid = _clean_student_id(student_id).lower()
+    if not sid:
+        return ""
+    prefix = sid if sid.startswith("s") else f"s{sid}"
+    return f"{prefix}@{domain.strip().lower()}"
+
+
+def assert_outbound_safe(payload: Any, context: str = "Firestore payload") -> None:
+    """Recursively assert that no forbidden sensitive academic keys exist in payload."""
+    if isinstance(payload, dict):
+        for k, v in payload.items():
+            kl = str(k).strip().lower()
+            if kl in FORBIDDEN_SENSITIVE_KEYS:
+                raise PrivacyViolationError(
+                    f"Privacy firewall blocked forbidden key '{k}' in {context}."
+                )
+            assert_outbound_safe(v, context=f"{context}.{k}")
+    elif isinstance(payload, (list, tuple)):
+        for idx, item in enumerate(payload):
+            assert_outbound_safe(item, context=f"{context}[{idx}]")
+
+
+def strip_for_json(payload: Any) -> Any:
+    """Convert FirestoreTimestamp instances into plain ISO strings for JSON responses."""
+    if isinstance(payload, FirestoreTimestamp):
+        return payload.iso_utc
+    if isinstance(payload, dict):
+        return {k: strip_for_json(v) for k, v in payload.items()}
+    if isinstance(payload, list):
+        return [strip_for_json(v) for v in payload]
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# Firestore REST JSON Value Conversion
+# ---------------------------------------------------------------------------
+
+
+def py_to_firestore_value(value: Any, field_name: str = "") -> dict[str, Any]:
+    """Convert a Python value into a Cloud Firestore REST Value object."""
+    if value is None:
+        return {"nullValue": None}
+    if isinstance(value, FirestoreTimestamp):
+        return {"timestampValue": value.iso_utc}
+    if isinstance(value, datetime):
+        return {"timestampValue": normalize_iso_timestamp(value)}
+    if isinstance(value, bool):
+        return {"booleanValue": value}
+    if isinstance(value, int):
+        return {"integerValue": str(value)}
+    if isinstance(value, float):
+        return {"doubleValue": value}
+    if isinstance(value, str):
+        if field_name in TIMESTAMP_FIELD_NAMES and value.strip():
+            return {"timestampValue": normalize_iso_timestamp(value)}
+        return {"stringValue": value}
+    if isinstance(value, (list, tuple)):
+        return {"arrayValue": {"values": [py_to_firestore_value(v) for v in value]}}
+    if isinstance(value, dict):
+        return {"mapValue": {"fields": py_to_firestore_fields(value)}}
+    return {"stringValue": str(value)}
+
+
+def py_to_firestore_fields(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Convert a Python dict to Firestore REST `fields` map."""
+    return {str(k): py_to_firestore_value(v, field_name=str(k)) for k, v in doc.items()}
+
+
+def firestore_value_to_py(fval: dict[str, Any]) -> Any:
+    """Convert a Cloud Firestore REST Value object back into native Python data."""
+    if not isinstance(fval, dict):
+        return fval
+    if "nullValue" in fval:
+        return None
+    if "booleanValue" in fval:
+        return bool(fval["booleanValue"])
+    if "integerValue" in fval:
+        return int(fval["integerValue"])
+    if "doubleValue" in fval:
+        return float(fval["doubleValue"])
+    if "timestampValue" in fval:
+        return str(fval["timestampValue"])
+    if "stringValue" in fval:
+        return str(fval["stringValue"])
+    if "bytesValue" in fval:
+        return str(fval["bytesValue"])
+    if "referenceValue" in fval:
+        return str(fval["referenceValue"])
+    if "arrayValue" in fval:
+        arr = fval["arrayValue"] or {}
+        vals = arr.get("values") or []
+        return [firestore_value_to_py(v) for v in vals]
+    if "mapValue" in fval:
+        mp = fval["mapValue"] or {}
+        fields = mp.get("fields") or {}
+        return {k: firestore_value_to_py(v) for k, v in fields.items()}
+    return None
+
+
+def firestore_doc_to_py(doc_obj: dict[str, Any]) -> dict[str, Any]:
+    """Convert a Firestore REST Document object to a Python dict with `_id` metadata removed cleanly."""
+    fields = doc_obj.get("fields") or {}
+    out = {k: firestore_value_to_py(v) for k, v in fields.items()}
+    return out
+
+
+def extract_doc_id(doc_obj: dict[str, Any]) -> str:
+    """Extract the trailing document ID segment from a Firestore REST document `name`."""
+    name = str(doc_obj.get("name") or "")
+    return name.rsplit("/", 1)[-1] if "/" in name else name
+
+
+# ---------------------------------------------------------------------------
+# Strict Outbound Privacy Firewall Sanitizers
+# ---------------------------------------------------------------------------
+
+
+def sanitize_public_config_doc(config: dict[str, Any]) -> dict[str, Any]:
+    """Whitelist-sanitize `/config/public` document for Firestore."""
+    stage = str(config.get("stage") or "closed").strip()
+    if stage not in VALID_PORTAL_STAGES:
+        raise ValueError(
+            f"Invalid portal stage '{stage}'. Expected one of: {', '.join(VALID_PORTAL_STAGES)}."
+        )
+
+    raw_subjects = config.get("offeredSubjects")
+    if raw_subjects is None:
+        raw_subjects = config.get("offered_subjects") or []
+    offered_subjects = [str(s).strip()[:48] for s in raw_subjects if str(s).strip()]
+
+    raw_ext3 = config.get("external3rdOptions")
+    if raw_ext3 is None:
+        raw_ext3 = config.get("external_3rd_options")
+    ext3_opts = (
+        [str(s).strip()[:48] for s in raw_ext3 if str(s).strip()]
+        if raw_ext3 is not None
+        else list(DEFAULT_EXTERNAL_3RD_OPTIONS)
+    )
+
+    raw_ext4 = config.get("external4thOptions")
+    if raw_ext4 is None:
+        raw_ext4 = config.get("external_4th_options")
+    ext4_opts = (
+        [str(s).strip()[:48] for s in raw_ext4 if str(s).strip()]
+        if raw_ext4 is not None
+        else list(DEFAULT_EXTERNAL_4TH_OPTIONS)
+    )
+
+    s1_raw = config.get("stage1Deadline") if "stage1Deadline" in config else config.get("stage1_deadline")
+    s2_raw = config.get("stage2Deadline") if "stage2Deadline" in config else config.get("stage2_deadline")
+
+    s1_ts = FirestoreTimestamp(normalize_iso_timestamp(s1_raw)) if s1_raw not in (None, "") else None
+    s2_ts = FirestoreTimestamp(normalize_iso_timestamp(s2_raw)) if s2_raw not in (None, "") else None
+
+    school_year = str(config.get("schoolYear") or config.get("school_year") or "2026-2027").strip()[:32]
+    ask_math = bool(
+        config.get("askMathModule")
+        if "askMathModule" in config
+        else config.get("ask_math_module", True)
+    )
+    announcement = str(config.get("announcement") or "").strip()[:600]
+
+    doc = {
+        "schoolYear": school_year,
+        "offeredSubjects": offered_subjects,
+        "external3rdOptions": ext3_opts,
+        "external4thOptions": ext4_opts,
+        "askMathModule": ask_math,
+        "stage": stage,
+        "stage1Deadline": s1_ts,
+        "stage2Deadline": s2_ts,
+        "announcement": announcement,
+    }
+    if set(doc.keys()) - ALLOWED_PUBLIC_CONFIG_KEYS:
+        raise PrivacyViolationError("Unexpected key in public config document.")
+    assert_outbound_safe(doc, context="config/public")
+    return doc
+
+
+def sanitize_student_roster_doc(
+    student: dict[str, Any],
+    domain: str = DEFAULT_SCHOOL_DOMAIN,
+    include_excluded: bool = False,
+) -> dict[str, Any] | None:
+    """Whitelist-sanitize a single student record into `/students/{studentId}`.
+
+    Returns None when the student is marked excluded (e.g. F3 repeater) unless
+    `include_excluded=True`. Strips ALL marks, ranks, preferences, and repeater flags.
+    """
+    if not include_excluded and bool(student.get("excluded")):
+        return None
+
+    sid = _clean_student_id(
+        student.get("studentId")
+        if student.get("studentId") not in (None, "")
+        else (student.get("id_str") if student.get("id_str") not in (None, "") else student.get("id"))
+    )
+    if not sid:
+        raise ValueError("Cannot sanitize student roster document without a studentId.")
+
+    cls_name = str(student.get("class") or "").strip()[:16]
+    try:
+        num_val = int(student.get("num") or 0)
+    except (TypeError, ValueError):
+        num_val = 0
+    eng_name = str(student.get("name") or "").strip()[:120]
+    chi_name = str(student.get("chiName") if "chiName" in student else (student.get("chi_name") or "")).strip()[:60]
+    email = _derive_student_email(sid, student.get("email"), domain=domain)[:120]
+
+    doc = {
+        "studentId": sid,
+        "class": cls_name,
+        "num": num_val,
+        "name": eng_name,
+        "chiName": chi_name,
+        "email": email,
+    }
+    if set(doc.keys()) != ALLOWED_ROSTER_KEYS:
+        raise PrivacyViolationError("Roster document keys do not match whitelist.")
+    assert_outbound_safe(doc, context=f"students/{sid}")
+    return doc
+
+
+def _sanitize_assignment_list(
+    raw_assignments: list[dict[str, Any]] | None,
+) -> tuple[list[dict[str, Any]], str | None, str]:
+    """Strip an assignment list down to strictly `{block, subject, isExternal}` items."""
+    clean_list: list[dict[str, Any]] = []
+    free_block: str | None = None
+    ext_labels: list[str] = []
+
+    for item in raw_assignments or []:
+        if not isinstance(item, dict):
+            continue
+        block = str(item.get("block") or "").strip()[:16]
+        is_ext = bool(item.get("isExternal") if "isExternal" in item else item.get("is_external"))
+        subj = str(item.get("subject") or "").strip()[:64]
+        ext_subj = str(item.get("external_subject") or "").strip()[:48]
+        if is_ext or subj.lower().startswith("free"):
+            is_ext = True
+            if free_block is None and block:
+                free_block = block
+            if ext_subj:
+                ext_labels.append(ext_subj)
+                display_subj = f"Free ({ext_subj} External)"
+            elif subj:
+                display_subj = subj if ("free" in subj.lower() or "external" in subj.lower()) else f"Free ({subj})"
+            else:
+                display_subj = "Free (External 3rd)"
+        else:
+            display_subj = subj
+
+        clean_item = {
+            "block": block,
+            "subject": display_subj,
+            "isExternal": is_ext,
+        }
+        if set(clean_item.keys()) != ALLOWED_ASSIGNMENT_KEYS:
+            raise PrivacyViolationError("Assignment item keys do not match whitelist.")
+        clean_list.append(clean_item)
+
+    return clean_list, free_block, ", ".join(dict.fromkeys(ext_labels))
+
+
+def sanitize_appeal_explanation(audit_items: list[dict[str, Any]] | None) -> tuple[str, str]:
+    """Build student-safe `(appealStatus, appealExplanation)` stripping classmate PII and marks/ranks.
+
+    Never copies raw solver swap-chain strings (which name other students) or merit ranks /
+    raw marks / Round 1 cut-off figures into Firestore.
+    """
+    if not audit_items:
+        return "", ""
+
+    statuses: list[str] = []
+    notes: list[str] = []
+
+    for item in audit_items:
+        status_raw = str(item.get("status") or "").strip().lower()
+        drop_disp = str(item.get("drop_display") or item.get("drop_subject") or "").strip()
+        add_disp = str(item.get("add_display") or item.get("add_subject") or "").strip()
+        granted_subj = str(item.get("granted_subject") or add_disp).strip()
+        backup_disp = str(item.get("backup_display") or item.get("backup_add") or "").strip()
+        if drop_disp == DROP_NONE:
+            drop_disp = "Free block"
+        if add_disp == ADD_EXTERNAL_3RD:
+            add_disp = "External 3rd (Free block)"
+        if granted_subj == ADD_EXTERNAL_3RD:
+            granted_subj = "External 3rd (Free block)"
+
+        if status_raw in ("granted", "granted_direct", "direct", "approved", "force_approved"):
+            statuses.append("Granted")
+            notes.append(f"Approved: {drop_disp} -> {granted_subj}.")
+        elif status_raw in ("swapped", "granted_swap", "swap_chain"):
+            statuses.append("Swapped")
+            notes.append(f"Approved via coordinated timetable swap: {drop_disp} -> {granted_subj}.")
+        elif status_raw in ("backup_granted", "granted_backup", "backup"):
+            statuses.append("Backup Granted")
+            target = granted_subj or backup_disp
+            notes.append(
+                f"Primary request ({add_disp}) was unavailable; backup request approved ({drop_disp} -> {target})."
+            )
+        elif status_raw in ("declined", "rejected", "force_rejected", "unmet"):
+            statuses.append("Declined")
+            if status_raw == "force_rejected":
+                notes.append(f"Request ({drop_disp} -> {add_disp}) was not approved.")
+            else:
+                notes.append(
+                    f"Request ({drop_disp} -> {add_disp}) could not be accommodated due to class capacity or timetable block constraints."
+                )
+        elif item.get("granted"):
+            statuses.append("Granted")
+            notes.append(f"Approved: {drop_disp} -> {granted_subj}.")
+        else:
+            statuses.append("Declined")
+            notes.append(
+                f"Request ({drop_disp} -> {add_disp}) could not be accommodated due to class capacity or timetable block constraints."
+            )
+
+    if len(statuses) == 1:
+        combined_status = statuses[0]
+    elif all(s in ("Granted", "Swapped", "Backup Granted") for s in statuses):
+        combined_status = "Swapped" if "Swapped" in statuses and "Granted" not in statuses else "Granted"
+    elif any(s in ("Granted", "Swapped", "Backup Granted") for s in statuses):
+        combined_status = "Partially Granted"
+    else:
+        combined_status = "Declined"
+
+    explanation = " ".join(notes)[:400]
+    return combined_status, explanation
+
+
+def _parse_slots_str_to_assignments(slots_str: str) -> list[dict[str, Any]]:
+    """Parse 'X1: Phy · X2: Free (ERS) · X3: ICT' back into stripped assignment items."""
+    out: list[dict[str, Any]] = []
+    for part in re.split(r"\s*[·|]\s*", str(slots_str or "").strip()):
+        if ":" not in part:
+            continue
+        blk, subj = part.split(":", 1)
+        blk = blk.strip()
+        subj = subj.strip()
+        is_ext = "free" in subj.lower() or "external" in subj.lower()
+        out.append({"block": blk, "subject": subj, "isExternal": is_ext})
+    return out
+
+
+def sanitize_result_doc(
+    student_result: dict[str, Any],
+    *,
+    is_final: bool = False,
+    round1_student: dict[str, Any] | None = None,
+    existing_result_doc: dict[str, Any] | None = None,
+    appeal_audit_items: list[dict[str, Any]] | None = None,
+    published_at: str | None = None,
+) -> dict[str, Any]:
+    """Whitelist-sanitize a student's published assignment doc for `/results/{studentId}`.
+
+    Strictly contains ONLY the 9 allowed fields and strips ALL marks, preference ranks,
+    merit ranks, cut-offs, repeater flags, and classmate names.
+    """
+    sid = _clean_student_id(
+        student_result.get("studentId")
+        if student_result.get("studentId") not in (None, "")
+        else (
+            student_result.get("id_str")
+            if student_result.get("id_str") not in (None, "")
+            else student_result.get("id")
+        )
+    )
+    if not sid:
+        raise ValueError("Cannot sanitize result document without a studentId.")
+
+    ts = FirestoreTimestamp(published_at or utc_now_iso())
+
+    if not is_final:
+        raw_r1 = (
+            student_result.get("round1Assignments")
+            or student_result.get("round1_assignments")
+            or student_result.get("assignments")
+            or []
+        )
+        r1_list, r1_free, ext_inferred = _sanitize_assignment_list(raw_r1)
+        r1_ext_label = str(
+            student_result.get("round1ExternalLabel")
+            if "round1ExternalLabel" in student_result
+            else (student_result.get("external_elective") or ext_inferred or "")
+        ).strip()[:80]
+        if not r1_ext_label and student_result.get("external_3rd"):
+            r1_ext_label = ", ".join(f"{x} (3rd)" for x in student_result["external_3rd"])[:80]
+
+        doc = {
+            "studentId": sid,
+            "round1Assignments": r1_list,
+            "round1FreeBlock": r1_free,
+            "round1ExternalLabel": r1_ext_label,
+            "finalAssignments": None,
+            "finalFreeBlock": None,
+            "appealStatus": "",
+            "appealExplanation": "",
+            "publishedAt": ts,
+        }
+    else:
+        # Preserve Round 1 assignments from round1_student, existing Firestore doc, or round1_slots_str
+        raw_r1 = None
+        r1_ext_label = ""
+        if round1_student is not None:
+            raw_r1 = (
+                round1_student.get("round1_assignments")
+                or round1_student.get("round1Assignments")
+                or round1_student.get("assignments")
+            )
+            r1_ext_label = str(round1_student.get("external_elective") or "").strip()[:80]
+        elif existing_result_doc and existing_result_doc.get("round1Assignments"):
+            raw_r1 = existing_result_doc.get("round1Assignments")
+            r1_ext_label = str(existing_result_doc.get("round1ExternalLabel") or "").strip()[:80]
+        elif student_result.get("round1_slots_str"):
+            raw_r1 = _parse_slots_str_to_assignments(student_result["round1_slots_str"])
+        elif student_result.get("round1Assignments") or student_result.get("round1_assignments"):
+            raw_r1 = student_result.get("round1Assignments") or student_result.get("round1_assignments")
+
+        r1_list, r1_free, r1_ext_inferred = _sanitize_assignment_list(raw_r1 or [])
+        if not r1_ext_label:
+            r1_ext_label = str(
+                student_result.get("external_elective") or r1_ext_inferred or ""
+            ).strip()[:80]
+
+        raw_final = (
+            student_result.get("finalAssignments")
+            or student_result.get("assignments")
+            or []
+        )
+        final_list, final_free, _ = _sanitize_assignment_list(raw_final)
+
+        if appeal_audit_items is not None:
+            ap_status, ap_expl = sanitize_appeal_explanation(appeal_audit_items)
+        else:
+            ap_status = str(student_result.get("appealStatus") or "").strip()[:48]
+            ap_expl = str(student_result.get("appealExplanation") or "").strip()[:400]
+
+        # Note silent block re-slot safely without exposing classmate/appeal details
+        change_status = str(student_result.get("change_status") or "").strip()
+        if not ap_status:
+            if change_status == "Silent Block Re-slot":
+                ap_status = "No Appeal"
+                ap_expl = "All subjects unchanged; one or more subjects moved to a different timetable block."
+            else:
+                ap_status = "No Appeal"
+                ap_expl = "Your Round 1 subject allocation is confirmed as final."
+
+        doc = {
+            "studentId": sid,
+            "round1Assignments": r1_list,
+            "round1FreeBlock": r1_free,
+            "round1ExternalLabel": r1_ext_label,
+            "finalAssignments": final_list,
+            "finalFreeBlock": final_free,
+            "appealStatus": ap_status,
+            "appealExplanation": ap_expl,
+            "publishedAt": ts,
+        }
+
+    if set(doc.keys()) != ALLOWED_RESULT_KEYS:
+        raise PrivacyViolationError("Result document keys do not match whitelist.")
+    assert_outbound_safe(doc, context=f"results/{sid}")
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# Cloud Firestore REST Client (Pure Stdlib)
+# ---------------------------------------------------------------------------
+
+
+class FirestoreRestClient:
+    """Minimal Cloud Firestore v1 REST client using Python stdlib `urllib.request`."""
+
+    def __init__(
+        self,
+        project_id: str,
+        id_token: str = "",
+        base_url: str | None = None,
+        timeout: float = 20.0,
+        use_batch_commit: bool = True,
+    ) -> None:
+        self.project_id = str(project_id or "").strip()
+        if not self.project_id:
+            raise ValueError("Firebase projectId is required.")
+        self.id_token = str(id_token or "").strip()
+        default_base = (
+            f"https://firestore.googleapis.com/v1/projects/{urllib.parse.quote(self.project_id)}"
+            "/databases/(default)/documents"
+        )
+        self.base_url = (base_url or default_base).rstrip("/")
+        self.doc_name_prefix = f"projects/{self.project_id}/databases/(default)/documents"
+        self.timeout = float(timeout)
+        self.use_batch_commit = bool(use_batch_commit)
+
+    def _headers(self, has_body: bool = False) -> dict[str, str]:
+        hdrs: dict[str, str] = {"Accept": "application/json"}
+        if has_body:
+            hdrs["Content-Type"] = "application/json; charset=utf-8"
+        if self.id_token:
+            hdrs["Authorization"] = f"Bearer {self.id_token}"
+        return hdrs
+
+    def _request_json(
+        self,
+        method: str,
+        url: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(
+            url,
+            data=raw,
+            headers=self._headers(has_body=(raw is not None)),
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                body = resp.read().decode("utf-8")
+                return json.loads(body) if body.strip() else {}
+        except urllib.error.HTTPError as exc:
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+            finally:
+                exc.close()
+            detail = err_body
+            try:
+                parsed = json.loads(err_body)
+                if isinstance(parsed, dict) and "error" in parsed:
+                    eobj = parsed["error"]
+                    detail = eobj.get("message") if isinstance(eobj, dict) else str(eobj)
+            except Exception:
+                pass
+            raise FirestoreError(
+                f"Firestore {method} failed ({exc.code}): {detail}",
+                status_code=exc.code,
+                body=err_body,
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise FirestoreError(f"Could not reach Firestore: {exc.reason}") from exc
+
+    def _doc_url(self, doc_path: str) -> str:
+        clean = "/".join(urllib.parse.quote(seg, safe="") for seg in doc_path.strip("/").split("/") if seg)
+        return f"{self.base_url}/{clean}"
+
+    def get_doc(self, doc_path: str) -> dict[str, Any] | None:
+        try:
+            raw_doc = self._request_json("GET", self._doc_url(doc_path))
+            return firestore_doc_to_py(raw_doc)
+        except FirestoreError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+
+    def patch_doc(
+        self,
+        doc_path: str,
+        data: dict[str, Any],
+        update_mask: list[str] | None = None,
+    ) -> dict[str, Any]:
+        assert_outbound_safe(data, context=doc_path)
+        url = self._doc_url(doc_path)
+        if update_mask:
+            qs = "&".join(
+                f"updateMask.fieldPaths={urllib.parse.quote(f, safe='')}" for f in update_mask
+            )
+            url = f"{url}?{qs}"
+        body = {"fields": py_to_firestore_fields(data)}
+        raw_doc = self._request_json("PATCH", url, body)
+        return firestore_doc_to_py(raw_doc) if raw_doc else strip_for_json(data)
+
+    def create_doc(
+        self,
+        collection_path: str,
+        data: dict[str, Any],
+        document_id: str | None = None,
+    ) -> dict[str, Any]:
+        assert_outbound_safe(data, context=collection_path)
+        url = self._doc_url(collection_path)
+        if document_id:
+            url = f"{url}?documentId={urllib.parse.quote(str(document_id), safe='')}"
+        body = {"fields": py_to_firestore_fields(data)}
+        raw_doc = self._request_json("POST", url, body)
+        return firestore_doc_to_py(raw_doc) if raw_doc else strip_for_json(data)
+
+    def delete_doc(self, doc_path: str) -> bool:
+        try:
+            self._request_json("DELETE", self._doc_url(doc_path))
+            return True
+        except FirestoreError as exc:
+            if exc.status_code == 404:
+                return False
+            raise
+
+    def list_docs(self, collection_path: str, page_size: int = 300) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        page_token: str | None = None
+        base = self._doc_url(collection_path)
+        while True:
+            params = {"pageSize": str(page_size)}
+            if page_token:
+                params["pageToken"] = page_token
+            url = f"{base}?{urllib.parse.urlencode(params)}"
+            try:
+                resp = self._request_json("GET", url)
+            except FirestoreError as exc:
+                if exc.status_code == 404:
+                    return []
+                raise
+            for raw_doc in resp.get("documents") or []:
+                item = firestore_doc_to_py(raw_doc)
+                doc_id = extract_doc_id(raw_doc)
+                if doc_id and "studentId" not in item and collection_path in (
+                    "students",
+                    "submissions",
+                    "results",
+                    "appeals",
+                ):
+                    item["studentId"] = doc_id
+                results.append(item)
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+        return results
+
+    def batch_write_docs(
+        self,
+        items: list[tuple[str, dict[str, Any]]],
+        chunk_size: int = 200,
+    ) -> int:
+        if not items:
+            return 0
+        for doc_path, data in items:
+            assert_outbound_safe(data, context=doc_path)
+
+        if self.use_batch_commit:
+            commit_url = f"{self.base_url}:commit"
+            written = 0
+            try:
+                for start in range(0, len(items), chunk_size):
+                    chunk = items[start : start + chunk_size]
+                    writes = []
+                    for doc_path, data in chunk:
+                        clean_path = doc_path.strip("/")
+                        writes.append(
+                            {
+                                "update": {
+                                    "name": f"{self.doc_name_prefix}/{clean_path}",
+                                    "fields": py_to_firestore_fields(data),
+                                }
+                            }
+                        )
+                    self._request_json("POST", commit_url, {"writes": writes})
+                    written += len(chunk)
+                return written
+            except FirestoreError as exc:
+                if exc.status_code not in (404, 405, 501):
+                    raise
+                # Fall back to sequential PATCH for mock servers without :commit
+                self.use_batch_commit = False
+
+        written = 0
+        for doc_path, data in items:
+            self.patch_doc(doc_path, data)
+            written += 1
+        return written
+
+
+# ---------------------------------------------------------------------------
+# Local In-Memory Simulator Store (mirrors Firestore collections + rules)
+# ---------------------------------------------------------------------------
+
+
+class LocalPortalStore:
+    """Thread-safe local simulator matching FirestoreRestClient interface & rules."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._collections: dict[str, dict[str, dict[str, Any]]] = {
+            "config": {},
+            "students": {},
+            "submissions": {},
+            "results": {},
+            "appeals": {},
+            "auditLogs": {},
+        }
+        self._initialized = False
+
+    @property
+    def is_initialized(self) -> bool:
+        with self._lock:
+            return self._initialized
+
+    def reset(self) -> None:
+        with self._lock:
+            for col in self._collections.values():
+                col.clear()
+            self._initialized = False
+
+    def _split_path(self, doc_path: str) -> tuple[str, str]:
+        parts = [p for p in doc_path.strip("/").split("/") if p]
+        if len(parts) != 2:
+            raise ValueError(f"Expected 'collection/docId' path, got '{doc_path}'.")
+        return parts[0], parts[1]
+
+    def get_doc(self, doc_path: str) -> dict[str, Any] | None:
+        col, doc_id = self._split_path(doc_path)
+        with self._lock:
+            doc = self._collections.get(col, {}).get(doc_id)
+            return copy.deepcopy(doc) if doc is not None else None
+
+    def patch_doc(
+        self,
+        doc_path: str,
+        data: dict[str, Any],
+        update_mask: list[str] | None = None,
+    ) -> dict[str, Any]:
+        assert_outbound_safe(data, context=doc_path)
+        col, doc_id = self._split_path(doc_path)
+        plain = strip_for_json(copy.deepcopy(data))
+        with self._lock:
+            bucket = self._collections.setdefault(col, {})
+            if update_mask and doc_id in bucket:
+                merged = copy.deepcopy(bucket[doc_id])
+                for key in update_mask:
+                    if key in plain:
+                        merged[key] = plain[key]
+                bucket[doc_id] = merged
+            else:
+                bucket[doc_id] = plain
+            if col in ("config", "students"):
+                self._initialized = True
+            return copy.deepcopy(bucket[doc_id])
+
+    def create_doc(
+        self,
+        collection_path: str,
+        data: dict[str, Any],
+        document_id: str | None = None,
+    ) -> dict[str, Any]:
+        assert_outbound_safe(data, context=collection_path)
+        col = collection_path.strip("/")
+        doc_id = str(document_id or uuid.uuid4().hex[:16])
+        plain = strip_for_json(copy.deepcopy(data))
+        with self._lock:
+            bucket = self._collections.setdefault(col, {})
+            bucket[doc_id] = plain
+            return copy.deepcopy(plain)
+
+    def delete_doc(self, doc_path: str) -> bool:
+        col, doc_id = self._split_path(doc_path)
+        with self._lock:
+            bucket = self._collections.get(col, {})
+            return bucket.pop(doc_id, None) is not None
+
+    def list_docs(self, collection_path: str, page_size: int = 300) -> list[dict[str, Any]]:
+        col = collection_path.strip("/")
+        with self._lock:
+            bucket = self._collections.get(col, {})
+            return [copy.deepcopy(v) for v in bucket.values()]
+
+    def batch_write_docs(
+        self,
+        items: list[tuple[str, dict[str, Any]]],
+        chunk_size: int = 200,
+    ) -> int:
+        for doc_path, data in items:
+            self.patch_doc(doc_path, data)
+        return len(items)
+
+    # --- Student-scoped simulator operations enforcing firestore.rules invariants ---
+
+    def _require_student(self, student_id: str, email: str | None = None) -> dict[str, Any]:
+        sid = _clean_student_id(student_id)
+        stu = self.get_doc(f"students/{sid}")
+        if stu is None:
+            raise PermissionError(f"Student '{sid}' not found in portal roster.")
+        if email:
+            em = email.strip().lower()
+            expected = str(stu.get("email") or "").strip().lower()
+            fallback = f"s{sid.lower()}@{DEFAULT_SCHOOL_DOMAIN}"
+            if em != expected and em != fallback:
+                raise PermissionError("PERMISSION_DENIED: Email does not match student record.")
+        return stu
+
+    def _check_window(self, expected_stage: str, deadline_field: str) -> dict[str, Any]:
+        pub = self.get_doc("config/public")
+        if not pub:
+            raise PermissionError("Portal configuration is not initialized.")
+        if pub.get("stage") != expected_stage:
+            raise PermissionError(
+                f"Portal window is currently '{STAGE_LABELS.get(pub.get('stage', 'closed'), pub.get('stage'))}'."
+            )
+        dl = _parse_iso_dt(pub.get(deadline_field))
+        if dl is not None and datetime.now(timezone.utc) > dl:
+            raise PermissionError("The submission deadline has passed.")
+        return pub
+
+    def student_submit_stage1(
+        self,
+        student_id: str,
+        payload: dict[str, Any],
+        email: str | None = None,
+    ) -> dict[str, Any]:
+        stu = self._require_student(student_id, email=email)
+        pub = self._check_window("stage1_open", "stage1Deadline")
+        subjects = pub.get("offeredSubjects") or []
+        m = len(subjects)
+        ranks = payload.get("ranks")
+        if not isinstance(ranks, list) or len(ranks) != m:
+            raise ValueError(f"Expected exactly {m} preference ranks matching offered subjects.")
+        int_ranks: list[int] = []
+        for r in ranks:
+            if isinstance(r, bool) or not isinstance(r, int) or r < 1 or r > m:
+                raise ValueError(f"Every rank must be an integer between 1 and {m}.")
+            int_ranks.append(r)
+        if len(set(int_ranks)) != m:
+            raise ValueError(f"Ranks must be a complete permutation of 1..{m} with no duplicates.")
+
+        math_mod = str(payload.get("mathModule") or "").strip()[:120]
+        ext3 = str(payload.get("external3rd") or "").strip()[:120]
+        ext4 = str(payload.get("external4th") or "").strip()[:120]
+        note = str(payload.get("clientNote") or "").strip()[:120]
+
+        if ext3.lower() == "none":
+            ext3 = ""
+        if ext4.lower() == "none":
+            ext4 = ""
+
+        now = utc_now_iso()
+        existing = self.get_doc(f"submissions/{stu['studentId']}")
+        doc = {
+            "studentId": stu["studentId"],
+            "email": stu["email"],
+            "ranks": int_ranks,
+            "mathModule": math_mod,
+            "external3rd": ext3,
+            "external4th": ext4,
+            "clientNote": note,
+            "submittedAt": existing["submittedAt"] if existing and existing.get("submittedAt") else now,
+            "updatedAt": now,
+        }
+        self.patch_doc(f"submissions/{stu['studentId']}", doc)
+
+        top3 = [
+            subjects[idx]
+            for r in range(1, min(4, m + 1))
+            for idx, val in enumerate(int_ranks)
+            if val == r
+        ]
+        self.create_doc(
+            "auditLogs",
+            {
+                "studentId": stu["studentId"],
+                "email": stu["email"],
+                "action": "stage1_update" if existing else "stage1_submit",
+                "stage": "stage1_open",
+                "summary": f"Top choices: {', '.join(top3)}"
+                + (f" | Ext3: {ext3}" if ext3 else "")
+                + (f" | Ext4: {ext4}" if ext4 else ""),
+                "createdAt": now,
+            },
+        )
+        return doc
+
+    def student_submit_appeal(
+        self,
+        student_id: str,
+        payload: dict[str, Any],
+        email: str | None = None,
+    ) -> dict[str, Any]:
+        if "override" in payload and payload.get("override") not in (None, ""):
+            raise PermissionError("PERMISSION_DENIED: Students cannot set override flags.")
+        stu = self._require_student(student_id, email=email)
+        self._check_window("stage2_open", "stage2Deadline")
+
+        drop_s = str(payload.get("dropSubject") or "").strip()[:80]
+        add_s = str(payload.get("addSubject") or "").strip()[:80]
+        backup_s = str(payload.get("backupAdd") or "").strip()[:80] or None
+        drop_2 = str(payload.get("dropSubject2") or "").strip()[:80] or None
+        add_2 = str(payload.get("addSubject2") or "").strip()[:80] or None
+        note = str(payload.get("note") or "").strip()
+
+        if not drop_s or not add_s:
+            raise ValueError("Both Drop and Add subjects are required.")
+        if drop_s == add_s:
+            raise ValueError("Drop subject and Add subject must be different.")
+        if backup_s and backup_s in (drop_s, add_s):
+            raise ValueError("Backup Add subject must differ from Drop and primary Add.")
+        if (drop_2 and not add_2) or (add_2 and not drop_2):
+            raise ValueError("Second appeal pair must specify both Drop and Add subjects.")
+        if drop_2 and add_2 and drop_2 == add_2:
+            raise ValueError("Second pair Drop and Add subjects must be different.")
+        if len(note) > 300:
+            raise ValueError("Reason note must be 300 characters or fewer.")
+
+        now = utc_now_iso()
+        existing = self.get_doc(f"appeals/{stu['studentId']}")
+        doc = {
+            "studentId": stu["studentId"],
+            "email": stu["email"],
+            "dropSubject": drop_s,
+            "addSubject": add_s,
+            "backupAdd": backup_s,
+            "dropSubject2": drop_2,
+            "addSubject2": add_2,
+            "note": note,
+            "submittedAt": existing["submittedAt"] if existing and existing.get("submittedAt") else now,
+            "updatedAt": now,
+        }
+        self.patch_doc(f"appeals/{stu['studentId']}", doc)
+        self.create_doc(
+            "auditLogs",
+            {
+                "studentId": stu["studentId"],
+                "email": stu["email"],
+                "action": "stage2_update" if existing else "stage2_submit",
+                "stage": "stage2_open",
+                "summary": f"{drop_s} -> {add_s}"
+                + (f" (backup: {backup_s})" if backup_s else "")
+                + (f"; {drop_2} -> {add_2}" if drop_2 and add_2 else ""),
+                "createdAt": now,
+            },
+        )
+        return doc
+
+    def student_withdraw_appeal(self, student_id: str, email: str | None = None) -> bool:
+        stu = self._require_student(student_id, email=email)
+        self._check_window("stage2_open", "stage2Deadline")
+        deleted = self.delete_doc(f"appeals/{stu['studentId']}")
+        if deleted:
+            self.create_doc(
+                "auditLogs",
+                {
+                    "studentId": stu["studentId"],
+                    "email": stu["email"],
+                    "action": "stage2_withdraw",
+                    "stage": "stage2_open",
+                    "summary": "Withdrew Stage 2 drop/add appeal.",
+                    "createdAt": utc_now_iso(),
+                },
+            )
+        return deleted
+
+
+# ---------------------------------------------------------------------------
+# High-Level Teacher Sync Orchestrators
+# ---------------------------------------------------------------------------
+
+
+def push_portal_config(
+    client: FirestoreRestClient | LocalPortalStore,
+    config: dict[str, Any],
+    admin_emails: list[str] | None = None,
+) -> dict[str, Any]:
+    """Push sanitized `/config/public` (and optionally `/config/admins`) to Firestore."""
+    clean_pub = sanitize_public_config_doc(config)
+    saved_pub = client.patch_doc("config/public", clean_pub)
+
+    saved_admins: dict[str, Any] | None = None
+    if admin_emails is not None:
+        cleaned_emails = sorted(
+            {
+                str(e).strip().lower()
+                for e in [*admin_emails, DEFAULT_BOOTSTRAP_ADMIN]
+                if str(e).strip() and "@" in str(e)
+            }
+        )
+        admin_doc = {"emails": cleaned_emails, "updatedAt": FirestoreTimestamp(utc_now_iso())}
+        assert_outbound_safe(admin_doc, context="config/admins")
+        saved_admins = client.patch_doc("config/admins", admin_doc)
+
+    return {
+        "ok": True,
+        "config": strip_for_json(saved_pub),
+        "admins": strip_for_json(saved_admins) if saved_admins is not None else None,
+        "synced_at": utc_now_iso(),
+    }
+
+
+def push_roster(
+    client: FirestoreRestClient | LocalPortalStore,
+    students: list[dict[str, Any]],
+    *,
+    excluded_ids: list[str] | set[str] | None = None,
+    domain: str = DEFAULT_SCHOOL_DOMAIN,
+    include_excluded: bool = False,
+) -> dict[str, Any]:
+    """Push sanitized `/students/{studentId}` roster documents (ZERO marks or ranks)."""
+    excl_set = {_clean_student_id(x) for x in (excluded_ids or []) if _clean_student_id(x)}
+    items: list[tuple[str, dict[str, Any]]] = []
+    skipped_excluded = 0
+    seen_ids: set[str] = set()
+
+    for st in students or []:
+        sid = _clean_student_id(
+            st.get("studentId")
+            if st.get("studentId") not in (None, "")
+            else (st.get("id_str") if st.get("id_str") not in (None, "") else st.get("id"))
+        )
+        if not sid or sid in seen_ids:
+            continue
+        if not include_excluded and (sid in excl_set or bool(st.get("excluded"))):
+            skipped_excluded += 1
+            continue
+        clean_doc = sanitize_student_roster_doc(st, domain=domain, include_excluded=include_excluded)
+        if clean_doc is None:
+            skipped_excluded += 1
+            continue
+        seen_ids.add(sid)
+        items.append((f"students/{sid}", clean_doc))
+
+    written = client.batch_write_docs(items)
+    return {
+        "ok": True,
+        "pushed_count": written,
+        "skipped_excluded": skipped_excluded,
+        "synced_at": utc_now_iso(),
+    }
+
+
+def fetch_submission_status(
+    client: FirestoreRestClient | LocalPortalStore,
+    roster_students: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Return per-class submitted vs pending counts and missing students list."""
+    pub_cfg = client.get_doc("config/public")
+    if roster_students is not None:
+        roster = [
+            d
+            for st in roster_students
+            if (d := sanitize_student_roster_doc(st)) is not None
+        ]
+    else:
+        roster = client.list_docs("students")
+
+    submissions = client.list_docs("submissions")
+    appeals = client.list_docs("appeals")
+
+    sub_by_id: dict[str, dict[str, Any]] = {}
+    for sub in submissions:
+        sid = _clean_student_id(sub.get("studentId"))
+        if sid:
+            sub_by_id[sid] = sub
+
+    roster_by_id: dict[str, dict[str, Any]] = {}
+    by_class: dict[str, dict[str, Any]] = {}
+    missing_students: list[dict[str, Any]] = []
+    submitted_ids: list[str] = []
+
+    sorted_roster = sorted(
+        roster,
+        key=lambda r: (str(r.get("class") or ""), int(r.get("num") or 0), str(r.get("studentId") or "")),
+    )
+
+    for st in sorted_roster:
+        sid = _clean_student_id(st.get("studentId"))
+        if not sid:
+            continue
+        roster_by_id[sid] = st
+        cls_name = str(st.get("class") or "Unassigned")
+        entry = by_class.setdefault(
+            cls_name,
+            {"class": cls_name, "total": 0, "submitted": 0, "pending": 0, "pct": 0.0},
+        )
+        entry["total"] += 1
+        if sid in sub_by_id:
+            entry["submitted"] += 1
+            submitted_ids.append(sid)
+        else:
+            entry["pending"] += 1
+            missing_students.append(
+                {
+                    "studentId": sid,
+                    "class": cls_name,
+                    "num": int(st.get("num") or 0),
+                    "name": str(st.get("name") or ""),
+                    "chiName": str(st.get("chiName") or ""),
+                    "email": str(st.get("email") or ""),
+                }
+            )
+
+    class_rows = []
+    for cls_name in sorted(by_class.keys()):
+        row = by_class[cls_name]
+        row["pct"] = round((row["submitted"] / row["total"]) * 100.0, 1) if row["total"] else 0.0
+        class_rows.append(row)
+
+    extra_ids = sorted(sid for sid in sub_by_id if sid not in roster_by_id)
+    total_roster = len(roster_by_id)
+    total_submitted = len(submitted_ids)
+
+    return {
+        "ok": True,
+        "stage": (pub_cfg or {}).get("stage", "closed"),
+        "config": strip_for_json(pub_cfg) if pub_cfg else None,
+        "total_roster": total_roster,
+        "submitted_count": total_submitted,
+        "pending_count": max(0, total_roster - total_submitted),
+        "submitted_pct": round((total_submitted / total_roster) * 100.0, 1) if total_roster else 0.0,
+        "by_class": class_rows,
+        "missing_students": missing_students,
+        "submitted_ids": submitted_ids,
+        "extra_submission_ids": extra_ids,
+        "appeals_count": len(appeals),
+        "checked_at": utc_now_iso(),
+    }
+
+
+def build_stage1_submissions_csv_bytes(
+    roster_rows: list[dict[str, Any]],
+    submissions_by_id: dict[str, dict[str, Any]],
+    subjects: list[str],
+    external_options: list[str] | None = None,
+) -> bytes:
+    """Serialize verified Stage 1 Firestore submissions to a UTF-8 BOM backup CSV.
+
+    Compatible directly with `allocator.parsers.parse_student_choices`.
+    """
+    offered_lower = {str(s).strip().lower() for s in subjects}
+    ext_cols = [c for c in (external_options or []) if str(c).strip().lower() not in offered_lower]
+    for sub in submissions_by_id.values():
+        for field in ("external3rd", "external4th"):
+            val = str(sub.get(field) or "").strip()
+            if (
+                val
+                and val.lower() != "none"
+                and val.lower() not in offered_lower
+                and val not in ext_cols
+            ):
+                ext_cols.append(val)
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    header = [
+        "Class",
+        "#",
+        "ID",
+        "Name",
+        "姓名",
+        "Email",
+        *subjects,
+        *ext_cols,
+        "Math Module",
+        "Submitted At",
+    ]
+    writer.writerow(header)
+
+    for st in roster_rows:
+        sid = _clean_student_id(st.get("studentId"))
+        sub = submissions_by_id.get(sid)
+        if not sub:
+            continue
+        ranks = sub.get("ranks") or []
+        if len(ranks) != len(subjects):
+            continue
+        ext3 = str(sub.get("external3rd") or "").strip()
+        ext4 = str(sub.get("external4th") or "").strip()
+        ext_cells: list[str] = []
+        for col in ext_cols:
+            if ext3 and ext3.lower() == col.lower():
+                ext_cells.append(f"Yes, {col} as a 3rd elective")
+            elif ext4 and ext4.lower() == col.lower():
+                ext_cells.append(f"Yes, {col} as a 4th elective")
+            else:
+                ext_cells.append("")
+
+        writer.writerow(
+            [
+                st.get("class") or "",
+                st.get("num") or "",
+                sid,
+                st.get("name") or "",
+                st.get("chiName") or "",
+                sub.get("email") or st.get("email") or "",
+                *[rank_ordinal(int(r)) for r in ranks],
+                *ext_cells,
+                str(sub.get("mathModule") or "").strip(),
+                str(sub.get("updatedAt") or sub.get("submittedAt") or ""),
+            ]
+        )
+
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def pull_stage1_submissions(
+    client: FirestoreRestClient | LocalPortalStore,
+    *,
+    subjects: list[str] | None = None,
+    roster_students: list[dict[str, Any]] | None = None,
+    filename: str | None = None,
+    backup_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Pull Stage 1 choices from Firestore and build a clean Stage 1 cohort + backup CSV."""
+    pub_cfg = client.get_doc("config/public") or {}
+    offered = list(subjects or pub_cfg.get("offeredSubjects") or [])
+    if not offered:
+        raise ValueError("No offeredSubjects found in /config/public or request.")
+
+    if roster_students is not None:
+        roster = [
+            d
+            for st in roster_students
+            if (d := sanitize_student_roster_doc(st)) is not None
+        ]
+    else:
+        roster = client.list_docs("students")
+
+    roster_sorted = sorted(
+        roster,
+        key=lambda r: (str(r.get("class") or ""), int(r.get("num") or 0), str(r.get("studentId") or "")),
+    )
+    roster_by_id = {_clean_student_id(r.get("studentId")): r for r in roster_sorted if _clean_student_id(r.get("studentId"))}
+
+    raw_subs = client.list_docs("submissions")
+    valid_subs: dict[str, dict[str, Any]] = {}
+    invalid_subs: list[dict[str, Any]] = []
+    m = len(offered)
+
+    for sub in raw_subs:
+        sid = _clean_student_id(sub.get("studentId"))
+        if not sid:
+            invalid_subs.append({"studentId": "", "reason": "Missing studentId"})
+            continue
+        if sid not in roster_by_id:
+            invalid_subs.append({"studentId": sid, "reason": "Not found in portal roster"})
+            continue
+        ranks = sub.get("ranks")
+        if not isinstance(ranks, list) or len(ranks) != m:
+            invalid_subs.append({"studentId": sid, "reason": f"Expected {m} ranks, got {len(ranks) if isinstance(ranks, list) else 'non-list'}"})
+            continue
+        try:
+            int_ranks = [int(r) for r in ranks]
+        except (TypeError, ValueError):
+            invalid_subs.append({"studentId": sid, "reason": "Non-integer rank value"})
+            continue
+        if set(int_ranks) != set(range(1, m + 1)):
+            invalid_subs.append({"studentId": sid, "reason": f"Ranks are not a valid permutation of 1..{m}"})
+            continue
+        sub_copy = dict(sub)
+        sub_copy["ranks"] = int_ranks
+        valid_subs[sid] = sub_copy
+
+    if not valid_subs:
+        raise ValueError("No valid Stage 1 student submissions found in portal yet.")
+
+    ext_pool: list[str] = []
+    for opt in [*(pub_cfg.get("external3rdOptions") or []), *(pub_cfg.get("external4thOptions") or [])]:
+        o = str(opt).strip()
+        # Exclude subjects already in offered in-school subject list from external column headers
+        if o and o not in ext_pool and o.lower() not in {s.lower() for s in offered}:
+            ext_pool.append(o)
+
+    csv_bytes = build_stage1_submissions_csv_bytes(roster_sorted, valid_subs, offered, ext_pool)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    school_year = re.sub(r"[^A-Za-z0-9_-]+", "_", str(pub_cfg.get("schoolYear") or "portal"))
+    out_filename = filename or f"Firebase_Stage1_Choices_{school_year}_{stamp}.csv"
+
+    cohort = parse_student_choices(csv_bytes, out_filename)
+    # Attach exact math_module, email, and submission timestamps for teacher review
+    for st in cohort["students"]:
+        sub = valid_subs.get(st["id_str"])
+        if sub:
+            st["email"] = str(sub.get("email") or st.get("email") or "")
+            st["math_module"] = str(sub.get("mathModule") or "")
+            st["submitted_at"] = str(sub.get("updatedAt") or sub.get("submittedAt") or "")
+            # Also handle edge case where student chose an in-school subject (e.g. VA) as external 4th
+            ext4 = str(sub.get("external4th") or "").strip()
+            if ext4 and ext4.lower() != "none" and ext4 not in st.get("external_4th", []):
+                st["external_4th"] = [*st.get("external_4th", []), ext4]
+            ext3 = str(sub.get("external3rd") or "").strip()
+            if ext3 and ext3.lower() != "none" and ext3 not in st.get("external_3rd", []):
+                st["external_3rd"] = [*st.get("external_3rd", []), ext3]
+
+    backup_path_str: str | None = None
+    if backup_dir is not None:
+        bdir = Path(backup_dir)
+        bdir.mkdir(parents=True, exist_ok=True)
+        bpath = bdir / out_filename
+        bpath.write_bytes(csv_bytes)
+        backup_path_str = str(bpath)
+
+    missing = [
+        {
+            "studentId": r["studentId"],
+            "class": r.get("class") or "",
+            "num": int(r.get("num") or 0),
+            "name": r.get("name") or "",
+            "chiName": r.get("chiName") or "",
+            "email": r.get("email") or "",
+        }
+        for r in roster_sorted
+        if _clean_student_id(r.get("studentId")) not in valid_subs
+    ]
+
+    return {
+        "ok": True,
+        "cohort": cohort,
+        "submitted_count": len(valid_subs),
+        "total_roster": len(roster_by_id),
+        "missing_count": len(missing),
+        "missing_students": missing,
+        "invalid_submissions": invalid_subs,
+        "backup_filename": out_filename,
+        "backup_csv_base64": base64.b64encode(csv_bytes).decode("ascii"),
+        "backup_path": backup_path_str,
+        "pulled_at": utc_now_iso(),
+    }
+
+
+def publish_round1_results(
+    client: FirestoreRestClient | LocalPortalStore,
+    scenario: dict[str, Any],
+    *,
+    flip_stage: str | None = "round1_published",
+    published_at: str | None = None,
+) -> dict[str, Any]:
+    """Publish strictly sanitized Round 1 individual assignments to `/results/{studentId}`."""
+    students = scenario.get("students") or []
+    if not students:
+        raise ValueError("Scenario contains no student assignments to publish.")
+
+    pub_ts = normalize_iso_timestamp(published_at or utc_now_iso())
+    items: list[tuple[str, dict[str, Any]]] = []
+    for st in students:
+        clean_doc = sanitize_result_doc(st, is_final=False, published_at=pub_ts)
+        items.append((f"results/{clean_doc['studentId']}", clean_doc))
+
+    written = client.batch_write_docs(items)
+
+    stage_updated: str | None = None
+    if flip_stage:
+        if flip_stage not in VALID_PORTAL_STAGES:
+            raise ValueError(f"Invalid flip_stage '{flip_stage}'.")
+        existing_cfg = client.get_doc("config/public")
+        if existing_cfg is not None:
+            existing_cfg["stage"] = flip_stage
+            if not existing_cfg.get("offeredSubjects") and scenario.get("offered_subjects"):
+                existing_cfg["offeredSubjects"] = list(scenario["offered_subjects"])
+            client.patch_doc("config/public", sanitize_public_config_doc(existing_cfg))
+        else:
+            client.patch_doc(
+                "config/public",
+                sanitize_public_config_doc(
+                    {
+                        "stage": flip_stage,
+                        "offeredSubjects": list(scenario.get("offered_subjects") or []),
+                    }
+                ),
+            )
+        stage_updated = flip_stage
+
+    return {
+        "ok": True,
+        "published_count": written,
+        "scenario_label": str(scenario.get("label") or scenario.get("slug") or ""),
+        "stage": stage_updated,
+        "published_at": pub_ts,
+    }
+
+
+def pull_stage2_appeals(
+    client: FirestoreRestClient | LocalPortalStore,
+    baseline: dict[str, Any],
+) -> dict[str, Any]:
+    """Pull student appeals from `/appeals/*` and validate against local Round 1 baseline.
+
+    Defense-in-depth: ALWAYS resets `override` to `'auto'` regardless of remote doc contents.
+    """
+    if not baseline or not baseline.get("students"):
+        raise ValueError("Load a Round 1 baseline before pulling Stage 2 appeals.")
+
+    docs = client.list_docs("appeals")
+    docs_sorted = sorted(
+        docs,
+        key=lambda d: (str(d.get("submittedAt") or ""), str(d.get("studentId") or "")),
+    )
+
+    raw_appeals: list[dict[str, Any]] = []
+    for idx, doc in enumerate(docs_sorted, start=1):
+        sid = _clean_student_id(doc.get("studentId"))
+        raw_appeals.append(
+            {
+                "row": idx,
+                "appeal_id": f"FB-{idx:03d}",
+                "student_id": sid,
+                "drop_subject": doc.get("dropSubject") or "",
+                "add_subject": doc.get("addSubject") or "",
+                "backup_add": doc.get("backupAdd") or None,
+                "drop_subject_2": doc.get("dropSubject2") or None,
+                "add_subject_2": doc.get("addSubject2") or None,
+                "override": "auto",  # Never trust student-side override field
+                "note": str(doc.get("note") or "")[:300],
+            }
+        )
+
+    validated = validate_appeals(raw_appeals, baseline)
+    return {
+        "ok": True,
+        "raw_count": len(docs),
+        "appeals": validated["appeals"],
+        "validation": validated,
+        "pulled_at": utc_now_iso(),
+    }
+
+
+def publish_final_results(
+    client: FirestoreRestClient | LocalPortalStore,
+    stage2_result: dict[str, Any],
+    *,
+    baseline: dict[str, Any] | None = None,
+    flip_stage: str | None = "final_published",
+    published_at: str | None = None,
+) -> dict[str, Any]:
+    """Publish strictly sanitized Stage 2 final assignments & appeal outcomes."""
+    students = stage2_result.get("students") or []
+    if not students:
+        raise ValueError("Stage 2 result contains no student assignments to publish.")
+
+    pub_ts = normalize_iso_timestamp(published_at or utc_now_iso())
+
+    r1_by_id: dict[str, dict[str, Any]] = {}
+    if baseline and baseline.get("students"):
+        for bs in baseline["students"]:
+            bid = _clean_student_id(bs.get("id_str") or bs.get("id"))
+            if bid:
+                r1_by_id[bid] = bs
+
+    existing_by_id: dict[str, dict[str, Any]] = {}
+    if not r1_by_id:
+        for ex in client.list_docs("results"):
+            eid = _clean_student_id(ex.get("studentId"))
+            if eid:
+                existing_by_id[eid] = ex
+
+    audit_by_id: dict[str, list[dict[str, Any]]] = {}
+    for item in stage2_result.get("appeal_audit") or []:
+        aid = _clean_student_id(item.get("student_id"))
+        if aid:
+            audit_by_id.setdefault(aid, []).append(item)
+
+    items: list[tuple[str, dict[str, Any]]] = []
+    for st in students:
+        sid = _clean_student_id(st.get("id_str") or st.get("id") or st.get("studentId"))
+        clean_doc = sanitize_result_doc(
+            st,
+            is_final=True,
+            round1_student=r1_by_id.get(sid),
+            existing_result_doc=existing_by_id.get(sid),
+            appeal_audit_items=audit_by_id.get(sid),
+            published_at=pub_ts,
+        )
+        items.append((f"results/{clean_doc['studentId']}", clean_doc))
+
+    written = client.batch_write_docs(items)
+
+    stage_updated: str | None = None
+    if flip_stage:
+        if flip_stage not in VALID_PORTAL_STAGES:
+            raise ValueError(f"Invalid flip_stage '{flip_stage}'.")
+        existing_cfg = client.get_doc("config/public")
+        if existing_cfg is not None:
+            existing_cfg["stage"] = flip_stage
+            client.patch_doc("config/public", sanitize_public_config_doc(existing_cfg))
+        else:
+            client.patch_doc(
+                "config/public",
+                sanitize_public_config_doc(
+                    {
+                        "stage": flip_stage,
+                        "offeredSubjects": list(stage2_result.get("subjects") or []),
+                    }
+                ),
+            )
+        stage_updated = flip_stage
+
+    return {
+        "ok": True,
+        "published_count": written,
+        "appeals_notified": len(audit_by_id),
+        "stage": stage_updated,
+        "published_at": pub_ts,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Local .portal_config.json Persistence (Gitignored, never stores ID tokens)
+# ---------------------------------------------------------------------------
+
+
+def parse_firebase_config_input(raw: Any) -> dict[str, str]:
+    """Parse either a dict, pure JSON, or pasted JS `const firebaseConfig = { ... };` snippet."""
+    if isinstance(raw, dict):
+        obj = raw
+    else:
+        text = str(raw or "").strip()
+        if not text:
+            return {}
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            # Handle pasted Firebase Console JS snippet with unquoted keys / single quotes / trailing commas
+            m = re.search(r"\{[\s\S]*\}", text)
+            if not m:
+                raise ValueError("Could not locate a JSON object in firebaseConfig input.")
+            snippet = m.group(0)
+            snippet = re.sub(r"//.*", "", snippet)
+            snippet = re.sub(r"'([^']*)'", r'"\1"', snippet)
+            snippet = re.sub(r"([{\[,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:", r'\1"\2":', snippet)
+            snippet = re.sub(r",\s*([}\]])", r"\1", snippet)
+            obj = json.loads(snippet)
+
+    if not isinstance(obj, dict):
+        raise ValueError("firebaseConfig must be a JSON object.")
+
+    cleaned: dict[str, str] = {}
+    for key in ALLOWED_FIREBASE_WEB_CONFIG_KEYS:
+        if key in obj and obj[key] not in (None, ""):
+            cleaned[key] = str(obj[key]).strip()
+    return cleaned
+
+
+def load_local_portal_config(config_path: Path) -> dict[str, Any]:
+    """Read local `.portal_config.json` safely with defaults."""
+    default: dict[str, Any] = {
+        "firebaseConfig": {},
+        "schoolDomain": DEFAULT_SCHOOL_DOMAIN,
+        "adminEmails": [DEFAULT_BOOTSTRAP_ADMIN],
+        "portalSettings": {
+            "schoolYear": "2026-2027",
+            "offeredSubjects": [],
+            "external3rdOptions": list(DEFAULT_EXTERNAL_3RD_OPTIONS),
+            "external4thOptions": list(DEFAULT_EXTERNAL_4TH_OPTIONS),
+            "askMathModule": True,
+            "stage": "closed",
+            "stage1Deadline": "",
+            "stage2Deadline": "",
+            "announcement": "",
+        },
+        "hostingUrl": "",
+    }
+    if not config_path.is_file():
+        return default
+    try:
+        loaded = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            return default
+        out = copy.deepcopy(default)
+        if isinstance(loaded.get("firebaseConfig"), dict):
+            out["firebaseConfig"] = parse_firebase_config_input(loaded["firebaseConfig"])
+        if loaded.get("schoolDomain"):
+            out["schoolDomain"] = str(loaded["schoolDomain"]).strip().lower()
+        if isinstance(loaded.get("adminEmails"), list):
+            out["adminEmails"] = [
+                str(e).strip().lower() for e in loaded["adminEmails"] if str(e).strip()
+            ] or [DEFAULT_BOOTSTRAP_ADMIN]
+        if isinstance(loaded.get("portalSettings"), dict):
+            out["portalSettings"].update(loaded["portalSettings"])
+        if loaded.get("hostingUrl"):
+            out["hostingUrl"] = str(loaded["hostingUrl"]).strip()
+        return out
+    except Exception:
+        return default
+
+
+def save_local_portal_config(
+    config_path: Path,
+    payload: dict[str, Any],
+    *,
+    firebase_public_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Save `.portal_config.json` locally (and optionally update gitignored firebase-config.js)."""
+    current = load_local_portal_config(config_path)
+
+    if "firebaseConfig" in payload:
+        current["firebaseConfig"] = parse_firebase_config_input(payload["firebaseConfig"])
+    if "schoolDomain" in payload and str(payload["schoolDomain"]).strip():
+        current["schoolDomain"] = str(payload["schoolDomain"]).strip().lower()
+    if "adminEmails" in payload:
+        raw_admins = payload["adminEmails"]
+        if isinstance(raw_admins, str):
+            raw_list = [x.strip() for x in re.split(r"[,;\n]+", raw_admins) if x.strip()]
+        elif isinstance(raw_admins, list):
+            raw_list = [str(x).strip() for x in raw_admins if str(x).strip()]
+        else:
+            raw_list = []
+        current["adminEmails"] = sorted({e.lower() for e in [*raw_list, DEFAULT_BOOTSTRAP_ADMIN] if "@" in e})
+    if isinstance(payload.get("portalSettings"), dict):
+        ps = dict(current["portalSettings"])
+        ps.update(payload["portalSettings"])
+        current["portalSettings"] = ps
+    if "hostingUrl" in payload:
+        current["hostingUrl"] = str(payload["hostingUrl"] or "").strip()
+    elif current["firebaseConfig"].get("projectId") and not current["hostingUrl"]:
+        current["hostingUrl"] = f"https://{current['firebaseConfig']['projectId']}.web.app"
+
+    config_path.write_text(json.dumps(current, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    # Optionally write gitignored firebase/public/firebase-config.js for one-click deploy
+    if firebase_public_dir is not None and payload.get("writeHostingConfig") and current["firebaseConfig"].get("projectId"):
+        firebase_public_dir.mkdir(parents=True, exist_ok=True)
+        cfg_js = (
+            "// Auto-generated by Subject Allocator (gitignored — do not commit).\n"
+            f"window.__FIREBASE_CONFIG__ = {json.dumps(current['firebaseConfig'], indent=2)};\n"
+            f"window.__PORTAL_SCHOOL_DOMAIN__ = {json.dumps(current['schoolDomain'])};\n"
+        )
+        (firebase_public_dir / "firebase-config.js").write_text(cfg_js, encoding="utf-8")
+
+        rc_path = firebase_public_dir.parent / ".firebaserc"
+        rc_obj = {"projects": {"default": current["firebaseConfig"]["projectId"]}}
+        rc_path.write_text(json.dumps(rc_obj, indent=2) + "\n", encoding="utf-8")
+
+    return current

@@ -1350,14 +1350,169 @@
   width: 100%;
 }
 
+/* Student Portal · Firebase Sync Workspace (single containment level) */
+.portal-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  font-size: var(--text-xs);
+  color: var(--color-ink-2);
+  cursor: pointer;
+}
+
+.portal-check input {
+  accent-color: var(--color-accent);
+  width: 15px;
+  height: 15px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.portal-preview-box {
+  margin-top: var(--space-sm);
+  padding: var(--space-md);
+  border-radius: var(--radius-input);
+  background: var(--color-surface);
+  border: var(--rule-hair) solid var(--color-rule);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.portal-preview-box__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+}
+
+.portal-preview-box__head h4 {
+  margin: 0;
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--color-ink);
+}
+
+.portal-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-sm);
+}
+
+.portal-field--wide {
+  grid-column: span 2;
+}
+
+.portal-settings-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-md);
+  flex-wrap: wrap;
+}
+
+.portal-field--grow {
+  flex: 1 1 320px;
+}
+
+.portal-sim-strip {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  flex-wrap: wrap;
+  padding: var(--space-xs) var(--space-sm);
+  border-radius: var(--radius-input);
+  background: var(--color-paper-3);
+  font-size: var(--text-xs);
+  color: var(--color-ink-2);
+}
+
+.portal-sim-strip__label {
+  font-weight: 500;
+  margin-right: var(--space-2xs);
+}
+
+.portal-progress-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.3fr);
+  gap: var(--space-lg);
+}
+
+.portal-missing-wrap {
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.portal-bar-cell {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.portal-bar {
+  flex: 1 1 80px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--color-paper-3);
+  overflow: hidden;
+}
+
+.portal-bar__fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent);
+}
+
+.portal-bridge-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-md);
+}
+
+.bridge-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-sm);
+  padding: var(--space-md);
+  border-radius: var(--radius-input);
+  background: var(--color-surface);
+  border: var(--rule-hair) solid var(--color-rule);
+}
+
+.bridge-item .btn {
+  margin-top: auto;
+  width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: var(--control-height);
+  padding-block: var(--space-xs);
+  line-height: 1.25;
+}
+
+.muted-cell {
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  text-align: center;
+  padding-block: var(--space-md);
+}
+
 /* Responsive adjustments */
 @media (max-width: 60rem) {
   .app-header__inner {
     flex-wrap: wrap;
   }
   .setup-grid,
-  .repeaters-grid {
+  .repeaters-grid,
+  .portal-progress-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .portal-settings-grid,
+  .portal-bridge-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .portal-field--wide {
+    grid-column: span 2;
   }
   .kpi-row {
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1376,7 +1531,14 @@
   .stage-switcher {
     width: 100%;
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .portal-settings-grid,
+  .portal-bridge-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .portal-field--wide {
+    grid-column: span 1;
   }
   .stage-switcher__btn {
     white-space: normal;

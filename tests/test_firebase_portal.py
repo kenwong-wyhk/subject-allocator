@@ -1,0 +1,955 @@
+"""Comprehensive tests for Option A Firebase Student Portal, Privacy Firewall, and Local Simulator."""
+
+from __future__ import annotations
+
+import json
+import re
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from allocator.appeals import solve_appeals
+from allocator.firebase_sync import (
+    ALLOWED_ASSIGNMENT_KEYS,
+    ALLOWED_PUBLIC_CONFIG_KEYS,
+    ALLOWED_RESULT_KEYS,
+    ALLOWED_ROSTER_KEYS,
+    FORBIDDEN_SENSITIVE_KEYS,
+    FirestoreRestClient,
+    FirestoreTimestamp,
+    LocalPortalStore,
+    PrivacyViolationError,
+    assert_outbound_safe,
+    fetch_submission_status,
+    firestore_doc_to_py,
+    parse_firebase_config_input,
+    publish_final_results,
+    publish_round1_results,
+    pull_stage1_submissions,
+    pull_stage2_appeals,
+    push_portal_config,
+    push_roster,
+    py_to_firestore_fields,
+    sanitize_appeal_explanation,
+    sanitize_public_config_doc,
+    sanitize_result_doc,
+    sanitize_student_roster_doc,
+)
+from allocator.parsers import (
+    baseline_from_stage1_scenario,
+    parse_allocation_order,
+    parse_student_choices,
+)
+from allocator.sample_data import generate_sample_csvs
+from allocator.solver import solve_scenarios
+from app import create_server
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _collect_all_keys(obj: Any) -> set[str]:
+    """Recursively collect every dict key name (lowercased) inside a nested payload."""
+    keys: set[str] = set()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            keys.add(str(k).lower())
+            keys.update(_collect_all_keys(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            keys.update(_collect_all_keys(item))
+    return keys
+
+
+class MockFirestoreServer:
+    """In-process pure-stdlib HTTP mock of Cloud Firestore v1 REST API."""
+
+    def __init__(self, project_id: str = "demo-wyhk-portal", expected_token: str = "test-id-token", support_commit: bool = True) -> None:
+        self.project_id = project_id
+        self.expected_token = expected_token
+        self.support_commit = support_commit
+        self.docs: dict[str, dict[str, Any]] = {}  # "collection/docId" -> raw REST fields dict
+        self.lock = threading.Lock()
+        self.prefix = f"/v1/projects/{project_id}/databases/(default)/documents"
+        self.doc_name_prefix = f"projects/{project_id}/databases/(default)/documents"
+
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send(self, code: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _check_auth(self) -> bool:
+                if not parent.expected_token:
+                    return True
+                hdr = self.headers.get("Authorization", "")
+                if hdr != f"Bearer {parent.expected_token}":
+                    self._send(HTTPStatus.UNAUTHORIZED, {"error": {"message": "Invalid Bearer token"}})
+                    return False
+                return True
+
+            def _read_body(self) -> dict[str, Any]:
+                n = int(self.headers.get("Content-Length", "0"))
+                return json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+
+            def do_GET(self) -> None:
+                if not self._check_auth():
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                if not parsed.path.startswith(parent.prefix):
+                    self._send(HTTPStatus.NOT_FOUND, {"error": {"message": "Unknown prefix"}})
+                    return
+                rel = parsed.path[len(parent.prefix) :].strip("/")
+                parts = [urllib.parse.unquote(p) for p in rel.split("/") if p]
+                if len(parts) == 2:
+                    key = f"{parts[0]}/{parts[1]}"
+                    with parent.lock:
+                        fields = parent.docs.get(key)
+                    if fields is None:
+                        self._send(HTTPStatus.NOT_FOUND, {"error": {"message": f"{key} not found"}})
+                        return
+                    self._send(HTTPStatus.OK, {"name": f"{parent.doc_name_prefix}/{key}", "fields": fields})
+                    return
+                if len(parts) == 1:
+                    col = parts[0]
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    page_size = int(qs.get("pageSize", ["300"])[0])
+                    start_idx = int(qs.get("pageToken", ["0"])[0])
+                    with parent.lock:
+                        matched = sorted(
+                            ((k, v) for k, v in parent.docs.items() if k.startswith(f"{col}/")),
+                            key=lambda kv: kv[0],
+                        )
+                    page = matched[start_idx : start_idx + page_size]
+                    out: dict[str, Any] = {
+                        "documents": [
+                            {"name": f"{parent.doc_name_prefix}/{k}", "fields": v}
+                            for k, v in page
+                        ]
+                    }
+                    if start_idx + page_size < len(matched):
+                        out["nextPageToken"] = str(start_idx + page_size)
+                    self._send(HTTPStatus.OK, out)
+                    return
+                self._send(HTTPStatus.BAD_REQUEST, {"error": {"message": f"Bad path: {rel}"}})
+
+            def do_PATCH(self) -> None:
+                if not self._check_auth():
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                rel = parsed.path[len(parent.prefix) :].strip("/")
+                parts = [urllib.parse.unquote(p) for p in rel.split("/") if p]
+                if len(parts) != 2:
+                    self._send(HTTPStatus.BAD_REQUEST, {"error": {"message": "Expected collection/docId"}})
+                    return
+                key = f"{parts[0]}/{parts[1]}"
+                body = self._read_body()
+                fields = body.get("fields") or {}
+                qs = urllib.parse.parse_qs(parsed.query)
+                mask = qs.get("updateMask.fieldPaths")
+                with parent.lock:
+                    if mask and key in parent.docs:
+                        merged = dict(parent.docs[key])
+                        for f in mask:
+                            if f in fields:
+                                merged[f] = fields[f]
+                        parent.docs[key] = merged
+                    else:
+                        parent.docs[key] = fields
+                    saved = parent.docs[key]
+                self._send(HTTPStatus.OK, {"name": f"{parent.doc_name_prefix}/{key}", "fields": saved})
+
+            def do_POST(self) -> None:
+                if not self._check_auth():
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == f"{parent.prefix}:commit":
+                    if not parent.support_commit:
+                        self._send(HTTPStatus.NOT_IMPLEMENTED, {"error": {"message": ":commit disabled"}})
+                        return
+                    body = self._read_body()
+                    writes = body.get("writes") or []
+                    with parent.lock:
+                        for w in writes:
+                            upd = w.get("update") or {}
+                            name = str(upd.get("name") or "")
+                            if name.startswith(parent.doc_name_prefix + "/"):
+                                key = name[len(parent.doc_name_prefix) + 1 :]
+                                parent.docs[key] = upd.get("fields") or {}
+                    self._send(HTTPStatus.OK, {"writeResults": [{} for _ in writes]})
+                    return
+
+                rel = parsed.path[len(parent.prefix) :].strip("/")
+                qs = urllib.parse.parse_qs(parsed.query)
+                doc_id = (qs.get("documentId") or [f"auto_{len(parent.docs) + 1}"])[0]
+                key = f"{rel}/{doc_id}"
+                body = self._read_body()
+                fields = body.get("fields") or {}
+                with parent.lock:
+                    parent.docs[key] = fields
+                self._send(HTTPStatus.OK, {"name": f"{parent.doc_name_prefix}/{key}", "fields": fields})
+
+            def do_DELETE(self) -> None:
+                if not self._check_auth():
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                rel = parsed.path[len(parent.prefix) :].strip("/")
+                with parent.lock:
+                    existed = parent.docs.pop(rel, None) is not None
+                if not existed:
+                    self._send(HTTPStatus.NOT_FOUND, {"error": {"message": "Not found"}})
+                    return
+                self._send(HTTPStatus.OK, {})
+
+        ThreadingHTTPServer.allow_reuse_address = True
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}{self.prefix}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def put_py_doc(self, path: str, data: dict[str, Any]) -> None:
+        with self.lock:
+            self.docs[path] = py_to_firestore_fields(data)
+
+    def all_py_docs(self) -> dict[str, dict[str, Any]]:
+        with self.lock:
+            return {k: firestore_doc_to_py({"fields": v}) for k, v in self.docs.items()}
+
+
+class TestPrivacyFirewall(unittest.TestCase):
+    """Strict Option A outbound sanitizer & forbidden-key firewall tests."""
+
+    REQUIRED_SENSITIVE_KEYS = (
+        "marks",
+        "average_score",
+        "merit_rank",
+        "order_ranks",
+        "cutoff_rank",
+        "cutoff_raw",
+        "excluded_candidates",
+        "is_f4_repeater",
+    )
+
+    def test_assert_outbound_safe_blocks_every_sensitive_key(self) -> None:
+        for key in self.REQUIRED_SENSITIVE_KEYS:
+            with self.subTest(key=key):
+                with self.assertRaises(PrivacyViolationError):
+                    assert_outbound_safe({"studentId": "260001", key: 123})
+                with self.assertRaises(PrivacyViolationError):
+                    assert_outbound_safe({"nested": [{"deep": {key: "secret"}}]})
+
+    def test_roster_sanitizer_strips_all_sensitive_fields_and_skips_excluded(self) -> None:
+        bloated_student = {
+            "class": "3W",
+            "num": 12,
+            "id": 260012,
+            "id_str": "260012",
+            "name": "Chan Tai Man",
+            "chi_name": "陳大文",
+            "ranks": [1, 2, 3, 4],
+            "marks": {"Phy": 91.5, "Chem": 88.0},
+            "average_score": 89.2,
+            "merit_rank": 3,
+            "order_ranks": {"Phy": 3},
+            "cutoff_rank": 25,
+            "cutoff_raw": 71.0,
+            "excluded_candidates": ["260099"],
+            "is_f4_repeater": True,
+            "priority_tier": 1,
+            "priority_rank": 1,
+            "excluded": False,
+        }
+        doc = sanitize_student_roster_doc(bloated_student)
+        self.assertIsNotNone(doc)
+        assert doc is not None
+        self.assertEqual(set(doc.keys()), ALLOWED_ROSTER_KEYS)
+        self.assertEqual(doc["email"], "s260012@wahyan.edu.hk")
+        self.assertEqual(doc["studentId"], "260012")
+        self.assertEqual(doc["chiName"], "陳大文")
+        self.assertTrue(_collect_all_keys(doc).isdisjoint(FORBIDDEN_SENSITIVE_KEYS))
+        self.assertNotIn("ranks", doc)
+
+        # Excluded F3 repeater returns None by default
+        bloated_student["excluded"] = True
+        self.assertIsNone(sanitize_student_roster_doc(bloated_student))
+        # Explicit email preserved when included
+        bloated_student["email"] = "custom.alias@wahyan.edu.hk"
+        inc = sanitize_student_roster_doc(bloated_student, include_excluded=True)
+        self.assertIsNotNone(inc)
+        self.assertEqual(inc["email"], "custom.alias@wahyan.edu.hk")
+
+    def test_result_sanitizer_strips_ranks_marks_and_classmate_swap_names(self) -> None:
+        bloated_r1 = {
+            "id_str": "260003",
+            "name": "Wong Wing Kit",
+            "marks": {"Phy": 88},
+            "average_score": 84.5,
+            "is_f4_repeater": False,
+            "priority_tier": 2,
+            "rank_sum": 3,
+            "max_rank": 2,
+            "all_ranks": ["2nd", "8th"],
+            "external_3rd": ["ERS"],
+            "external_elective": "ERS (3rd)",
+            "assignments": [
+                {"block": "X1", "subject": "ERS (External)", "is_external": True, "external_subject": "ERS", "rank": None, "merit_rank": None, "merit_raw": None},
+                {"block": "X2", "subject": "Phy", "is_external": False, "rank": 2, "rank_ordinal": "2nd", "merit_rank": 16, "merit_raw": 88.0},
+                {"block": "X3", "subject": "ICT", "is_external": False, "rank": 1, "rank_ordinal": "1st", "merit_rank": 26, "merit_raw": 83.2},
+            ],
+        }
+        r1_doc = sanitize_result_doc(bloated_r1, is_final=False)
+        self.assertEqual(set(r1_doc.keys()), ALLOWED_RESULT_KEYS)
+        self.assertEqual(r1_doc["round1FreeBlock"], "X1")
+        self.assertEqual(r1_doc["round1ExternalLabel"], "ERS (3rd)")
+        self.assertIsNone(r1_doc["finalAssignments"])
+        for slot in r1_doc["round1Assignments"]:
+            self.assertEqual(set(slot.keys()), ALLOWED_ASSIGNMENT_KEYS)
+        self.assertTrue(_collect_all_keys(r1_doc).isdisjoint(FORBIDDEN_SENSITIVE_KEYS))
+
+        # Swap-chain audit item containing classmate name & merit/cutoff numbers
+        audit_item = {
+            "student_id": "260003",
+            "drop_subject": "Phy",
+            "add_subject": "Bio",
+            "status": "swapped",
+            "granted": True,
+            "granted_subject": "Bio",
+            "add_merit_rank": 33,
+            "add_merit_raw": 81.1,
+            "add_r1_cutoff_rank": 118,
+            "add_r1_cutoff_raw": 49.9,
+            "explanation": "2-way cyclic swap chain: Wong Wing Kit (Phy->Bio) -> Lee Sze Chai (Bio->Phy)",
+        }
+        status, expl = sanitize_appeal_explanation([audit_item])
+        self.assertEqual(status, "Swapped")
+        self.assertNotIn("Lee Sze Chai", expl)
+        self.assertNotIn("81.1", expl)
+        self.assertNotIn("118", expl)
+        self.assertIn("Phy -> Bio", expl)
+
+        # Declined and backup explanations
+        st_dec, ex_dec = sanitize_appeal_explanation([{"drop_subject": "Hist", "add_subject": "Econ", "status": "declined", "granted": False}])
+        self.assertEqual(st_dec, "Declined")
+        self.assertIn("capacity", ex_dec.lower())
+
+        st_bak, ex_bak = sanitize_appeal_explanation([{"drop_subject": "Hist", "add_subject": "Econ", "backup_add": "Geog", "granted_subject": "Geog", "status": "backup_granted", "granted": True}])
+        self.assertEqual(st_bak, "Backup Granted")
+        self.assertIn("Geog", ex_bak)
+
+    def test_public_config_sanitizer_and_firestore_value_roundtrip(self) -> None:
+        cfg = sanitize_public_config_doc(
+            {
+                "schoolYear": "2026-2027",
+                "offeredSubjects": ["Phy", "Chem", "Bio"],
+                "stage": "stage1_open",
+                "stage1Deadline": "2026-06-30T23:59",
+                "stage2Deadline": None,
+                "announcement": "Submit before deadline.",
+                "marks": {"Phy": 99},  # Must be stripped!
+                "cutoff_rank": 10,
+            }
+        )
+        self.assertEqual(set(cfg.keys()), ALLOWED_PUBLIC_CONFIG_KEYS)
+        self.assertIsInstance(cfg["stage1Deadline"], FirestoreTimestamp)
+        self.assertTrue(cfg["stage1Deadline"].iso_utc.endswith("Z"))
+
+        fields = py_to_firestore_fields(cfg)
+        self.assertIn("timestampValue", fields["stage1Deadline"])
+        self.assertIn("nullValue", fields["stage2Deadline"])
+        back = firestore_doc_to_py({"fields": fields})
+        self.assertEqual(back["offeredSubjects"], ["Phy", "Chem", "Bio"])
+        self.assertEqual(back["stage"], "stage1_open")
+        self.assertTrue(back["askMathModule"])
+
+    def test_parse_firebase_config_js_snippet(self) -> None:
+        js = """
+        const firebaseConfig = {
+          // comment
+          apiKey: 'AIzaTestKey123',
+          authDomain: "wyhk-demo.firebaseapp.com",
+          projectId: "wyhk-demo",
+          appId: "1:123:web:abc",
+          ignoredSecret: "nope",
+        };
+        """
+        parsed = parse_firebase_config_input(js)
+        self.assertEqual(parsed["apiKey"], "AIzaTestKey123")
+        self.assertEqual(parsed["projectId"], "wyhk-demo")
+        self.assertNotIn("ignoredSecret", parsed)
+
+    def test_rest_client_blocks_forbidden_payload_before_network(self) -> None:
+        client = FirestoreRestClient("demo-proj", id_token="tok", base_url="http://127.0.0.1:1")
+        with self.assertRaises(PrivacyViolationError):
+            client.patch_doc("students/1", {"studentId": "1", "average_score": 88.5})
+        with self.assertRaises(PrivacyViolationError):
+            client.batch_write_docs([("results/1", {"studentId": "1", "merit_rank": 2})])
+
+
+class TestMockFirestoreEndToEnd(unittest.TestCase):
+    """Full Stage 1 + Stage 2 lifecycle against an in-process mock Firestore REST server."""
+
+    def test_full_stage1_and_stage2_sync_pipeline(self) -> None:
+        mock = MockFirestoreServer(project_id="wyhk-e2e", expected_token="teacher-jwt-xyz", support_commit=True)
+        mock.start()
+        try:
+            client = FirestoreRestClient(
+                project_id="wyhk-e2e",
+                id_token="teacher-jwt-xyz",
+                base_url=mock.base_url,
+            )
+
+            # 1. Synthetic 24-student cohort + local marks order
+            choices_bytes, order_bytes = generate_sample_csvs(seed=77, students_per_class=6)
+            orig_cohort = parse_student_choices(choices_bytes, "synth_24.csv")
+            subjects = orig_cohort["subjects"]
+            excluded_sid = orig_cohort["students"][-1]["id_str"]
+
+            # 2. Push config + roster (skipping 1 excluded F3 repeater)
+            cfg_res = push_portal_config(
+                client,
+                {
+                    "schoolYear": "2026-2027",
+                    "offeredSubjects": subjects,
+                    "external3rdOptions": ["Music", "ERS", "PE"],
+                    "external4thOptions": ["VA", "Music", "ERS", "PE"],
+                    "askMathModule": True,
+                    "stage": "stage1_open",
+                    "stage1Deadline": "2027-06-30T16:00:00Z",
+                    "announcement": "Test window open.",
+                },
+                admin_emails=["co.teacher@wahyan.edu.hk"],
+            )
+            self.assertTrue(cfg_res["ok"])
+            self.assertIn("kenwong@wahyan.edu.hk", cfg_res["admins"]["emails"])
+            self.assertIn("co.teacher@wahyan.edu.hk", cfg_res["admins"]["emails"])
+
+            roster_res = push_roster(client, orig_cohort["students"], excluded_ids=[excluded_sid])
+            self.assertEqual(roster_res["pushed_count"], 23)
+            self.assertEqual(roster_res["skipped_excluded"], 1)
+            self.assertIsNone(client.get_doc(f"students/{excluded_sid}"))
+
+            # 3. Simulate 20 student Stage 1 submissions (leaving 3 missing), incl. VA external 4th collision
+            active_students = [s for s in orig_cohort["students"] if s["id_str"] != excluded_sid]
+            for idx, st in enumerate(active_students[:20]):
+                ext3 = st["external_3rd"][0] if st.get("external_3rd") else ""
+                ext4 = "VA" if idx == 0 else (st["external_4th"][0] if st.get("external_4th") else "")
+                mock.put_py_doc(
+                    f"submissions/{st['id_str']}",
+                    {
+                        "studentId": st["id_str"],
+                        "email": f"s{st['id_str']}@wahyan.edu.hk",
+                        "ranks": st["ranks"],
+                        "mathModule": "M2" if idx % 2 == 0 else "Neither",
+                        "external3rd": ext3,
+                        "external4th": ext4,
+                        "submittedAt": FirestoreTimestamp("2026-12-05T02:00:00Z"),
+                        "updatedAt": FirestoreTimestamp("2026-12-05T02:05:00Z"),
+                    },
+                )
+
+            # 4. Check live per-class progress (also exercises pagination with tiny page_size directly)
+            paginated = client.list_docs("students", page_size=7)
+            self.assertEqual(len(paginated), 23)
+
+            status = fetch_submission_status(client)
+            self.assertEqual(status["total_roster"], 23)
+            self.assertEqual(status["submitted_count"], 20)
+            self.assertEqual(status["pending_count"], 3)
+            self.assertEqual(len(status["missing_students"]), 3)
+            self.assertEqual(sum(r["submitted"] for r in status["by_class"]), 20)
+
+            # Submit remaining 3 students
+            for st in active_students[20:]:
+                mock.put_py_doc(
+                    f"submissions/{st['id_str']}",
+                    {
+                        "studentId": st["id_str"],
+                        "email": f"s{st['id_str']}@wahyan.edu.hk",
+                        "ranks": st["ranks"],
+                        "mathModule": "M1",
+                        "external3rd": "",
+                        "external4th": "",
+                        "submittedAt": FirestoreTimestamp("2026-12-05T02:10:00Z"),
+                        "updatedAt": FirestoreTimestamp("2026-12-05T02:10:00Z"),
+                    },
+                )
+
+            # 5. Pull Stage 1 submissions + CSV backup
+            with tempfile.TemporaryDirectory() as tmpdir:
+                pulled = pull_stage1_submissions(client, backup_dir=Path(tmpdir))
+                self.assertEqual(pulled["submitted_count"], 23)
+                self.assertEqual(pulled["missing_count"], 0)
+                backup_path = Path(pulled["backup_path"])
+                self.assertTrue(backup_path.is_file())
+                self.assertTrue(backup_path.read_bytes().startswith(b"\xef\xbb\xbf"))
+
+            pulled_cohort = pulled["cohort"]
+            self.assertEqual(pulled_cohort["total_students"], 23)
+            self.assertEqual(pulled_cohort["subjects"], subjects)
+            self.assertIn("VA", pulled_cohort["students"][0]["external_4th"])
+
+            # 6. Attach local Master Marksheet / Marks order & solve Stage 1 MILP locally
+            order = parse_allocation_order(
+                order_bytes,
+                "synth_marks.csv",
+                pulled_cohort["students"],
+                subjects,
+                format_hint="matrix",
+                value_type="mark",
+            )
+            self.assertTrue(order["active"])
+            cfg = {
+                "block_names": ["X1", "X2", "X3"],
+                "allocation_mode": "cohort_satisfaction",
+                "scoring_target": "linear",
+                "subjects_config": [
+                    {
+                        "subject": s,
+                        "min_classes": 1,
+                        "max_classes": 1,
+                        "max_class_size": 12,
+                        "block_rule": "spread",
+                        "allowed_blocks": [0, 1, 2],
+                    }
+                    for s in subjects
+                ],
+            }
+            s1_res = solve_scenarios(pulled_cohort["students"], subjects, cfg, order_data=order)
+            scenario = s1_res["scenarios"][0]
+
+            # 7. Publish Round 1 results
+            pub_r1 = publish_round1_results(client, scenario, flip_stage="round1_published")
+            self.assertEqual(pub_r1["published_count"], 23)
+            self.assertEqual(pub_r1["stage"], "round1_published")
+            self.assertEqual(client.get_doc("config/public")["stage"], "round1_published")
+
+            # 8. Carry to Stage 2 baseline & simulate student appeals (incl. tampered `override` field!)
+            baseline = baseline_from_stage1_scenario(scenario, order_data=order, cohort_data=pulled_cohort)
+            st_a = baseline["students"][0]
+            st_b = baseline["students"][1]
+            held_a = [a["subject"] for a in st_a["round1_assignments"] if not a["is_external"]]
+            held_b = [a["subject"] for a in st_b["round1_assignments"] if not a["is_external"]]
+            # Construct a mutual swap if possible, otherwise direct drops/adds
+            add_a = next((s for s in held_b if s not in held_a), next(s for s in subjects if s not in held_a))
+            add_b = next((s for s in held_a if s not in held_b), next(s for s in subjects if s not in held_b))
+
+            mock.put_py_doc(
+                f"appeals/{st_a['id_str']}",
+                {
+                    "studentId": st_a["id_str"],
+                    "email": f"s{st_a['id_str']}@wahyan.edu.hk",
+                    "dropSubject": held_a[0],
+                    "addSubject": add_a,
+                    "backupAdd": None,
+                    "override": "force_approve",  # Must be ignored / reset to "auto"!
+                    "note": "Prefer science combination",
+                    "submittedAt": FirestoreTimestamp("2026-12-06T01:00:00Z"),
+                },
+            )
+            mock.put_py_doc(
+                f"appeals/{st_b['id_str']}",
+                {
+                    "studentId": st_b["id_str"],
+                    "email": f"s{st_b['id_str']}@wahyan.edu.hk",
+                    "dropSubject": held_b[0],
+                    "addSubject": add_b,
+                    "backupAdd": None,
+                    "note": "Prefer commerce track",
+                    "submittedAt": FirestoreTimestamp("2026-12-06T01:05:00Z"),
+                },
+            )
+
+            # 9. Pull Stage 2 appeals -> assert override forced to auto
+            pulled_ap = pull_stage2_appeals(client, baseline)
+            self.assertEqual(pulled_ap["raw_count"], 2)
+            self.assertEqual(len(pulled_ap["appeals"]), 2)
+            for ap in pulled_ap["appeals"]:
+                self.assertEqual(ap["override"], "auto")
+
+            # 10. Run Stage 2 MILP locally
+            s2_res = solve_appeals(
+                baseline=baseline,
+                appeals=pulled_ap["appeals"],
+                block_swap_mode="allow_block_swaps",
+                appeal_priority_mode="merit_priority",
+            )
+            self.assertTrue(s2_res["ok"])
+
+            # 11. Publish Final Results
+            pub_final = publish_final_results(client, s2_res, baseline=baseline, flip_stage="final_published")
+            self.assertEqual(pub_final["published_count"], 23)
+            self.assertEqual(pub_final["appeals_notified"], 2)
+            self.assertEqual(client.get_doc("config/public")["stage"], "final_published")
+
+            # 12. Global zero-leak audit across EVERY document in mock Firestore
+            all_docs = mock.all_py_docs()
+            for doc_path, doc_data in all_docs.items():
+                keys = _collect_all_keys(doc_data)
+                leaked = keys.intersection(FORBIDDEN_SENSITIVE_KEYS)
+                self.assertEqual(leaked, set(), f"Forbidden key(s) {leaked} leaked into {doc_path}")
+                if doc_path.startswith("results/"):
+                    self.assertEqual(set(doc_data.keys()), ALLOWED_RESULT_KEYS)
+                    self.assertIsNotNone(doc_data["finalAssignments"])
+                    for slot in doc_data["round1Assignments"] + doc_data["finalAssignments"]:
+                        self.assertEqual(set(slot.keys()), ALLOWED_ASSIGNMENT_KEYS)
+                    # Classmate name must never appear in another student's appealExplanation
+                    if doc_path == f"results/{st_a['id_str']}":
+                        self.assertNotIn(st_b["name"], doc_data["appealExplanation"])
+                    if doc_path == f"results/{st_b['id_str']}":
+                        self.assertNotIn(st_a["name"], doc_data["appealExplanation"])
+        finally:
+            mock.stop()
+
+    def test_batch_write_fallback_without_commit(self) -> None:
+        mock = MockFirestoreServer(project_id="wyhk-fallback", expected_token="tok", support_commit=False)
+        mock.start()
+        try:
+            client = FirestoreRestClient("wyhk-fallback", id_token="tok", base_url=mock.base_url)
+            res = push_roster(
+                client,
+                [
+                    {"id_str": "101", "class": "3A", "num": 1, "name": "Student One", "chi_name": "一"},
+                    {"id_str": "102", "class": "3A", "num": 2, "name": "Student Two", "chi_name": "二"},
+                ],
+            )
+            self.assertEqual(res["pushed_count"], 2)
+            self.assertEqual(len(client.list_docs("students")), 2)
+        finally:
+            mock.stop()
+
+
+class TestLocalStudentPortalAndTeacherApi(unittest.TestCase):
+    """Tests for /student portal static routes, simulator API, and /api/portal/* endpoints."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmpdir = tempfile.TemporaryDirectory()
+        cls.cfg_path = Path(cls.tmpdir.name) / ".portal_config.json"
+        cls.bk_dir = Path(cls.tmpdir.name) / "portal_backups"
+        cls.store = LocalPortalStore()
+        cls.server = create_server(
+            "127.0.0.1",
+            0,
+            quiet=True,
+            portal_config_path=cls.cfg_path,
+            portal_backups_dir=cls.bk_dir,
+            local_portal=cls.store,
+        )
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.tmpdir.cleanup()
+
+    def _get(self, path: str) -> tuple[int, bytes, dict[str, str]]:
+        with urllib.request.urlopen(f"{self.base}{path}") as resp:
+            return resp.status, resp.read(), dict(resp.headers.items())
+
+    def _post_json(self, path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base}{path}",
+            data=raw,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def test_student_portal_and_teacher_tab_routes(self) -> None:
+        # Teacher app contains 3rd tab & portal bridge buttons
+        status, html, _ = self._get("/")
+        self.assertEqual(status, 200)
+        for token in (
+            b"btnStagePortal",
+            b"portalWorkspace",
+            b"linkOpenStudentPreview",
+            b"btnPortalPushRoster",
+            b"btnPortalPullStage1",
+            b"btnPortalPublishRound1",
+            b"btnPortalPullStage2",
+            b"btnPortalPublishFinal",
+        ):
+            self.assertIn(token, html)
+
+        # Student portal HTML, CSS, JS on both /student and /student/
+        for route in ("/student", "/student/"):
+            status, body, hdrs = self._get(route)
+            self.assertEqual(status, 200)
+            self.assertIn(b"Elective Subject Portal", body)
+            self.assertIn(b"btnPrintChoiceSlip", body)
+            self.assertEqual(hdrs.get("X-Frame-Options"), "DENY")
+            self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
+            self.assertIn("Referrer-Policy", hdrs)
+
+        for asset, expected_mime in (
+            ("/student/css/student.css", "text/css"),
+            ("/student/js/student.js", "application/javascript"),
+            ("/css/student.css", "text/css"),
+            ("/js/student.js", "application/javascript"),
+        ):
+            status, body, hdrs = self._get(asset)
+            self.assertEqual(status, 200)
+            self.assertIn(expected_mime, hdrs.get("Content-Type", ""))
+            self.assertGreater(len(body), 200)
+
+    def test_local_portal_config_save_and_load(self) -> None:
+        status, saved = self._post_json(
+            "/api/portal/config",
+            {
+                "firebaseConfig": '{"apiKey":"k-test","projectId":"wyhk-local-test","authDomain":"wyhk-local-test.firebaseapp.com"}',
+                "schoolDomain": "wahyan.edu.hk",
+                "adminEmails": ["teacher2@wahyan.edu.hk"],
+                "writeHostingConfig": False,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(saved["firebaseConfig"]["projectId"], "wyhk-local-test")
+        self.assertIn("kenwong@wahyan.edu.hk", saved["adminEmails"])
+        self.assertTrue(self.cfg_path.is_file())
+
+        status, raw, _ = self._get("/api/portal/config")
+        self.assertEqual(status, 200)
+        reloaded = json.loads(raw.decode("utf-8"))
+        self.assertEqual(reloaded["firebaseConfig"]["projectId"], "wyhk-local-test")
+
+    def test_simulator_student_flow_and_rule_enforcement(self) -> None:
+        self.store.reset()
+        # 1. Roster picker auto-seeds sanitized sample cohort
+        status, raw, _ = self._get("/api/student-portal/roster-picker")
+        self.assertEqual(status, 200)
+        picker = json.loads(raw.decode("utf-8"))
+        self.assertEqual(len(picker["students"]), 120)
+        self.assertTrue(_collect_all_keys(picker).isdisjoint(FORBIDDEN_SENSITIVE_KEYS))
+
+        st0 = picker["students"][0]
+        sid = st0["studentId"]
+        m = len(picker["config"]["offeredSubjects"])
+
+        # 2. Duplicate ranks rejected (400)
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._post_json(
+                "/api/student-portal/submit-stage1",
+                {"student_id": sid, "email": st0["email"], "ranks": [1] * m},
+            )
+        self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
+
+        # 3. IDOR email mismatch rejected (403)
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._post_json(
+                "/api/student-portal/submit-stage1",
+                {"student_id": sid, "email": "s999999@wahyan.edu.hk", "ranks": list(range(1, m + 1))},
+            )
+        self.assertEqual(ctx.exception.code, 403)
+        ctx.exception.close()
+
+        # 4. Valid Stage 1 submit succeeds & records audit log
+        status, sub_resp = self._post_json(
+            "/api/student-portal/submit-stage1",
+            {
+                "student_id": sid,
+                "email": st0["email"],
+                "ranks": list(range(1, m + 1)),
+                "mathModule": "M1",
+                "external3rd": "ERS",
+                "external4th": "",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(sub_resp["submission"]["external3rd"], "ERS")
+
+        # 5. Closing portal blocks Stage 1 edits (403)
+        self._post_json("/api/student-portal/stage", {"stage": "closed"})
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._post_json(
+                "/api/student-portal/submit-stage1",
+                {"student_id": sid, "email": st0["email"], "ranks": list(range(m, 0, -1))},
+            )
+        self.assertEqual(ctx.exception.code, 403)
+        ctx.exception.close()
+
+        # 6. Switch to stage2_open (auto-seeds sanitized Round 1 results)
+        self._post_json("/api/student-portal/stage", {"stage": "stage2_open"})
+        _, me_raw, _ = self._get(f"/api/student-portal/me?student_id={sid}")
+        me = json.loads(me_raw.decode("utf-8"))
+        self.assertTrue(_collect_all_keys(me).isdisjoint(FORBIDDEN_SENSITIVE_KEYS))
+        held = [a["subject"] for a in me["result"]["round1Assignments"] if not a["isExternal"]]
+        target = next(s for s in me["config"]["offeredSubjects"] if s not in held)
+
+        # 7. Override injection in appeal blocked (403)
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._post_json(
+                "/api/student-portal/submit-appeal",
+                {
+                    "student_id": sid,
+                    "email": st0["email"],
+                    "dropSubject": held[0],
+                    "addSubject": target,
+                    "override": "force_approve",
+                },
+            )
+        self.assertEqual(ctx.exception.code, 403)
+        ctx.exception.close()
+
+        # 8. Note > 300 chars blocked (400) and drop == add blocked (400)
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._post_json(
+                "/api/student-portal/submit-appeal",
+                {"student_id": sid, "email": st0["email"], "dropSubject": held[0], "addSubject": held[0]},
+            )
+        self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._post_json(
+                "/api/student-portal/submit-appeal",
+                {"student_id": sid, "email": st0["email"], "dropSubject": held[0], "addSubject": target, "note": "x" * 301},
+            )
+        self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
+
+        # 9. Valid appeal submit + withdraw + audit trail inspection
+        status, ap_resp = self._post_json(
+            "/api/student-portal/submit-appeal",
+            {
+                "student_id": sid,
+                "email": st0["email"],
+                "dropSubject": held[0],
+                "addSubject": target,
+                "note": "Interested in engineering track",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(ap_resp["appeal"]["addSubject"], target)
+
+        status, wd_resp = self._post_json(
+            "/api/student-portal/withdraw-appeal",
+            {"student_id": sid, "email": st0["email"]},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(wd_resp["withdrawn"])
+
+        status, logs_resp = self._post_json("/api/portal/audit-logs", {"target": "simulator"})
+        self.assertEqual(status, 200)
+        actions = [l["action"] for l in logs_resp["logs"]]
+        self.assertIn("stage1_submit", actions)
+        self.assertIn("stage2_submit", actions)
+        self.assertIn("stage2_withdraw", actions)
+
+        # 10. Teacher simulator seed + pull Stage 1 + download backup CSV
+        status, seeded = self._post_json("/api/portal/seed-simulator-demo", {"kind": "stage1", "ratio": 0.5})
+        self.assertEqual(status, 200)
+        self.assertEqual(seeded["submitted_count"], 60)
+
+        status, pulled = self._post_json("/api/portal/pull-stage1", {"target": "simulator", "save_backup": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(pulled["submitted_count"], 60)
+        self.assertIn("backup_download_url", pulled)
+        dl_status, dl_bytes, _ = self._get(pulled["backup_download_url"])
+        self.assertEqual(dl_status, 200)
+        self.assertTrue(dl_bytes.startswith(b"\xef\xbb\xbf"))
+
+
+class TestFirebaseProjectConfigAndRules(unittest.TestCase):
+    """Static verification of Firestore security rules, Hosting headers, and .gitignore."""
+
+    def test_firestore_rules_security_invariants(self) -> None:
+        rules_path = REPO_ROOT / "firebase" / "firestore.rules"
+        self.assertTrue(rules_path.is_file())
+        rules = rules_path.read_text(encoding="utf-8")
+
+        self.assertIn("rules_version = '2';", rules)
+        self.assertIn("request.auth != null", rules)
+        self.assertIn("request.auth.token.email_verified == true", rules)
+        self.assertIn("function isTeacher()", rules)
+        self.assertIn("kenwong@wahyan.edu.hk", rules)
+        self.assertIn("function studentDomainOk()", rules)
+        self.assertIn("wahyan\\\\.edu\\\\.hk$", rules)
+        self.assertIn("function isOwnStudent(studentId)", rules)
+        self.assertIn("stage1_open", rules)
+        self.assertIn("stage1Deadline", rules)
+        self.assertIn("stage2_open", rules)
+        self.assertIn("stage2Deadline", rules)
+        self.assertIn("!('override' in d)", rules)
+        self.assertIn("d.dropSubject != d.addSubject", rules)
+        self.assertIn("optionalShortString(d, 'note', 300)", rules)
+
+        # Verify each sensitive collection enforces `allow list: if isTeacher();`
+        for col_match in (
+            r"match /students/\{studentId\}\s*\{([^}]+)\}",
+            r"match /submissions/\{studentId\}\s*\{([^}]+)\}",
+            r"match /results/\{studentId\}\s*\{([^}]+)\}",
+            r"match /appeals/\{studentId\}\s*\{([^}]+)\}",
+        ):
+            m = re.search(col_match, rules, re.DOTALL)
+            self.assertIsNotNone(m, f"Missing block for {col_match}")
+            assert m is not None
+            self.assertIn("allow list: if isTeacher();", m.group(1))
+            self.assertIn("isOwnStudent(studentId)", m.group(1))
+
+        # Verify /config/admins is teacher-only
+        m_adm = re.search(r"match /config/admins\s*\{([^}]+)\}", rules, re.DOTALL)
+        self.assertIsNotNone(m_adm)
+        assert m_adm is not None
+        self.assertIn("allow read, write: if isTeacher();", m_adm.group(1))
+
+        # Verify /auditLogs is strictly immutable (append-only)
+        m_aud = re.search(r"match /auditLogs/\{logId\}\s*\{([^}]+)\}", rules, re.DOTALL)
+        self.assertIsNotNone(m_aud)
+        assert m_aud is not None
+        self.assertIn("allow read: if isTeacher();", m_aud.group(1))
+        self.assertIn("allow update, delete: if false;", m_aud.group(1))
+
+    def test_firebase_json_and_gitignore(self) -> None:
+        fb_json = json.loads((REPO_ROOT / "firebase" / "firebase.json").read_text(encoding="utf-8"))
+        self.assertEqual(fb_json["firestore"]["rules"], "firestore.rules")
+        self.assertEqual(fb_json["firestore"]["indexes"], "firestore.indexes.json")
+        self.assertEqual(fb_json["hosting"]["public"], "public")
+
+        hdr_keys = {
+            h["key"]
+            for rule in fb_json["hosting"]["headers"]
+            for h in rule.get("headers", [])
+        }
+        self.assertIn("X-Frame-Options", hdr_keys)
+        self.assertIn("X-Content-Type-Options", hdr_keys)
+        self.assertIn("Referrer-Policy", hdr_keys)
+
+        # Valid firestore.indexes.json
+        idx_json = json.loads((REPO_ROOT / "firebase" / "firestore.indexes.json").read_text(encoding="utf-8"))
+        self.assertIn("indexes", idx_json)
+
+        # .gitignore blocks sensitive local files
+        gi = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        for pat in (".portal_config.json", "firebase/public/firebase-config.js", "firebase/.firebaserc", "portal_backups/"):
+            self.assertIn(pat, gi)
+
+
+if __name__ == "__main__":
+    unittest.main()

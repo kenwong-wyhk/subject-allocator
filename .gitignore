@@ -4,3 +4,13 @@ __pycache__/
 .venv/
 .hallmark/
 allocation_output/
+portal_backups/
+.portal_config.json
+.firebaserc
+firebase/.firebaserc
+firebase/.firebase/
+firebase/public/firebase-config.js
+firebase/public/firebase-config.json
+firebase-debug.log
+firestore-debug.log
+ui-debug.log

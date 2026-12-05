@@ -27,6 +27,7 @@
       <nav class="stage-switcher" aria-label="Allocation workflow stage">
         <button id="btnStage1" type="button" class="stage-switcher__btn" aria-pressed="true">Stage 1 · Initial Allocation</button>
         <button id="btnStage2" type="button" class="stage-switcher__btn" aria-pressed="false">Stage 2 · Post-Result Appeals</button>
+        <button id="btnStagePortal" type="button" class="stage-switcher__btn" aria-pressed="false">Student Portal · Firebase Sync</button>
       </nav>
       <div class="header-actions">
         <span id="cohortStatusBadge" class="cohort-status" role="status" aria-live="polite">No cohort loaded</span>
@@ -1041,6 +1042,328 @@
         </div>
       </section>
     </div><!-- /#stage2Workspace -->
+
+    <!-- ================================================================= -->
+    <!-- STAGE 3: STUDENT PORTAL · FIREBASE SYNC (OPTION A)                -->
+    <!-- ================================================================= -->
+    <div id="portalWorkspace" class="stage-workspace" hidden>
+      <!-- Inline Sync Feedback Banner -->
+      <div id="portalFeedbackBox" class="alert alert--info" role="status" aria-live="polite" hidden>
+        <div class="alert__body">
+          <span id="portalFeedbackTitle" class="alert__title">Sync update</span>
+          <p id="portalFeedbackMessage"></p>
+          <div id="portalFeedbackLinks" class="file-meta"></div>
+        </div>
+        <button id="btnDismissPortalFeedback" type="button" class="btn btn--sm">Dismiss</button>
+      </div>
+
+      <!-- Panel 1: Firebase Connection & Local Student Preview -->
+      <section class="setup-panel" aria-labelledby="portalConnHeading">
+        <div class="setup-panel__bar">
+          <div class="setup-panel__heading">
+            <h2 id="portalConnHeading">Firebase connection and local preview</h2>
+            <p class="setup-panel__sub">
+              Option A (Zero Exam Marks Online): Master Marksheet scores, merit ranks, cut-offs, justified-envy records, and repeater tiers never leave this Mac.
+            </p>
+          </div>
+          <div class="mode-toggle" role="group" aria-label="Sync target">
+            <button id="btnPortalTargetSim" type="button" class="mode-toggle__btn" aria-pressed="true">Local simulator</button>
+            <button id="btnPortalTargetFirebase" type="button" class="mode-toggle__btn" aria-pressed="false">Live Firebase</button>
+          </div>
+        </div>
+
+        <div class="setup-grid">
+          <!-- Column 1: firebaseConfig JSON -->
+          <div class="setup-column">
+            <h3>Firebase web config (saved locally, gitignored)</h3>
+            <div class="field">
+              <label class="field__label" for="portalConfigInput">Paste <code>firebaseConfig</code> JSON or Firebase Console snippet</label>
+              <textarea id="portalConfigInput" class="textarea" rows="5" placeholder='{"apiKey":"...","authDomain":"your-project.firebaseapp.com","projectId":"your-project","appId":"..."}'></textarea>
+            </div>
+            <div class="inline-controls">
+              <div class="field">
+                <label class="field__label" for="portalDomainInput">School email domain</label>
+                <input id="portalDomainInput" class="input" type="text" value="wahyan.edu.hk" placeholder="wahyan.edu.hk">
+              </div>
+              <div class="field">
+                <label class="field__label" for="portalAdminsInput">Teacher admin emails (comma-separated)</label>
+                <input id="portalAdminsInput" class="input" type="text" value="kenwong@wahyan.edu.hk" placeholder="kenwong@wahyan.edu.hk, teacher2@wahyan.edu.hk">
+              </div>
+            </div>
+            <label class="portal-check">
+              <input id="portalWriteHostingCheck" type="checkbox" checked>
+              <span>Also write gitignored <code>firebase/public/firebase-config.js</code> &amp; <code>firebase/.firebaserc</code> for one-click deployment</span>
+            </label>
+            <div class="inline-controls">
+              <button id="btnPortalSaveConfig" type="button" class="btn btn--primary">Save local config</button>
+              <span id="portalConfigMeta" class="file-meta" aria-live="polite"></span>
+            </div>
+          </div>
+
+          <!-- Column 2: Teacher Sign-In & Local Preview -->
+          <div class="setup-column">
+            <h3>Teacher Google Sign-In (@wahyan.edu.hk)</h3>
+            <p class="mode-hint">
+              Signs in via Firebase Auth directly in your browser and sends a fresh short-lived ID token per sync call. Zero service-account JSON key file needed.
+            </p>
+            <div class="inline-controls">
+              <button id="btnPortalTeacherSignIn" type="button" class="btn btn--primary">Sign in with Google (@wahyan.edu.hk)</button>
+              <button id="btnPortalTeacherSignOut" type="button" class="btn" hidden>Sign out</button>
+            </div>
+            <div id="portalAuthMeta" class="file-meta" aria-live="polite">
+              <span class="tag">Not signed in to Firebase</span>
+            </div>
+
+            <details class="disclosure">
+              <summary>Advanced: paste a Firebase ID token manually</summary>
+              <div class="disclosure__body">
+                <label class="field__label" for="portalManualTokenInput">Bearer ID token (kept in memory only, never saved to disk)</label>
+                <input id="portalManualTokenInput" class="input" type="password" autocomplete="off" placeholder="Optional manual Firebase ID token">
+              </div>
+            </details>
+
+            <div class="portal-preview-box">
+              <div class="portal-preview-box__head">
+                <h4>Offline student portal preview</h4>
+                <span class="tag tag--accent">/student</span>
+              </div>
+              <p class="mode-hint">
+                Preview every student window locally on <code>localhost</code> before deploying to Firebase Hosting.
+              </p>
+              <div class="inline-controls">
+                <div class="field">
+                  <label class="field__label" for="portalPreviewStageSelect">Preview stage</label>
+                  <select id="portalPreviewStageSelect" class="select">
+                    <option value="stage1_open">Stage 1 Open</option>
+                    <option value="round1_published">Round 1 Published</option>
+                    <option value="stage2_open">Stage 2 Appeals Open</option>
+                    <option value="final_published">Final Published</option>
+                    <option value="closed">Closed</option>
+                  </select>
+                </div>
+                <a id="linkOpenStudentPreview" href="/student?stage=stage1_open" target="_blank" rel="noopener" class="btn">Open Local Student Portal Preview</a>
+                <a id="linkOpenLivePortal" href="#" target="_blank" rel="noopener" class="btn btn--ghost" hidden>Open live portal</a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel 2: Portal Control & Live Progress -->
+      <section class="setup-panel" aria-labelledby="portalControlHeading">
+        <div class="setup-panel__bar">
+          <div class="setup-panel__heading">
+            <h2 id="portalControlHeading">Portal control and live progress</h2>
+            <p id="portalTargetSummary" class="setup-panel__sub">Active target: Local simulator (in-memory offline preview).</p>
+          </div>
+          <div class="inline-controls">
+            <button id="btnPortalRefreshStatus" type="button" class="btn">Refresh live progress</button>
+            <button id="btnPortalPushRoster" type="button" class="btn btn--primary">Push Roster &amp; Config</button>
+          </div>
+        </div>
+
+        <div class="portal-settings-grid">
+          <div class="field">
+            <label class="field__label" for="portalStageSelect">Active portal stage</label>
+            <select id="portalStageSelect" class="select">
+              <option value="closed">Closed</option>
+              <option value="stage1_open" selected>Stage 1 Open (Preferences)</option>
+              <option value="round1_published">Round 1 Published</option>
+              <option value="stage2_open">Stage 2 Appeals Open</option>
+              <option value="final_published">Final Published</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field__label" for="portalYearInput">School year</label>
+            <input id="portalYearInput" class="input" type="text" value="2026-2027" placeholder="2026-2027">
+          </div>
+          <div class="field">
+            <label class="field__label" for="portalS1DeadlineInput">Stage 1 deadline (HKT, optional)</label>
+            <input id="portalS1DeadlineInput" class="input" type="datetime-local">
+          </div>
+          <div class="field">
+            <label class="field__label" for="portalS2DeadlineInput">Stage 2 deadline (HKT, optional)</label>
+            <input id="portalS2DeadlineInput" class="input" type="datetime-local">
+          </div>
+        </div>
+
+        <div class="portal-settings-grid">
+          <div class="field portal-field--wide">
+            <label class="field__label" for="portalSubjectsInput">Offered subjects (comma-separated, auto-filled from loaded cohort)</label>
+            <input id="portalSubjectsInput" class="input" type="text" placeholder="Phy, Chem, Bio, Econ, BAFS, Geog, Hist, C.Hist, ICT, VA">
+          </div>
+          <div class="field">
+            <label class="field__label" for="portalExt3Input">External 3rd options</label>
+            <input id="portalExt3Input" class="input" type="text" value="Music, ERS, PE">
+          </div>
+          <div class="field">
+            <label class="field__label" for="portalExt4Input">External 4th options</label>
+            <input id="portalExt4Input" class="input" type="text" value="VA, Music, ERS, PE">
+          </div>
+        </div>
+
+        <div class="portal-settings-row">
+          <div class="field portal-field--grow">
+            <label class="field__label" for="portalAnnouncementInput">Student banner announcement (optional)</label>
+            <input id="portalAnnouncementInput" class="input" type="text" maxlength="600" placeholder="e.g. Please print and submit your signed parent slip to your Form Teacher by Friday.">
+          </div>
+          <label class="portal-check">
+            <input id="portalAskMathCheck" type="checkbox" checked>
+            <span>Ask Math Extended Module (M1/M2)</span>
+          </label>
+          <button id="btnPortalPushConfigOnly" type="button" class="btn">Update stage &amp; config</button>
+        </div>
+
+        <!-- Simulator Quick-Seed Controls -->
+        <div id="portalSimTools" class="portal-sim-strip">
+          <span class="portal-sim-strip__label">Offline simulator helpers:</span>
+          <button id="btnSimSeedStage1" type="button" class="btn btn--sm">Simulate 85% Stage 1 submissions</button>
+          <button id="btnSimSeedStage2" type="button" class="btn btn--sm">Simulate Stage 2 appeals</button>
+          <button id="btnSimReset" type="button" class="btn btn--ghost btn--sm">Reset simulator</button>
+        </div>
+
+        <!-- Live Progress KPIs -->
+        <div id="portalKpiRow" class="kpi-row"></div>
+
+        <!-- Per-Class Progress + Missing Students -->
+        <div class="portal-progress-grid">
+          <div class="setup-column">
+            <h3>Submitted by class</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Class</th>
+                    <th scope="col" class="num">Submitted</th>
+                    <th scope="col" class="num">Pending</th>
+                    <th scope="col">Completion</th>
+                  </tr>
+                </thead>
+                <tbody id="portalClassProgressBody">
+                  <tr>
+                    <td colspan="4" class="muted-cell">Click “Refresh live progress” or “Push Roster &amp; Config” to load counts.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="setup-column">
+            <div class="s2-builder-head">
+              <h3>Missing students</h3>
+              <button id="btnPortalCopyMissingEmails" type="button" class="btn btn--sm" disabled>Copy missing emails</button>
+            </div>
+            <div class="table-wrap portal-missing-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Class</th>
+                    <th scope="col" class="num">#</th>
+                    <th scope="col">ID</th>
+                    <th scope="col">Name</th>
+                    <th scope="col">Email</th>
+                  </tr>
+                </thead>
+                <tbody id="portalMissingBody">
+                  <tr>
+                    <td colspan="5" class="muted-cell">No pending list loaded yet.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Immutable Audit Trail -->
+        <details id="portalAuditDisclosure" class="disclosure">
+          <summary>Immutable student audit trail (<code>/auditLogs</code>)</summary>
+          <div class="disclosure__body">
+            <div class="inline-controls">
+              <button id="btnPortalLoadAuditLogs" type="button" class="btn btn--sm">Load recent audit logs</button>
+              <span id="portalAuditMeta" class="field__helper">Append-only log enforced by Firestore rules (no update or delete).</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Timestamp</th>
+                    <th scope="col">Student ID</th>
+                    <th scope="col">Action</th>
+                    <th scope="col">Summary</th>
+                  </tr>
+                </thead>
+                <tbody id="portalAuditLogsBody">
+                  <tr>
+                    <td colspan="4" class="muted-cell">No audit logs loaded yet.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- Panel 3: Sync Bridge Actions -->
+      <section class="setup-panel" aria-labelledby="portalBridgeHeading">
+        <div class="setup-panel__bar">
+          <div class="setup-panel__heading">
+            <h2 id="portalBridgeHeading">Sync bridge actions</h2>
+            <p class="setup-panel__sub">
+              Move verified choices and appeals into the local MILP optimizer, then publish stripped individual block assignments back to students.
+            </p>
+          </div>
+        </div>
+
+        <div class="portal-bridge-grid">
+          <div class="bridge-item">
+            <h3>1. Pull Stage 1 Submissions</h3>
+            <p class="mode-hint">
+              Loads verified <code>/submissions/*</code> into Stage 1 Optimizer and saves a timestamped UTF-8 BOM CSV backup locally.
+            </p>
+            <span id="bridgeS1Meta" class="field__helper">Backup saved to gitignored <code>portal_backups/</code>.</span>
+            <button id="btnPortalPullStage1" type="button" class="btn btn--primary">Pull Stage 1 Submissions &rarr; Optimizer</button>
+          </div>
+
+          <div class="bridge-item">
+            <h3>2. Publish Round 1 Results</h3>
+            <p class="mode-hint">
+              Pushes strictly stripped <code>{block, subject}</code> individual assignments to <code>/results/{studentId}</code> (zero ranks/marks).
+            </p>
+            <div class="field">
+              <label class="field__label" for="portalScenarioSelect">Stage 1 scenario to publish</label>
+              <select id="portalScenarioSelect" class="select"></select>
+            </div>
+            <label class="portal-check">
+              <input id="portalFlipRound1Check" type="checkbox" checked>
+              <span>Flip stage to <code>round1_published</code></span>
+            </label>
+            <button id="btnPortalPublishRound1" type="button" class="btn btn--primary">Publish Round 1 Results &rarr; Portal</button>
+          </div>
+
+          <div class="bridge-item">
+            <h3>3. Pull Stage 2 Appeals</h3>
+            <p class="mode-hint">
+              Validates <code>/appeals/*</code> against your loaded Round 1 baseline (always forcing <code>override = auto</code>) and populates the Stage 2 queue.
+            </p>
+            <span id="bridgeS2PullMeta" class="field__helper">Requires a Round 1 baseline in Stage 2.</span>
+            <button id="btnPortalPullStage2" type="button" class="btn btn--primary">Pull Stage 2 Appeals &rarr; Queue</button>
+          </div>
+
+          <div class="bridge-item">
+            <h3>4. Publish Final Results</h3>
+            <p class="mode-hint">
+              Pushes final <code>X1..XK</code> assignments and sanitized appeal outcomes (strips classmate swap names and merit ranks).
+            </p>
+            <span id="bridgeS2PubMeta" class="field__helper">Requires solved Stage 2 results.</span>
+            <label class="portal-check">
+              <input id="portalFlipFinalCheck" type="checkbox" checked>
+              <span>Flip stage to <code>final_published</code></span>
+            </label>
+            <button id="btnPortalPublishFinal" type="button" class="btn btn--primary">Publish Final Results &rarr; Portal</button>
+          </div>
+        </div>
+      </section>
+    </div><!-- /#portalWorkspace -->
   </main>
 
   <script type="module" src="js/app.js"></script>

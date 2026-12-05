@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Elective Subject Portal</title>
+  <meta name="description" content="Student elective preference selection, Round 1 allocation lookup, and Stage 2 drop/add appeal portal.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Instrument+Sans:wght@400;500;600&family=Schibsted+Grotesk:wght@700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/student.css">
+</head>
+<body>
+  <!-- Local Simulator Preview Bar (only shown on localhost /student, never printed) -->
+  <div id="simBar" class="sim-bar no-print" hidden>
+    <div class="portal-container sim-bar__inner">
+      <div class="sim-bar__label">
+        <span class="pill pill--accent">Local simulator</span>
+        <span>Offline preview (zero cloud calls)</span>
+      </div>
+      <div class="sim-bar__controls">
+        <label class="sim-bar__field" for="simStageSelect">
+          <span>Stage</span>
+          <select id="simStageSelect" class="select select--compact">
+            <option value="stage1_open">Stage 1 Open</option>
+            <option value="round1_published">Round 1 Published</option>
+            <option value="stage2_open">Stage 2 Appeals Open</option>
+            <option value="final_published">Final Published</option>
+            <option value="closed">Closed</option>
+          </select>
+        </label>
+        <label class="sim-bar__field" for="simStudentSelect">
+          <span>Student</span>
+          <select id="simStudentSelect" class="select select--compact"></select>
+        </label>
+        <a href="/?stage=portal" class="btn btn--sm">Teacher app</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- Header & Verified Identity Bar -->
+  <header class="portal-header no-print">
+    <div class="portal-container portal-header__inner">
+      <div class="brand">
+        <span class="brand__mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="6" height="6" rx="1.5"></rect>
+            <rect x="11" y="3" width="6" height="6" rx="1.5"></rect>
+            <rect x="3" y="11" width="6" height="6" rx="1.5"></rect>
+            <rect x="11" y="11" width="6" height="6" rx="1.5"></rect>
+          </svg>
+        </span>
+        <div class="brand__copy">
+          <span class="brand__title">Elective Subject Portal</span>
+          <span id="schoolYearSubtitle" class="brand__sub">School Year</span>
+        </div>
+      </div>
+
+      <div id="identityBar" class="identity-bar" hidden>
+        <div class="identity-bar__info">
+          <span id="identitySummary" class="identity-bar__name"></span>
+          <span id="identityEmail" class="identity-bar__email"></span>
+        </div>
+        <div class="identity-bar__actions">
+          <button id="btnSignOut" type="button" class="btn btn--sm">Sign out</button>
+          <span class="identity-bar__hint">Always sign out on shared iPads/computers</span>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="portal-container portal-main">
+    <!-- Status / Alert Banner -->
+    <div id="portalAlert" class="alert no-print" role="alert" hidden>
+      <div class="alert__body">
+        <strong id="portalAlertTitle" class="alert__title">Notice</strong>
+        <p id="portalAlertMessage"></p>
+      </div>
+      <button id="btnDismissPortalAlert" type="button" class="btn btn--sm">Dismiss</button>
+    </div>
+
+    <!-- Setup Missing Notice (Firebase Hosting without firebase-config.js) -->
+    <section id="configMissingView" class="auth-panel no-print" aria-labelledby="configMissingHeading" hidden>
+      <h1 id="configMissingHeading">Firebase configuration required</h1>
+      <p class="lead">
+        This portal could not find <code>firebase-config.js</code> or <code>firebase-config.json</code>.
+        Generate it from Subject Allocator’s <strong>Student Portal · Firebase Sync</strong> tab or follow <code>FIREBASE_SETUP.md</code> before deploying.
+      </p>
+    </section>
+
+    <!-- Loading View -->
+    <section id="loadingView" class="loading-panel no-print" aria-live="polite">
+      <span class="spinner" aria-hidden="true"></span>
+      <span id="loadingViewText">Loading student portal…</span>
+    </section>
+
+    <!-- Sign-In View -->
+    <section id="signInView" class="auth-panel no-print" aria-labelledby="signInHeading" hidden>
+      <div class="auth-panel__badge">
+        <span class="pill pill--accent">Verified school account</span>
+        <span class="pill">Zero exam marks stored online</span>
+      </div>
+      <h1 id="signInHeading">Sign in to view or submit your electives</h1>
+      <p id="signInLead" class="lead">
+        Use your verified school Google account (<code>@wahyan.edu.hk</code>). Your identity is verified automatically against the school roster.
+      </p>
+
+      <!-- Production Google Sign-In -->
+      <div id="googleSignInBox" class="auth-panel__actions">
+        <button id="btnGoogleSignIn" type="button" class="btn btn--primary btn--lg">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"></circle>
+            <path d="M12 12h8"></path>
+            <path d="M15.5 7.5A6 6 0 1 0 17 15"></path>
+          </svg>
+          <span>Sign in with Google (@wahyan.edu.hk)</span>
+        </button>
+        <p class="muted-note">Always sign out on shared iPads/computers after submitting or printing your slip.</p>
+      </div>
+
+      <!-- Local Simulator Sign-In Picker -->
+      <div id="simSignInBox" class="sim-signin" hidden>
+        <div class="field">
+          <label class="field__label" for="simLoginSelect">Choose a student to simulate Google Sign-In</label>
+          <select id="simLoginSelect" class="select"></select>
+        </div>
+        <button id="btnSimSignIn" type="button" class="btn btn--primary btn--lg">Enter portal as selected student</button>
+      </div>
+    </section>
+
+    <!-- Student ID Fallback View (for non-s{id}@wahyan.edu.hk email aliases) -->
+    <section id="idLookupView" class="auth-panel no-print" aria-labelledby="idLookupHeading" hidden>
+      <h1 id="idLookupHeading">Confirm your Student ID</h1>
+      <p class="lead">
+        Signed in as <strong id="idLookupEmail"></strong>. Enter your school Student ID to open your personal record.
+      </p>
+      <form id="idLookupForm" class="inline-form">
+        <div class="field">
+          <label class="field__label" for="idLookupInput">Student ID</label>
+          <input id="idLookupInput" class="input" type="text" maxlength="32" placeholder="e.g. 260001" required autocomplete="off">
+        </div>
+        <button type="submit" class="btn btn--primary">Verify and continue</button>
+      </form>
+      <p class="muted-note">Access is verified strictly against your signed-in Google email. Other students’ records cannot be viewed.</p>
+    </section>
+
+    <!-- Authenticated Student Workspace -->
+    <div id="studentWorkspace" class="portal-stack" hidden>
+      <!-- Stage Banner & Countdown -->
+      <section class="stage-banner no-print" aria-labelledby="stageBannerTitle">
+        <div class="stage-banner__main">
+          <div class="stage-banner__top">
+            <span id="stageStatusPill" class="pill pill--accent">Stage</span>
+            <span id="stageYearTag" class="mono-meta"></span>
+          </div>
+          <h1 id="stageBannerTitle" class="stage-banner__heading">Elective Subject Portal</h1>
+          <p id="stageAnnouncement" class="stage-banner__announcement" hidden></p>
+        </div>
+        <div id="deadlineBox" class="deadline-box" hidden>
+          <span class="deadline-box__label">Submission deadline</span>
+          <span id="deadlineDateText" class="deadline-box__date"></span>
+          <span id="deadlineCountdown" class="deadline-box__countdown"></span>
+        </div>
+      </section>
+
+      <!-- Closed Portal Panel -->
+      <section id="closedPanel" class="panel no-print" aria-labelledby="closedHeading" hidden>
+        <h2 id="closedHeading">The portal is currently closed</h2>
+        <p class="panel__sub">
+          Subject selection and appeals are not open at this time. Please check back during the announced window or contact your Form Coordinator.
+        </p>
+      </section>
+
+      <!-- STAGE 1: Interactive Preference Ranker -->
+      <section id="stage1Panel" class="panel no-print" aria-labelledby="stage1Heading" hidden>
+        <div class="panel__head">
+          <div>
+            <h2 id="stage1Heading">Stage 1 · Elective preference ranking</h2>
+            <p class="panel__sub">
+              Order every offered subject from <strong>1st</strong> (most preferred) to <strong id="maxRankLabel">last</strong>.
+              Use the Up/Down buttons or pick a rank directly; duplicates swap automatically so your ranking stays valid.
+            </p>
+          </div>
+          <div id="rankValidityBadge" class="pill pill--success" role="status" aria-live="polite">Valid order</div>
+        </div>
+
+        <!-- Live Submitted Receipt (when student has already submitted) -->
+        <div id="s1ReceiptBanner" class="receipt-banner" hidden>
+          <div class="receipt-banner__copy">
+            <div class="receipt-banner__title-row">
+              <span class="pill pill--success">Submitted</span>
+              <strong>Your preferences are recorded</strong>
+            </div>
+            <p id="s1ReceiptMeta" class="receipt-banner__meta"></p>
+          </div>
+          <button id="btnPrintChoiceSlip" type="button" class="btn">Print choice slip (parent signature)</button>
+        </div>
+
+        <!-- Subject Ranking List -->
+        <div class="rank-list-head" aria-hidden="true">
+          <span>Rank</span>
+          <span>Subject</span>
+          <span>Adjust order</span>
+        </div>
+        <ol id="rankList" class="rank-list" aria-label="Elective subject preference order"></ol>
+
+        <!-- Optional Selections: Math Extended Module & External Electives -->
+        <div class="options-grid">
+          <div id="mathModuleField" class="option-block">
+            <label class="field__label" for="mathModuleSelect">Mathematics Extended Part (optional)</label>
+            <select id="mathModuleSelect" class="select">
+              <option value="">Not specified</option>
+              <option value="Neither">Neither (Compulsory Part only)</option>
+              <option value="M1">M1 (Calculus &amp; Statistics)</option>
+              <option value="M2">M2 (Algebra &amp; Calculus)</option>
+              <option value="Prefer M1">Prefer M1</option>
+              <option value="Prefer M2">Prefer M2</option>
+            </select>
+            <p class="field__helper">Recorded for school planning and timetabling.</p>
+          </div>
+
+          <div class="option-block">
+            <label class="field__label" for="ext3Select">External 3rd elective (outside school)</label>
+            <select id="ext3Select" class="select">
+              <option value="">None (take 3 in-school electives)</option>
+            </select>
+            <p class="field__helper">
+              If selected, you take <strong>2 in-school electives + 1 free study block</strong>.
+            </p>
+          </div>
+
+          <div class="option-block">
+            <label class="field__label" for="ext4Select">External 4th elective (extra elective)</label>
+            <select id="ext4Select" class="select">
+              <option value="">None</option>
+            </select>
+            <p class="field__helper">
+              If selected, you keep <strong>all 3 in-school electives</strong> and take an extra external elective.
+            </p>
+          </div>
+        </div>
+
+        <div class="panel__footer">
+          <div class="panel__footer-meta">
+            <span id="s1SubmitHelper" class="field__helper">You may update your ranking any time before the deadline. Every save is timestamped and audited.</span>
+          </div>
+          <div class="panel__footer-actions">
+            <button id="btnResetDefaultOrder" type="button" class="btn btn--ghost">Reset order</button>
+            <button id="btnSubmitStage1" type="button" class="btn btn--primary">Submit choices</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- STAGE 2 / RESULTS: Round 1 & Final Individual Timetable -->
+      <section id="resultsPanel" class="panel no-print" aria-labelledby="resultsHeading" hidden>
+        <div class="panel__head">
+          <div>
+            <h2 id="resultsHeading">Your published elective allocation</h2>
+            <p id="resultsSubline" class="panel__sub">Individual timetable record. Only your own subjects are shown.</p>
+          </div>
+          <div class="panel__head-actions">
+            <span id="resultPublishedAt" class="mono-meta"></span>
+            <button id="btnPrintResultSlip" type="button" class="btn btn--sm">Print result slip</button>
+          </div>
+        </div>
+
+        <div id="resultMissingNote" class="notice-box" hidden>
+          Your individual allocation has not been published yet. Please check back shortly or contact the Academic Affairs Office.
+        </div>
+
+        <!-- Final Outcome Banner (when final_published) -->
+        <div id="finalOutcomeBanner" class="receipt-banner" hidden>
+          <div class="receipt-banner__copy">
+            <div class="receipt-banner__title-row">
+              <span id="finalAppealStatusPill" class="pill pill--accent">Confirmed</span>
+              <strong id="finalOutcomeTitle">Final allocation confirmed</strong>
+            </div>
+            <p id="finalAppealExplanation" class="receipt-banner__meta"></p>
+          </div>
+        </div>
+
+        <!-- Final Timetable Grid (shown in final_published) -->
+        <div id="finalSlotsWrap" hidden>
+          <h3 class="sub-heading">Final timetable blocks</h3>
+          <div id="finalSlotsGrid" class="slots-grid"></div>
+        </div>
+
+        <!-- Round 1 Timetable Grid -->
+        <div id="round1SlotsWrap" hidden>
+          <h3 id="round1SlotsHeading" class="sub-heading">Round 1 timetable blocks</h3>
+          <div id="round1SlotsGrid" class="slots-grid"></div>
+          <p id="round1ExternalNote" class="field__helper" hidden></p>
+        </div>
+      </section>
+
+      <!-- STAGE 2: Drop / Add Appeal Form -->
+      <section id="appealPanel" class="panel no-print" aria-labelledby="appealHeading" hidden>
+        <div class="panel__head">
+          <div>
+            <h2 id="appealHeading">Stage 2 · Drop / Add appeal request</h2>
+            <p class="panel__sub">
+              Request a subject change against your published Round 1 timetable. Submit only if you want to switch subjects.
+            </p>
+          </div>
+          <span id="appealStatusBadge" class="pill">No appeal submitted</span>
+        </div>
+
+        <div id="appealReceiptBanner" class="receipt-banner" hidden>
+          <div class="receipt-banner__copy">
+            <div class="receipt-banner__title-row">
+              <span class="pill pill--success">Appeal recorded</span>
+              <strong id="appealReceiptSummary"></strong>
+            </div>
+            <p id="appealReceiptMeta" class="receipt-banner__meta"></p>
+          </div>
+          <button id="btnWithdrawAppeal" type="button" class="btn btn--danger-outline btn--sm">Withdraw appeal</button>
+        </div>
+
+        <div id="withdrawConfirmBox" class="alert" hidden>
+          <div class="alert__body">
+            <strong class="alert__title">Confirm withdrawal</strong>
+            <p>Are you sure you want to withdraw your Stage 2 drop/add appeal? Your Round 1 subjects will remain unchanged. This action is logged.</p>
+          </div>
+          <div class="confirm-actions">
+            <button id="btnCancelWithdraw" type="button" class="btn btn--sm">Cancel</button>
+            <button id="btnConfirmWithdraw" type="button" class="btn btn--danger btn--sm">Yes, withdraw</button>
+          </div>
+        </div>
+
+        <form id="appealForm" class="appeal-form">
+          <div class="appeal-grid">
+            <div class="field">
+              <label class="field__label" for="appealDropSelect">Drop subject (from Round 1)</label>
+              <select id="appealDropSelect" class="select" required></select>
+            </div>
+            <div class="field">
+              <label class="field__label" for="appealAddSelect">Add subject (requested)</label>
+              <select id="appealAddSelect" class="select" required></select>
+            </div>
+            <div class="field">
+              <label class="field__label" for="appealBackupSelect">Backup Add (optional)</label>
+              <select id="appealBackupSelect" class="select">
+                <option value="">None</option>
+              </select>
+            </div>
+          </div>
+
+          <details id="appealPair2Disclosure" class="disclosure">
+            <summary>Optional: request a 2nd Drop / Add pair</summary>
+            <div class="disclosure__body appeal-grid">
+              <div class="field">
+                <label class="field__label" for="appealDrop2Select">2nd Drop subject</label>
+                <select id="appealDrop2Select" class="select">
+                  <option value="">None</option>
+                </select>
+              </div>
+              <div class="field">
+                <label class="field__label" for="appealAdd2Select">2nd Add subject</label>
+                <select id="appealAdd2Select" class="select">
+                  <option value="">None</option>
+                </select>
+              </div>
+            </div>
+          </details>
+
+          <div class="field">
+            <div class="label-row">
+              <label class="field__label" for="appealNoteInput">Reason (optional, up to 300 characters)</label>
+              <span id="appealNoteCounter" class="mono-meta">0 / 300</span>
+            </div>
+            <textarea id="appealNoteInput" class="textarea" maxlength="300" rows="3" placeholder="Briefly explain your academic or career reason for this drop/add request."></textarea>
+          </div>
+
+          <div class="panel__footer">
+            <span id="appealValidationHint" class="field__helper">You may update or withdraw your appeal before the Stage 2 deadline.</span>
+            <div class="panel__footer-actions">
+              <button id="btnSubmitAppeal" type="submit" class="btn btn--primary">Submit appeal</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- Read-Only Stage 1 Receipt (shown during later stages or when closed if submitted) -->
+      <details id="readonlyS1Disclosure" class="disclosure no-print" hidden>
+        <summary>View your recorded Stage 1 preference submission</summary>
+        <div class="disclosure__body">
+          <div class="readonly-head">
+            <span id="readonlyS1Timestamp" class="mono-meta"></span>
+            <button id="btnPrintReadonlySlip" type="button" class="btn btn--sm">Print choice slip (parent signature)</button>
+          </div>
+          <div id="readonlyS1Meta" class="tag-row"></div>
+          <ol id="readonlyS1List" class="readonly-ranks"></ol>
+        </div>
+      </details>
+
+      <!-- PRINT-ONLY: Choice Slip (Parent Signature) / Result Slip -->
+      <section id="printSlip" class="print-slip" aria-hidden="true"></section>
+    </div>
+  </main>
+
+  <footer class="portal-footer no-print">
+    <div class="portal-container portal-footer__inner">
+      <span>Subject Allocator · Student Portal</span>
+      <span>Privacy notice: Zero examination marks or merit ranks are stored in this portal.</span>
+    </div>
+  </footer>
+
+  <script type="module" src="js/student.js"></script>
+</body>
+</html>

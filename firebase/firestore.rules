@@ -1,0 +1,348 @@
+rules_version = '2';
+
+// Option A ("Zero Exam Marks Online") — Strict Zero-Trust Firestore Security Rules
+//
+// Guarantees:
+// 1. Every request requires a verified Google Auth ID token (`email_verified == true`).
+// 2. Every student read/write is strictly bound to `request.auth.token.email` matching
+//    the student's roster document (or `s{studentId}@wahyan.edu.hk`), blocking IDOR /
+//    DevTools tampering with `studentId`.
+// 3. Students can NEVER `list` /students, /submissions, /results, /appeals, or /config.
+// 4. Students can ONLY write Stage 1 choices when `/config/public.stage == 'stage1_open'`
+//    before `stage1Deadline`, with exact permutation bounds on `ranks`.
+// 5. Students can ONLY write/withdraw Stage 2 appeals when `/config/public.stage == 'stage2_open'`
+//    before `stage2Deadline`, and CANNOT inject `override` fields.
+// 6. `/auditLogs` is strictly append-only (no update or delete, even by teachers).
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string;
+    }
+
+    function isTeacher() {
+      return isSignedIn() && (
+        request.auth.token.email == 'kenwong@wahyan.edu.hk'
+        || request.auth.token.email.lower() == 'kenwong@wahyan.edu.hk'
+        || (
+          exists(/databases/$(database)/documents/config/admins)
+          && get(/databases/$(database)/documents/config/admins).data.emails is list
+          && (
+            request.auth.token.email in get(/databases/$(database)/documents/config/admins).data.emails
+            || request.auth.token.email.lower() in get(/databases/$(database)/documents/config/admins).data.emails
+          )
+        )
+      );
+    }
+
+    function studentDomainOk() {
+      return isSignedIn() && (
+        request.auth.token.email.matches('.*@wahyan\\.edu\\.hk$')
+        || request.auth.token.email.lower().matches('.*@wahyan\\.edu\\.hk$')
+        || isTeacher()
+      );
+    }
+
+    function isOwnStudent(studentId) {
+      return studentDomainOk()
+        && studentId is string
+        && studentId.size() > 0
+        && studentId.size() <= 32
+        && exists(/databases/$(database)/documents/students/$(studentId))
+        && (
+          (
+            get(/databases/$(database)/documents/students/$(studentId)).data.email is string
+            && (
+              get(/databases/$(database)/documents/students/$(studentId)).data.email == request.auth.token.email
+              || get(/databases/$(database)/documents/students/$(studentId)).data.email.lower() == request.auth.token.email.lower()
+            )
+          )
+          || request.auth.token.email == ('s' + studentId + '@wahyan.edu.hk')
+          || request.auth.token.email.lower() == ('s' + studentId.lower() + '@wahyan.edu.hk')
+        );
+    }
+
+    function publicConfigExists() {
+      return exists(/databases/$(database)/documents/config/public);
+    }
+
+    function publicConfig() {
+      return get(/databases/$(database)/documents/config/public).data;
+    }
+
+    function stage1WindowOpen() {
+      return publicConfigExists()
+        && publicConfig().stage == 'stage1_open'
+        && (
+          !('stage1Deadline' in publicConfig())
+          || publicConfig().stage1Deadline == null
+          || request.time <= publicConfig().stage1Deadline
+        );
+    }
+
+    function stage2WindowOpen() {
+      return publicConfigExists()
+        && publicConfig().stage == 'stage2_open'
+        && (
+          !('stage2Deadline' in publicConfig())
+          || publicConfig().stage2Deadline == null
+          || request.time <= publicConfig().stage2Deadline
+        );
+    }
+
+    function isValidRankEntry(ranks, idx, m) {
+      return idx >= m || (ranks[idx] is int && ranks[idx] >= 1 && ranks[idx] <= m);
+    }
+
+    function isValidRankPermutation(ranks, m) {
+      return ranks is list
+        && m >= 1
+        && m <= 20
+        && ranks.size() == m
+        && ranks.toSet().size() == m
+        && isValidRankEntry(ranks, 0, m)
+        && isValidRankEntry(ranks, 1, m)
+        && isValidRankEntry(ranks, 2, m)
+        && isValidRankEntry(ranks, 3, m)
+        && isValidRankEntry(ranks, 4, m)
+        && isValidRankEntry(ranks, 5, m)
+        && isValidRankEntry(ranks, 6, m)
+        && isValidRankEntry(ranks, 7, m)
+        && isValidRankEntry(ranks, 8, m)
+        && isValidRankEntry(ranks, 9, m)
+        && isValidRankEntry(ranks, 10, m)
+        && isValidRankEntry(ranks, 11, m)
+        && isValidRankEntry(ranks, 12, m)
+        && isValidRankEntry(ranks, 13, m)
+        && isValidRankEntry(ranks, 14, m)
+        && isValidRankEntry(ranks, 15, m)
+        && isValidRankEntry(ranks, 16, m)
+        && isValidRankEntry(ranks, 17, m)
+        && isValidRankEntry(ranks, 18, m)
+        && isValidRankEntry(ranks, 19, m);
+    }
+
+    function optionalShortString(data, key, maxLen) {
+      return !(key in data)
+        || data[key] == null
+        || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidSubmission(studentId) {
+      let d = request.resource.data;
+      let m = publicConfig().offeredSubjects.size();
+      return d.keys().hasOnly([
+          'studentId',
+          'email',
+          'ranks',
+          'mathModule',
+          'external3rd',
+          'external4th',
+          'submittedAt',
+          'updatedAt',
+          'clientNote'
+        ])
+        && d.keys().hasAll(['studentId', 'email', 'ranks', 'submittedAt'])
+        && d.studentId is string
+        && d.studentId == studentId
+        && d.studentId.size() <= 32
+        && d.email is string
+        && (
+          d.email == request.auth.token.email
+          || d.email.lower() == request.auth.token.email.lower()
+        )
+        && d.email.size() <= 120
+        && isValidRankPermutation(d.ranks, m)
+        && optionalShortString(d, 'mathModule', 120)
+        && optionalShortString(d, 'external3rd', 120)
+        && optionalShortString(d, 'external4th', 120)
+        && optionalShortString(d, 'clientNote', 120)
+        && d.submittedAt is timestamp
+        && (
+          d.submittedAt == request.time
+          || (resource != null && d.submittedAt == resource.data.submittedAt)
+        )
+        && (!('updatedAt' in d) || d.updatedAt == request.time);
+    }
+
+    function isValidAppeal(studentId) {
+      let d = request.resource.data;
+      return d.keys().hasOnly([
+          'studentId',
+          'email',
+          'dropSubject',
+          'addSubject',
+          'backupAdd',
+          'dropSubject2',
+          'addSubject2',
+          'note',
+          'submittedAt',
+          'updatedAt'
+        ])
+        && !('override' in d)
+        && d.keys().hasAll(['studentId', 'email', 'dropSubject', 'addSubject', 'submittedAt'])
+        && d.studentId is string
+        && d.studentId == studentId
+        && d.studentId.size() <= 32
+        && d.email is string
+        && (
+          d.email == request.auth.token.email
+          || d.email.lower() == request.auth.token.email.lower()
+        )
+        && d.email.size() <= 120
+        && d.dropSubject is string
+        && d.dropSubject.size() > 0
+        && d.dropSubject.size() <= 80
+        && d.addSubject is string
+        && d.addSubject.size() > 0
+        && d.addSubject.size() <= 80
+        && d.dropSubject != d.addSubject
+        && optionalShortString(d, 'backupAdd', 80)
+        && (!('backupAdd' in d) || d.backupAdd == null || d.backupAdd == '' || (d.backupAdd != d.dropSubject && d.backupAdd != d.addSubject))
+        && optionalShortString(d, 'dropSubject2', 80)
+        && optionalShortString(d, 'addSubject2', 80)
+        && (
+          !('dropSubject2' in d) || d.dropSubject2 == null || d.dropSubject2 == ''
+          || (
+            ('addSubject2' in d)
+            && d.addSubject2 is string
+            && d.addSubject2.size() > 0
+            && d.dropSubject2 != d.addSubject2
+          )
+        )
+        && (
+          !('addSubject2' in d) || d.addSubject2 == null || d.addSubject2 == ''
+          || (
+            ('dropSubject2' in d)
+            && d.dropSubject2 is string
+            && d.dropSubject2.size() > 0
+          )
+        )
+        && optionalShortString(d, 'note', 300)
+        && d.submittedAt is timestamp
+        && (
+          d.submittedAt == request.time
+          || (resource != null && d.submittedAt == resource.data.submittedAt)
+        )
+        && (!('updatedAt' in d) || d.updatedAt == request.time);
+    }
+
+    function isValidAuditLog() {
+      let d = request.resource.data;
+      return d.keys().hasOnly([
+          'studentId',
+          'email',
+          'action',
+          'stage',
+          'summary',
+          'createdAt'
+        ])
+        && d.keys().hasAll(['studentId', 'email', 'action', 'stage', 'summary', 'createdAt'])
+        && d.studentId is string
+        && d.studentId.size() > 0
+        && d.studentId.size() <= 32
+        && d.email is string
+        && (
+          d.email == request.auth.token.email
+          || d.email.lower() == request.auth.token.email.lower()
+        )
+        && d.email.size() <= 120
+        && d.action in [
+          'stage1_submit',
+          'stage1_update',
+          'stage2_submit',
+          'stage2_update',
+          'stage2_withdraw'
+        ]
+        && d.stage in [
+          'closed',
+          'stage1_open',
+          'round1_published',
+          'stage2_open',
+          'final_published'
+        ]
+        && d.summary is string
+        && d.summary.size() <= 400
+        && d.createdAt == request.time;
+    }
+
+    // Teacher admin allowlist (NEVER readable or writable by students)
+    match /config/admins {
+      allow read, write: if isTeacher();
+    }
+
+    // Public portal settings (safe configuration only; zero marks/ranks)
+    match /config/public {
+      allow get: if studentDomainOk();
+      allow list: if isTeacher();
+      allow write: if isTeacher()
+        && request.resource.data.keys().hasOnly([
+          'schoolYear',
+          'offeredSubjects',
+          'external3rdOptions',
+          'external4thOptions',
+          'askMathModule',
+          'stage',
+          'stage1Deadline',
+          'stage2Deadline',
+          'announcement'
+        ])
+        && request.resource.data.stage in [
+          'closed',
+          'stage1_open',
+          'round1_published',
+          'stage2_open',
+          'final_published'
+        ];
+    }
+
+    // Student identity roster (strictly NO marks, scores, or ranks)
+    match /students/{studentId} {
+      allow get: if isOwnStudent(studentId) || isTeacher();
+      allow list: if isTeacher();
+      allow write: if isTeacher();
+    }
+
+    // Stage 1 preference submissions
+    match /submissions/{studentId} {
+      allow get: if isOwnStudent(studentId) || isTeacher();
+      allow list: if isTeacher();
+      allow create, update: if isOwnStudent(studentId)
+        && stage1WindowOpen()
+        && isValidSubmission(studentId);
+      allow delete: if isTeacher();
+    }
+
+    // Individual published allocation results (stripped {block, subject} only)
+    match /results/{studentId} {
+      allow get: if isOwnStudent(studentId) || isTeacher();
+      allow list: if isTeacher();
+      allow write: if isTeacher();
+    }
+
+    // Stage 2 Drop/Add appeals
+    match /appeals/{studentId} {
+      allow get: if isOwnStudent(studentId) || isTeacher();
+      allow list: if isTeacher();
+      allow create, update: if isOwnStudent(studentId)
+        && stage2WindowOpen()
+        && isValidAppeal(studentId);
+      allow delete: if (isOwnStudent(studentId) && stage2WindowOpen()) || isTeacher();
+    }
+
+    // Immutable append-only audit trail (tamper-proof)
+    match /auditLogs/{logId} {
+      allow create: if isOwnStudent(request.resource.data.studentId) && isValidAuditLog();
+      allow read: if isTeacher();
+      allow update, delete: if false;
+    }
+
+    // Deny everything else by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

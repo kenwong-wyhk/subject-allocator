@@ -34,6 +34,30 @@ from allocator.exporter import (
     build_students_csv_bytes,
     build_xlsx_bytes,
 )
+from allocator.firebase_sync import (
+    DEFAULT_EXTERNAL_3RD_OPTIONS,
+    DEFAULT_EXTERNAL_4TH_OPTIONS,
+    DEFAULT_SCHOOL_DOMAIN,
+    VALID_PORTAL_STAGES,
+    FirestoreError,
+    FirestoreRestClient,
+    LocalPortalStore,
+    PrivacyViolationError,
+    assert_outbound_safe,
+    fetch_submission_status,
+    load_local_portal_config,
+    publish_final_results,
+    publish_round1_results,
+    pull_stage1_submissions,
+    pull_stage2_appeals,
+    push_portal_config,
+    push_roster,
+    sanitize_public_config_doc,
+    sanitize_result_doc,
+    save_local_portal_config,
+    strip_for_json,
+    utc_now_iso,
+)
 from allocator.parsers import (
     attach_choices_to_baseline,
     attach_order_to_baseline,
@@ -50,12 +74,80 @@ from allocator.solver import solve_scenarios
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
+FIREBASE_PUBLIC_DIR = APP_DIR / "firebase" / "public"
+PORTAL_CONFIG_PATH = APP_DIR / ".portal_config.json"
+PORTAL_BACKUPS_DIR = APP_DIR / "portal_backups"
 
 # Thread-safe LRU cache of recent solve runs so GET download links work cleanly
 _RUN_CACHE_LOCK = threading.Lock()
 _RUN_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _STAGE2_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_PORTAL_BACKUP_CACHE: OrderedDict[str, tuple[str, bytes]] = OrderedDict()
 _MAX_CACHED_RUNS = 12
+_DEFAULT_LOCAL_PORTAL = LocalPortalStore()
+_SIM_SEED_LOCK = threading.Lock()
+
+
+def _store_portal_backup(filename: str, raw: bytes) -> str:
+    backup_id = uuid.uuid4().hex[:12]
+    with _RUN_CACHE_LOCK:
+        _PORTAL_BACKUP_CACHE[backup_id] = (filename, raw)
+        while len(_PORTAL_BACKUP_CACHE) > _MAX_CACHED_RUNS:
+            _PORTAL_BACKUP_CACHE.popitem(last=False)
+    return backup_id
+
+
+def _get_portal_backup(backup_id: str) -> tuple[str, bytes] | None:
+    with _RUN_CACHE_LOCK:
+        return _PORTAL_BACKUP_CACHE.get(backup_id)
+
+
+def _seed_local_portal_sample(store: LocalPortalStore, include_results: bool = False, include_final: bool = False) -> None:
+    """Seed the local simulator with strictly sanitized sample roster/config (zero marks)."""
+    with _SIM_SEED_LOCK:
+        if not store.is_initialized or not store.list_docs("students"):
+            sample = load_sample_cohort(include_order=False)
+            cohort = sample["cohort"]
+            push_portal_config(
+                store,
+                {
+                    "schoolYear": "2026-2027",
+                    "offeredSubjects": list(cohort["subjects"]),
+                    "external3rdOptions": list(DEFAULT_EXTERNAL_3RD_OPTIONS),
+                    "external4thOptions": list(DEFAULT_EXTERNAL_4TH_OPTIONS),
+                    "askMathModule": True,
+                    "stage": "stage1_open",
+                    "stage1Deadline": None,
+                    "stage2Deadline": None,
+                    "announcement": "Local preview cohort loaded (synthetic data — zero marks stored).",
+                },
+            )
+            push_roster(store, cohort["students"], domain=DEFAULT_SCHOOL_DOMAIN)
+
+        if include_results and not store.list_docs("results"):
+            s2_sample = load_sample_stage2_appeals()
+            bl = s2_sample["baseline"]
+            pub_ts = utc_now_iso()
+            items = []
+            for st in bl["students"]:
+                clean = sanitize_result_doc(st, is_final=False, published_at=pub_ts)
+                items.append((f"results/{clean['studentId']}", clean))
+            store.batch_write_docs(items)
+
+            # Align offeredSubjects with the Round 1 baseline subjects if different
+            cur_cfg = store.get_doc("config/public") or {}
+            if not cur_cfg.get("offeredSubjects"):
+                cur_cfg["offeredSubjects"] = list(bl["subjects"])
+                store.patch_doc("config/public", sanitize_public_config_doc(cur_cfg))
+
+        if include_final:
+            existing_res = store.list_docs("results")
+            has_final = any(r.get("finalAssignments") for r in existing_res)
+            if not has_final:
+                s2_sample = load_sample_stage2_appeals()
+                bl = s2_sample["baseline"]
+                s2_res = solve_appeals(bl, s2_sample["appeals"][:6])
+                publish_final_results(store, s2_res, baseline=bl, flip_stage=None)
 
 
 def _store_run(payload: dict[str, Any]) -> str:
@@ -141,15 +233,25 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
-    def _serve_static(self, rel_path: str) -> None:
+    def _portal_store(self) -> LocalPortalStore:
+        store = getattr(self.server, "local_portal", None)
+        return store if isinstance(store, LocalPortalStore) else _DEFAULT_LOCAL_PORTAL
+
+    def _portal_config_path(self) -> Path:
+        p = getattr(self.server, "portal_config_path", None)
+        return Path(p) if p is not None else PORTAL_CONFIG_PATH
+
+    def _portal_backups_dir(self) -> Path:
+        p = getattr(self.server, "portal_backups_dir", None)
+        return Path(p) if p is not None else PORTAL_BACKUPS_DIR
+
+    def _serve_file_from_dir(self, base_dir: Path, rel_path: str, security_headers: bool = False) -> None:
         if not rel_path or rel_path == "/":
-            target = STATIC_DIR / "index.html"
+            target = base_dir / "index.html"
         else:
             clean = rel_path.lstrip("/")
-            if clean.startswith("static/"):
-                clean = clean[len("static/") :]
-            target = (STATIC_DIR / clean).resolve()
-            if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+            target = (base_dir / clean).resolve()
+            if not str(target).startswith(str(base_dir.resolve())) or not target.is_file():
                 self._send_json({"error": "File not found."}, status=HTTPStatus.NOT_FOUND)
                 return
 
@@ -160,12 +262,38 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             mime = "application/javascript; charset=utf-8"
         elif target.suffix == ".html":
             mime = "text/html; charset=utf-8"
+        elif target.suffix == ".json":
+            mime = "application/json; charset=utf-8"
         elif target.suffix == ".svg":
             mime = "image/svg+xml"
         elif not mime:
             mime = "application/octet-stream"
 
-        self._send_bytes(target.read_bytes(), mime)
+        raw = target.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(raw)))
+        if security_headers:
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _serve_static(self, rel_path: str) -> None:
+        clean = rel_path.lstrip("/")
+        if clean.startswith("static/"):
+            clean = clean[len("static/") :]
+        self._serve_file_from_dir(STATIC_DIR, clean or "index.html")
+
+    def _serve_student_portal(self, path: str) -> None:
+        if path in ("/student", "/student/"):
+            rel = "index.html"
+        elif path.startswith("/student/"):
+            rel = path[len("/student/") :]
+        else:
+            rel = path.lstrip("/")
+        self._serve_file_from_dir(FIREBASE_PUBLIC_DIR, rel, security_headers=True)
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -183,6 +311,80 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
 
         if path == "/api/stage2/sample":
             self._send_json(load_sample_stage2_appeals())
+            return
+
+        # --- Teacher Firebase Sync GET endpoints ---
+        if path == "/api/portal/config":
+            cfg = load_local_portal_config(self._portal_config_path())
+            store = self._portal_store()
+            self._send_json(
+                {
+                    **cfg,
+                    "hasConfigFile": self._portal_config_path().is_file(),
+                    "hasHostingConfigJs": (FIREBASE_PUBLIC_DIR / "firebase-config.js").is_file(),
+                    "simulatorInitialized": store.is_initialized,
+                    "simulatorRosterCount": len(store.list_docs("students")),
+                    "simulatorSubmissionsCount": len(store.list_docs("submissions")),
+                    "simulatorAppealsCount": len(store.list_docs("appeals")),
+                    "simulatorResultsCount": len(store.list_docs("results")),
+                    "simulatorStage": (store.get_doc("config/public") or {}).get("stage", "closed"),
+                }
+            )
+            return
+
+        if path == "/api/portal/backup-csv":
+            backup_id = qs.get("id", [""])[0]
+            cached_bk = _get_portal_backup(backup_id)
+            if cached_bk is None:
+                self._send_json({"error": "Backup CSV not found or expired."}, status=HTTPStatus.NOT_FOUND)
+                return
+            fname, raw = cached_bk
+            self._send_bytes(raw, "text/csv; charset=utf-8", filename=fname)
+            return
+
+        # --- Local Student Portal Simulator GET endpoints ---
+        if path == "/api/student-portal/roster-picker":
+            store = self._portal_store()
+            if not store.is_initialized:
+                _seed_local_portal_sample(store)
+            students = sorted(
+                store.list_docs("students"),
+                key=lambda s: (str(s.get("class") or ""), int(s.get("num") or 0), str(s.get("studentId") or "")),
+            )
+            payload = {
+                "config": strip_for_json(store.get_doc("config/public")),
+                "students": students,
+            }
+            assert_outbound_safe(payload, context="student-portal/roster-picker")
+            self._send_json(payload)
+            return
+
+        if path == "/api/student-portal/me":
+            store = self._portal_store()
+            if not store.is_initialized:
+                _seed_local_portal_sample(store)
+            sid = str(qs.get("student_id", [""])[0]).strip()
+            if not sid:
+                self._send_json({"error": "Missing student_id query parameter."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            stu = store.get_doc(f"students/{sid}")
+            if stu is None:
+                self._send_json({"error": f"Student '{sid}' not found on portal roster."}, status=HTTPStatus.NOT_FOUND)
+                return
+            payload = {
+                "config": strip_for_json(store.get_doc("config/public")),
+                "student": stu,
+                "submission": store.get_doc(f"submissions/{sid}"),
+                "result": store.get_doc(f"results/{sid}"),
+                "appeal": store.get_doc(f"appeals/{sid}"),
+            }
+            assert_outbound_safe(payload, context=f"student-portal/me/{sid}")
+            self._send_json(payload)
+            return
+
+        # --- Local Student Portal GUI static files ---
+        if path == "/student" or path.startswith("/student/") or path in ("/css/student.css", "/js/student.js"):
+            self._serve_student_portal(path)
             return
 
         if path in ("/api/stage2/export/xlsx", "/api/stage2/export/csv", "/api/stage2/export/zip"):
@@ -254,6 +456,38 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                 self._handle_stage2_validate_appeals()
             elif path == "/api/stage2/solve":
                 self._handle_stage2_solve()
+            # --- Teacher Firebase Sync POST endpoints ---
+            elif path == "/api/portal/config":
+                self._handle_portal_save_config()
+            elif path == "/api/portal/push-config":
+                self._handle_portal_push_config()
+            elif path == "/api/portal/push-roster":
+                self._handle_portal_push_roster()
+            elif path == "/api/portal/status":
+                self._handle_portal_status()
+            elif path == "/api/portal/pull-stage1":
+                self._handle_portal_pull_stage1()
+            elif path == "/api/portal/publish-round1":
+                self._handle_portal_publish_round1()
+            elif path == "/api/portal/pull-stage2":
+                self._handle_portal_pull_stage2()
+            elif path == "/api/portal/publish-final":
+                self._handle_portal_publish_final()
+            elif path == "/api/portal/audit-logs":
+                self._handle_portal_audit_logs()
+            elif path == "/api/portal/seed-simulator-demo":
+                self._handle_portal_seed_simulator_demo()
+            # --- Local Student Portal Simulator POST endpoints ---
+            elif path == "/api/student-portal/stage":
+                self._handle_student_portal_stage()
+            elif path == "/api/student-portal/submit-stage1":
+                self._handle_student_portal_submit_stage1()
+            elif path == "/api/student-portal/submit-appeal":
+                self._handle_student_portal_submit_appeal()
+            elif path == "/api/student-portal/withdraw-appeal":
+                self._handle_student_portal_withdraw_appeal()
+            elif path == "/api/student-portal/reset-sample":
+                self._handle_student_portal_reset_sample()
             elif path in ("/api/stage2/export/xlsx", "/api/stage2/export/csv", "/api/stage2/export/zip"):
                 body = self._read_json_body()
                 kind = str(body.get("kind", "audit"))
@@ -296,6 +530,13 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                     )
             else:
                 self._send_json({"error": f"Unknown endpoint: {path}"}, status=HTTPStatus.NOT_FOUND)
+        except PermissionError as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+        except PrivacyViolationError as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+        except FirestoreError as exc:
+            code = exc.status_code if exc.status_code in (400, 401, 403, 404, 409) else HTTPStatus.BAD_GATEWAY
+            self._send_json({"error": str(exc)}, status=code)
         except AppealConflictError as exc:
             self._send_json(
                 {"error": str(exc), "conflicts": exc.conflicts},
@@ -559,12 +800,310 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                 fname = f"{tag}_appeal_audit.csv"
             self._send_bytes(raw, "text/csv; charset=utf-8", filename=fname)
 
+    # --- Teacher Firebase Sync & Student Simulator handlers ---
 
-def create_server(host: str = "127.0.0.1", port: int = 8765, quiet: bool = False) -> ThreadingHTTPServer:
+    def _resolve_portal_client(self, body: dict[str, Any]) -> FirestoreRestClient | LocalPortalStore:
+        target = str(body.get("target") or "simulator").strip().lower()
+        if target == "simulator":
+            return self._portal_store()
+        if target != "firebase":
+            raise ValueError(f"Unknown portal target '{target}'. Expected 'firebase' or 'simulator'.")
+
+        saved = load_local_portal_config(self._portal_config_path())
+        fb_cfg = saved.get("firebaseConfig") or {}
+        project_id = str(body.get("project_id") or body.get("projectId") or fb_cfg.get("projectId") or "").strip()
+        if not project_id:
+            raise ValueError("Missing Firebase projectId. Paste and save your firebaseConfig first.")
+
+        auth_hdr = str(self.headers.get("Authorization") or "").strip()
+        bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        id_token = str(body.get("id_token") or body.get("idToken") or bearer or "").strip()
+        base_url = body.get("firestore_base_url")
+        if not id_token and not base_url:
+            raise PermissionError("Teacher Google Sign-In required to sync with live Cloud Firestore.")
+        return FirestoreRestClient(
+            project_id=project_id,
+            id_token=id_token,
+            base_url=str(base_url) if base_url else None,
+        )
+
+    def _handle_portal_save_config(self) -> None:
+        body = self._read_json_body()
+        saved = save_local_portal_config(
+            self._portal_config_path(),
+            body,
+            firebase_public_dir=FIREBASE_PUBLIC_DIR,
+        )
+        self._send_json(
+            {
+                "ok": True,
+                **saved,
+                "hasConfigFile": self._portal_config_path().is_file(),
+                "hasHostingConfigJs": (FIREBASE_PUBLIC_DIR / "firebase-config.js").is_file(),
+            }
+        )
+
+    def _handle_portal_push_config(self) -> None:
+        body = self._read_json_body()
+        client = self._resolve_portal_client(body)
+        cfg = body.get("config") or {}
+        admin_emails = body.get("admin_emails") if "admin_emails" in body else body.get("adminEmails")
+        res = push_portal_config(client, cfg, admin_emails=admin_emails)
+        self._send_json(res)
+
+    def _handle_portal_push_roster(self) -> None:
+        body = self._read_json_body()
+        client = self._resolve_portal_client(body)
+        students = body.get("students") or []
+        if not students:
+            raise ValueError("Load a student cohort in Stage 1 before pushing the roster.")
+        saved_cfg = load_local_portal_config(self._portal_config_path())
+        domain = str(body.get("school_domain") or saved_cfg.get("schoolDomain") or DEFAULT_SCHOOL_DOMAIN).strip()
+        excluded_ids = body.get("excluded_ids") or []
+        include_excluded = bool(body.get("include_excluded", False))
+
+        cfg_res = None
+        if body.get("config"):
+            admin_emails = body.get("admin_emails") if "admin_emails" in body else body.get("adminEmails")
+            cfg_res = push_portal_config(client, body["config"], admin_emails=admin_emails)
+
+        roster_res = push_roster(
+            client,
+            students,
+            excluded_ids=excluded_ids,
+            domain=domain,
+            include_excluded=include_excluded,
+        )
+        self._send_json({**roster_res, "config_result": cfg_res})
+
+    def _handle_portal_status(self) -> None:
+        body = self._read_json_body()
+        client = self._resolve_portal_client(body)
+        if isinstance(client, LocalPortalStore) and not client.is_initialized and body.get("auto_seed_sample"):
+            _seed_local_portal_sample(client)
+        roster_students = body.get("students")
+        res = fetch_submission_status(client, roster_students=roster_students)
+        self._send_json(res)
+
+    def _handle_portal_pull_stage1(self) -> None:
+        body = self._read_json_body()
+        client = self._resolve_portal_client(body)
+        save_backup = bool(body.get("save_backup", True))
+        res = pull_stage1_submissions(
+            client,
+            subjects=body.get("subjects"),
+            roster_students=body.get("students"),
+            filename=body.get("filename"),
+            backup_dir=self._portal_backups_dir() if save_backup else None,
+        )
+        raw_csv = base64.b64decode(res["backup_csv_base64"])
+        backup_id = _store_portal_backup(res["backup_filename"], raw_csv)
+        res["backup_download_url"] = f"/api/portal/backup-csv?id={backup_id}"
+        self._send_json(res)
+
+    def _handle_portal_publish_round1(self) -> None:
+        body = self._read_json_body()
+        client = self._resolve_portal_client(body)
+        scenario = body.get("scenario")
+        if not scenario:
+            raise ValueError("Solve Stage 1 and select a scenario before publishing Round 1 results.")
+        flip_stage = body.get("flip_stage", "round1_published")
+        res = publish_round1_results(client, scenario, flip_stage=flip_stage)
+        self._send_json(res)
+
+    def _handle_portal_pull_stage2(self) -> None:
+        body = self._read_json_body()
+        client = self._resolve_portal_client(body)
+        baseline = body.get("baseline")
+        if not baseline:
+            raise ValueError("Load a Round 1 baseline in Stage 2 before pulling appeals.")
+        res = pull_stage2_appeals(client, baseline)
+        self._send_json(res)
+
+    def _handle_portal_publish_final(self) -> None:
+        body = self._read_json_body()
+        client = self._resolve_portal_client(body)
+        s2_result = body.get("stage2_result") or body.get("result")
+        if not s2_result:
+            raise ValueError("Run Stage 2 appeal optimization before publishing final results.")
+        flip_stage = body.get("flip_stage", "final_published")
+        res = publish_final_results(
+            client,
+            s2_result,
+            baseline=body.get("baseline"),
+            flip_stage=flip_stage,
+        )
+        self._send_json(res)
+
+    def _handle_portal_audit_logs(self) -> None:
+        body = self._read_json_body()
+        client = self._resolve_portal_client(body)
+        limit = max(1, min(200, int(body.get("limit") or 40)))
+        logs = client.list_docs("auditLogs")
+        logs.sort(key=lambda x: str(x.get("createdAt") or ""), reverse=True)
+        self._send_json({"ok": True, "logs": logs[:limit], "total": len(logs)})
+
+    def _handle_portal_seed_simulator_demo(self) -> None:
+        """Offline testing helper: simulate sample Stage 1 submissions or Stage 2 appeals."""
+        body = self._read_json_body()
+        store = self._portal_store()
+        kind = str(body.get("kind") or "stage1").strip().lower()
+        if kind == "stage1":
+            students = body.get("students")
+            subjects = body.get("subjects")
+            if not students or not subjects:
+                sample = load_sample_cohort(include_order=False)
+                students = sample["cohort"]["students"]
+                subjects = sample["cohort"]["subjects"]
+            count_ratio = float(body.get("ratio", 0.85))
+            count_ratio = max(0.05, min(1.0, count_ratio))
+
+            push_portal_config(
+                store,
+                {
+                    "schoolYear": str(body.get("schoolYear") or "2026-2027"),
+                    "offeredSubjects": list(subjects),
+                    "external3rdOptions": list(DEFAULT_EXTERNAL_3RD_OPTIONS),
+                    "external4thOptions": list(DEFAULT_EXTERNAL_4TH_OPTIONS),
+                    "askMathModule": True,
+                    "stage": "stage1_open",
+                    "announcement": "Simulated Stage 1 preference window (offline testing).",
+                },
+            )
+            push_roster(store, students, domain=DEFAULT_SCHOOL_DOMAIN)
+            active = [s for s in students if not s.get("excluded")]
+            n_submit = max(1, int(round(len(active) * count_ratio)))
+            math_cycle = ["Neither", "M1", "M2", "Prefer M1", "Prefer M2"]
+            for idx, st in enumerate(active[:n_submit]):
+                ext3 = st["external_3rd"][0] if st.get("external_3rd") else ""
+                ext4 = st["external_4th"][0] if st.get("external_4th") else ""
+                store.student_submit_stage1(
+                    st["id_str"],
+                    {
+                        "ranks": [int(r) for r in st["ranks"]],
+                        "mathModule": math_cycle[idx % len(math_cycle)],
+                        "external3rd": ext3,
+                        "external4th": ext4,
+                    },
+                )
+            self._send_json(fetch_submission_status(store))
+        elif kind == "stage2":
+            baseline = body.get("baseline")
+            if baseline:
+                from allocator.sample_data import generate_sample_appeals_for_baseline
+
+                sample_appeals = generate_sample_appeals_for_baseline(baseline)
+                cur_cfg = store.get_doc("config/public") or {
+                    "schoolYear": "2026-2027",
+                    "offeredSubjects": list(baseline.get("subjects") or []),
+                }
+                cur_cfg["offeredSubjects"] = list(baseline.get("subjects") or cur_cfg.get("offeredSubjects") or [])
+                cur_cfg["stage"] = "stage2_open"
+                push_portal_config(store, cur_cfg)
+                if not store.list_docs("students"):
+                    push_roster(store, baseline["students"], domain=DEFAULT_SCHOOL_DOMAIN)
+                if not store.list_docs("results"):
+                    items = [
+                        (f"results/{sanitize_result_doc(st, is_final=False)['studentId']}", sanitize_result_doc(st, is_final=False))
+                        for st in baseline["students"]
+                    ]
+                    store.batch_write_docs(items)
+            else:
+                _seed_local_portal_sample(store, include_results=True)
+                s2_sample = load_sample_stage2_appeals()
+                sample_appeals = s2_sample["appeals"]
+                cur_cfg = store.get_doc("config/public") or {}
+                cur_cfg["stage"] = "stage2_open"
+                cur_cfg["offeredSubjects"] = list(s2_sample["baseline"]["subjects"])
+                push_portal_config(store, cur_cfg)
+
+            created = 0
+            for ap in sample_appeals:
+                try:
+                    store.student_submit_appeal(
+                        ap["student_id"],
+                        {
+                            "dropSubject": ap["drop_subject"],
+                            "addSubject": ap["add_subject"],
+                            "backupAdd": ap.get("backup_add"),
+                            "dropSubject2": ap.get("drop_subject_2"),
+                            "addSubject2": ap.get("add_subject_2"),
+                            "note": ap.get("note") or "",
+                        },
+                    )
+                    created += 1
+                except (PermissionError, ValueError):
+                    continue
+            self._send_json({"ok": True, "seeded_appeals": created, "status": fetch_submission_status(store)})
+        else:
+            raise ValueError("Expected kind='stage1' or kind='stage2'.")
+
+    def _handle_student_portal_stage(self) -> None:
+        body = self._read_json_body()
+        stage = str(body.get("stage") or "").strip()
+        if stage not in VALID_PORTAL_STAGES:
+            raise ValueError(f"Invalid stage '{stage}'.")
+        store = self._portal_store()
+        _seed_local_portal_sample(
+            store,
+            include_results=(stage in ("round1_published", "stage2_open", "final_published")),
+            include_final=(stage == "final_published"),
+        )
+        cfg = store.get_doc("config/public") or {}
+        cfg["stage"] = stage
+        saved = store.patch_doc("config/public", sanitize_public_config_doc(cfg))
+        self._send_json({"ok": True, "config": strip_for_json(saved)})
+
+    def _handle_student_portal_submit_stage1(self) -> None:
+        body = self._read_json_body()
+        store = self._portal_store()
+        sid = str(body.get("student_id") or body.get("studentId") or "").strip()
+        email = body.get("email")
+        doc = store.student_submit_stage1(sid, body, email=str(email) if email else None)
+        self._send_json({"ok": True, "submission": doc})
+
+    def _handle_student_portal_submit_appeal(self) -> None:
+        body = self._read_json_body()
+        store = self._portal_store()
+        sid = str(body.get("student_id") or body.get("studentId") or "").strip()
+        email = body.get("email")
+        doc = store.student_submit_appeal(sid, body, email=str(email) if email else None)
+        self._send_json({"ok": True, "appeal": doc})
+
+    def _handle_student_portal_withdraw_appeal(self) -> None:
+        body = self._read_json_body()
+        store = self._portal_store()
+        sid = str(body.get("student_id") or body.get("studentId") or "").strip()
+        email = body.get("email")
+        deleted = store.student_withdraw_appeal(sid, email=str(email) if email else None)
+        self._send_json({"ok": True, "withdrawn": deleted})
+
+    def _handle_student_portal_reset_sample(self) -> None:
+        store = self._portal_store()
+        store.reset()
+        _seed_local_portal_sample(store)
+        self._send_json({"ok": True, "status": fetch_submission_status(store)})
+
+
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    quiet: bool = False,
+    *,
+    portal_config_path: Path | None = None,
+    portal_backups_dir: Path | None = None,
+    local_portal: LocalPortalStore | None = None,
+) -> ThreadingHTTPServer:
     """Create a configured ThreadingHTTPServer instance."""
     ThreadingHTTPServer.allow_reuse_address = True
     srv = ThreadingHTTPServer((host, port), SubjectAllocatorHandler)
     srv.quiet = quiet  # type: ignore[attr-defined]
+    if portal_config_path is not None:
+        srv.portal_config_path = portal_config_path  # type: ignore[attr-defined]
+    if portal_backups_dir is not None:
+        srv.portal_backups_dir = portal_backups_dir  # type: ignore[attr-defined]
+    if local_portal is not None:
+        srv.local_portal = local_portal  # type: ignore[attr-defined]
     return srv
 
 
