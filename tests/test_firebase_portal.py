@@ -2430,6 +2430,46 @@ class TestChoicesPreviewRosterImportAndSeeding(unittest.TestCase):
         assert sub3_after is not None
         self.assertEqual(sub3_after["ranks"], [1, 2, 3, 4, 5, 6, 7, 8, 9])
 
+    def test_push_submissions_normalizes_form_a_math_choices_and_simulator_explicit_none(self) -> None:
+        offered = ["Phy", "Chem", "Bio", "Econ"]
+        students = [
+            {"id_str": "261001", "class": "3W", "num": 1, "name": "S1", "ranks": [1, 2, 3, 4], "math_module_choice": "1. M1 only"},
+            {"id_str": "261002", "class": "3W", "num": 2, "name": "S2", "ranks": [1, 2, 3, 4], "math_module_choice": "2. M2 only"},
+            {"id_str": "261003", "class": "3W", "num": 3, "name": "S3", "ranks": [1, 2, 3, 4], "math_module_choice": "3. Either M1 or M2 but prefer M1 (M1>M2)"},
+            {"id_str": "261004", "class": "3W", "num": 4, "name": "S4", "ranks": [1, 2, 3, 4], "math_module_choice": "4. Either M1 or M2 but prefer M2 (M2>M1)"},
+            {"id_str": "261005", "class": "3W", "num": 5, "name": "S5", "ranks": [1, 2, 3, 4], "math_module_choice": "5. Compulsory Part only (Neither M1 nor M2)"},
+            {"id_str": "261006", "class": "3W", "num": 6, "name": "S6", "ranks": [1, 2, 3, 4]},
+        ]
+        store = LocalPortalStore()
+        push_portal_config(store, {"stage": "stage1_open", "offeredSubjects": offered, "m1Cap": 36, "m2Cap": 36})
+        push_roster(store, students)
+        res = push_submissions_from_cohort(store, students[:5], offered_subjects=offered)
+        self.assertEqual(res["pushed_count"], 5)
+        self.assertEqual(store.get_doc("submissions/261001")["mathModule"], "M1")
+        self.assertEqual(store.get_doc("submissions/261002")["mathModule"], "M2")
+        self.assertEqual(store.get_doc("submissions/261003")["mathModule"], "M1>M2")
+        self.assertEqual(store.get_doc("submissions/261004")["mathModule"], "M2>M1")
+        self.assertEqual(store.get_doc("submissions/261005")["mathModule"], "Neither")
+
+        # Simulator accepts explicit Form A option 5 none text and rejects arbitrary garbage
+        store.student_submit_stage1(
+            "261006",
+            {"ranks": [1, 2, 3, 4], "mathModule": "5. Compulsory Part only (Neither M1 nor M2)", "parentDiscussed": True},
+        )
+        self.assertEqual(store.get_doc("submissions/261006")["mathModule"], "")
+        with self.assertRaises(ValueError):
+            store.student_submit_stage1(
+                "261006",
+                {"ranks": [1, 2, 3, 4], "mathModule": "invalid_math_token", "parentDiscussed": True},
+            )
+
+        pulled = pull_stage1_submissions(store, backup_dir=None)
+        md = pulled["cohort"]["math_demand"]
+        self.assertEqual(
+            (md["m1_only"], md["m2_only"], md["m1_backup_m2"], md["m2_backup_m1"], md["none"]),
+            (1, 1, 1, 1, 2),
+        )
+
     def test_clear_portal_data_preserves_audit_logs_and_admins_on_local_and_rest(self) -> None:
         def _seed(client: LocalPortalStore | FirestoreRestClient) -> None:
             push_portal_config(

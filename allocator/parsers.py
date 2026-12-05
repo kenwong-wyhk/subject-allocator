@@ -354,6 +354,7 @@ def read_numbers_sheets(data: bytes) -> list[tuple[str, list[list[Any]]]]:
         sfields = _parse_proto(all_objs[sid][0][1])
         sheet_name = next((v.decode("utf-8", errors="replace") for f, _, v in sfields if f == 1), "Sheet")
         drawable_ids = [_ref_id(v) for f, _, v in sfields if f == 2]
+        sheet_tables: list[tuple[str, list[list[Any]]]] = []
         for did in drawable_ids:
             if did is None or did not in all_objs:
                 continue
@@ -362,6 +363,10 @@ def read_numbers_sheets(data: bytes) -> list[tuple[str, list[list[Any]]]]:
             if tmodel_id is None or tmodel_id not in all_objs:
                 continue
             tm_fields = _parse_proto(all_objs[tmodel_id][0][1])
+            table_name = next(
+                (v.decode("utf-8", errors="replace").strip() for f, wt, v in tm_fields if f == 8 and wt == 2),
+                "",
+            )
             nrows = next((v for f, _, v in tm_fields if f == 6), 0)
             ncols = next((v for f, _, v in tm_fields if f == 7), 0)
             if not nrows or not ncols:
@@ -414,8 +419,42 @@ def read_numbers_sheets(data: bytes) -> list[tuple[str, list[list[Any]]]]:
                             end = valid_cols[idx + 1][1] if idx + 1 < len(valid_cols) else len(buf)
                             grid[r_idx][c] = _decode_numbers_cell(buf[start:end], str_map, rich_map)
 
-            sheets.append((sheet_name, _trim_trailing_empty_rows(grid)))
-            break  # Primary table per sheet
+            sheet_tables.append((table_name, _trim_trailing_empty_rows(grid)))
+
+        if len(sheet_tables) == 1:
+            sheets.append((sheet_name, sheet_tables[0][1]))
+        elif len(sheet_tables) > 1:
+            substantial = [
+                (tn, g)
+                for tn, g in sheet_tables
+                if len(g) >= 2 and max((len(r) for r in g), default=0) >= 3
+            ]
+            if not substantial:
+                sheets.append((sheet_name, sheet_tables[0][1]))
+            elif len(substantial) == 1:
+                sheets.append((sheet_name, substantial[0][1]))
+            else:
+                generic_sheet = bool(re.match(r"^sheet\s*\d*$", sheet_name.strip(), re.IGNORECASE))
+                non_generic_tnames = [
+                    tn for tn, _ in substantial if tn and not re.match(r"^table\s*\d*$", tn.strip(), re.IGNORECASE)
+                ]
+                use_all_tnames = generic_sheet and len(non_generic_tnames) == len(substantial) and len(set(non_generic_tnames)) == len(substantial)
+                primary_idx = max(
+                    range(len(substantial)),
+                    key=lambda i: len(substantial[i][1]) * max((len(r) for r in substantial[i][1]), default=0),
+                )
+                used_labels: set[str] = set()
+                for t_idx, (tname, tgrid) in enumerate(substantial):
+                    if use_all_tnames:
+                        label = tname
+                    elif t_idx == primary_idx and sheet_name not in used_labels:
+                        label = sheet_name
+                    elif tname and tname not in used_labels and not re.match(r"^table\s*\d*$", tname.strip(), re.IGNORECASE):
+                        label = tname
+                    else:
+                        label = f"{sheet_name} (Table {t_idx + 1})"
+                    used_labels.add(label)
+                    sheets.append((label, tgrid))
     return sheets
 
 
@@ -633,14 +672,21 @@ MATH_MODULE_HEADERS = {
     "math module", "math_module", "math-module", "mathmodule",
     "assigned_math_module", "assigned math module", "assigned math",
     "mathematics module", "mathematics_module", "maths module", "maths_module",
-    "math ext", "math extended", "math extended module", "math extended part",
-    "mathematics extended", "mathematics extended module", "mathematics extended part",
-    "extended math", "extended mathematics", "m1/m2", "m1 / m2", "m1 or m2",
+    "math ext", "math ext part", "math extended", "math extended module", "math extended part",
+    "maths ext", "maths ext part", "maths extended", "maths extended module", "maths extended part",
+    "mathematics ext", "mathematics ext part", "mathematics extended", "mathematics extended module", "mathematics extended part",
+    "extended math", "extended mathematics", "extended part", "extended module",
+    "m1/m2", "m1 / m2", "m1 or m2", "m1 & m2", "m1 and m2", "m1/m2/none",
+    "數學延伸部分", "延伸部分", "數學延伸單元", "延伸單元",
 }
 MATH_CHOICE_HEADERS = {
     "math_choice", "math choice", "math-choice", "mathchoice",
     "math_module_choice", "math module choice", "math requested", "math_requested",
     "mathematics choice", "maths choice", "m1/m2 choice", "m1 / m2 choice",
+    "m1/m2 preference", "m1 / m2 preference", "m1/m2 pref", "m1 / m2 pref",
+    "extended part choice", "extended part preference",
+    "math extended choice", "math extended preference",
+    "math extended part choice", "mathematics extended part choice",
     "math preference", "math_preference", "math pref", "math_pref",
 }
 MATH_1ST_HEADERS = {
@@ -648,6 +694,9 @@ MATH_1ST_HEADERS = {
     "math first", "math first choice", "math choice 1", "math_choice_1",
     "math preference 1", "math_preference_1", "math module 1st", "math_module_1st",
     "m1/m2 1st", "m1/m2 first", "m1 / m2 1st",
+    "m1/m2 1st choice", "m1 / m2 1st choice", "m1/m2 first choice", "m1/m2 choice 1",
+    "extended part 1st", "extended part 1st choice", "math extended 1st", "math extended 1st choice",
+    "數學延伸第一志願", "數學延伸首選",
 }
 MATH_BACKUP_HEADERS = {
     "math backup", "math_backup", "math-backup", "math backup choice", "math_backup_choice",
@@ -655,6 +704,11 @@ MATH_BACKUP_HEADERS = {
     "math second", "math second choice", "math choice 2", "math_choice_2",
     "math preference 2", "math_preference_2", "math module backup", "math_module_backup",
     "math module 2nd", "math_module_2nd", "m1/m2 backup", "m1/m2 2nd", "m1 / m2 backup",
+    "m1/m2 2nd choice", "m1 / m2 2nd choice", "m1/m2 second choice", "m1/m2 choice 2",
+    "m1/m2 backup choice", "m1 / m2 backup choice",
+    "extended part 2nd", "extended part 2nd choice", "extended part backup",
+    "math extended 2nd", "math extended backup",
+    "數學延伸第二志願", "數學延伸次選", "數學延伸後備",
 }
 MATH_STATUS_HEADERS = {
     "math_status", "math status", "math-status", "math_hit", "math hit",
@@ -750,30 +804,297 @@ def _norm_header(val: Any) -> str:
 
 _MATH_MOD_NONE_EXACT = frozenset({
     "", "none", "neither", "no", "n", "nil", "n/a", "na", "null", "false", "0",
-    "-", "—", "–", "core", "core math", "core maths", "core mathematics",
-    "compulsory", "compulsory only", "compulsory math", "compulsory mathematics",
-    "do not join", "don't join", "dont join", "not joining", "not taking",
-    "not specified", "no module", "no extended", "no m1/m2", "no m1 / m2",
-    "no m1 or m2", "unassigned", "unsuccessful", "core only",
+    "-", "—", "–", "core", "core only", "core part", "core part only",
+    "core math", "core maths", "core mathematics",
+    "core math only", "core maths only", "core mathematics only",
+    "compulsory", "compulsory only", "compulsory part", "compulsory part only",
+    "compulsory math", "compulsory maths", "compulsory mathematics",
+    "compulsory math only", "compulsory maths only", "compulsory mathematics only",
+    "do not join", "don't join", "dont join", "do not take", "don't take", "dont take",
+    "not joining", "not taking", "not interested", "not specified",
+    "no module", "no extended", "no extended part", "no extended module",
+    "no m1/m2", "no m1 / m2", "no m1 or m2", "no m1 nor m2",
+    "neither m1 nor m2", "neither m2 nor m1",
+    "not taking m1 or m2", "not taking m1/m2", "not taking m1 / m2",
+    "unassigned", "unsuccessful",
+    "無", "沒有", "否", "不選", "不選修", "不修", "不修讀", "不參加", "不報讀",
+    "核心", "核心數學", "必修", "必修部分", "只修必修", "只修讀必修", "只修讀必修部分",
+    "兩者皆不", "兩者均不", "兩者都不",
 })
-_MATH_MOD_NEG_RE = re.compile(
-    r"^\s*(?:do\s+not\s+join|don'?t\s+join|not\s+(?:taking|joining)|neither|no\s+m[12]|none\b|core\s+math|compulsory\s+only)",
+_MATH_OPT_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:option|choice)\s+[1-9a-f]\s*(?:[.):、．\-]\s*|\s+)|\(\s*[1-9a-f]\s*\)\s*|[1-9a-f]\s*[.)、．](?!\d)\s*)",
     re.IGNORECASE,
 )
 _MATH_M1_TOKEN_RE = re.compile(
-    r"(?:\bm\s*1\b|\bmodule\s*1\b|calculus\s*(?:&|and)\s*stat)",
+    r"(?:(?<![A-Za-z0-9])m\s*1(?![A-Za-z0-9])|\bmodule\s*1\b|calculus\s*(?:&|and)\s*stat|單元\s*[一1](?!\d)|微積分與統計)",
     re.IGNORECASE,
 )
 _MATH_M2_TOKEN_RE = re.compile(
-    r"(?:\bm\s*2\b|\bmodule\s*2\b|algebra\s*(?:&|and)\s*calc)",
+    r"(?:(?<![A-Za-z0-9])m\s*2(?![A-Za-z0-9])|\bmodule\s*2\b|algebra\s*(?:&|and)\s*calc|單元\s*[二2](?!\d)|代數與微積分)",
     re.IGNORECASE,
 )
-_MATH_FIRST_M1_RE = re.compile(r"(?:1st|first|primary)\s*[:=\-]?\s*(?:m\s*1\b|module\s*1\b)", re.IGNORECASE)
-_MATH_FIRST_M2_RE = re.compile(r"(?:1st|first|primary)\s*[:=\-]?\s*(?:m\s*2\b|module\s*2\b)", re.IGNORECASE)
-_MATH_BACKUP_M1_RE = re.compile(r"(?:2nd|second|backup|alt(?:ernative)?|fallback)\s*[:=\-]?\s*(?:m\s*1\b|module\s*1\b)", re.IGNORECASE)
-_MATH_BACKUP_M2_RE = re.compile(r"(?:2nd|second|backup|alt(?:ernative)?|fallback)\s*[:=\-]?\s*(?:m\s*2\b|module\s*2\b)", re.IGNORECASE)
-_MATH_ONLY_RE = re.compile(r"\bonly\b", re.IGNORECASE)
-_MATH_PREFER_RE = re.compile(r"\bprefer(?:red)?\b", re.IGNORECASE)
+_MATH_MOD_NEG_LEAD_RE = re.compile(
+    r"^\s*(?:"
+    r"do\s+not\s+(?:join|take|enrol|enroll|select|choose|study|apply)\b"
+    r"|don'?t\s+(?:join|take|enrol|enroll|select|choose|study|apply)\b"
+    r"|not\s+(?:taking|joining|studying|enrolling|enroling|applying|selecting|interested)\b"
+    r"|neither\b"
+    r"|none\b"
+    r"|no\s+(?:extended(?:\s+(?:part|module))?|module)\b"
+    r"|(?:core|compulsory)\s+(?:math(?:s|ematics)?|part)?\s*(?:only\b|$)"
+    r"|(?:不選修?|不修讀?|不報讀|不參加|無需|毋須|只修讀?(?:核心|必修)|兩[者科][皆均都]不)"
+    r")",
+    re.IGNORECASE,
+)
+_MATH_MOD_DUAL_NEG_RE = re.compile(
+    r"(?:"
+    r"\bneither\s+(?:(?<![A-Za-z0-9])m\s*1(?![A-Za-z0-9])|module\s*1)\s+nor\s+(?:(?<![A-Za-z0-9])m\s*2(?![A-Za-z0-9])|module\s*2)\b"
+    r"|\bneither\s+(?:(?<![A-Za-z0-9])m\s*2(?![A-Za-z0-9])|module\s*2)\s+nor\s+(?:(?<![A-Za-z0-9])m\s*1(?![A-Za-z0-9])|module\s*1)\b"
+    r"|\bneither\s+(?:extended\s+)?module\b"
+    r"|\b(?:compulsory|core)\s+(?:part|math(?:s|ematics)?)?\s+only\b"
+    r"|\bno\s+extended(?:\s+(?:part|module))?\b"
+    r"|\b(?:no|without|not\s+(?:taking|joining)|do\s+not\s+(?:take|join)|don'?t\s+(?:take|join))\s+(?:"
+    r"either\b"
+    r"|(?:m\s*1|module\s*1)\s*(?:[/&]|\bor\b|\bnor\b|\band\b|,\s*(?:no|not|nor)\s+)\s*(?:m\s*2|module\s*2)(?![A-Za-z0-9])"
+    r"|(?:m\s*2|module\s*2)\s*(?:[/&]|\bor\b|\bnor\b|\band\b|,\s*(?:no|not|nor)\s+)\s*(?:m\s*1|module\s*1)(?![A-Za-z0-9])"
+    r")"
+    r"|兩[者科][皆均都]不"
+    r"|不(?:選修?|修讀?|報讀|參加)\s*(?:m\s*1|單元\s*[一1])\s*(?:或|及|和|[/／])\s*(?:m\s*2|單元\s*[二2])"
+    r"|不(?:選修?|修讀?|報讀|參加)\s*(?:m\s*2|單元\s*[二2])\s*(?:或|及|和|[/／])\s*(?:m\s*1|單元\s*[一1])"
+    r"|只修讀?(?:必修|核心)(?:部分|數學)?"
+    r")",
+    re.IGNORECASE,
+)
+_MATH_LEAD_NO_M1_RE = re.compile(r"^\s*no\s+(?:m\s*1(?![A-Za-z0-9])|module\s*1\b)", re.IGNORECASE)
+_MATH_LEAD_NO_M2_RE = re.compile(r"^\s*no\s+(?:m\s*2(?![A-Za-z0-9])|module\s*2\b)", re.IGNORECASE)
+_MATH_GT_M1_M2_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])m\s*1(?![A-Za-z0-9])|\bmodule\s*1\b|單元\s*[一1](?!\d))\s*(?:>|＞|->|→)\s*(?:(?<![A-Za-z0-9])m\s*2(?![A-Za-z0-9])|\bmodule\s*2\b|單元\s*[二2](?!\d))",
+    re.IGNORECASE,
+)
+_MATH_GT_M2_M1_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])m\s*2(?![A-Za-z0-9])|\bmodule\s*2\b|單元\s*[二2](?!\d))\s*(?:>|＞|->|→)\s*(?:(?<![A-Za-z0-9])m\s*1(?![A-Za-z0-9])|\bmodule\s*1\b|單元\s*[一1](?!\d))",
+    re.IGNORECASE,
+)
+_MATH_FIRST_M1_RE = re.compile(
+    r"(?:"
+    r"(?:1st|first|primary)(?:\s+choice)?\s*[:：=\-]?\s*(?:(?<![A-Za-z0-9])m\s*1(?![A-Za-z0-9])|\bmodule\s*1\b|單元\s*[一1](?!\d))"
+    r"|(?:(?<![A-Za-z0-9])m\s*1(?![A-Za-z0-9])|\bmodule\s*1\b)\s*(?:as\s+)?\(?\s*(?:1st|first|primary)\b"
+    r"|(?:首選|第一志願|第一選擇)\s*[:：=\-]?\s*(?:m\s*1(?![A-Za-z0-9])|module\s*1\b|單元\s*[一1](?!\d))"
+    r")",
+    re.IGNORECASE,
+)
+_MATH_FIRST_M2_RE = re.compile(
+    r"(?:"
+    r"(?:1st|first|primary)(?:\s+choice)?\s*[:：=\-]?\s*(?:(?<![A-Za-z0-9])m\s*2(?![A-Za-z0-9])|\bmodule\s*2\b|單元\s*[二2](?!\d))"
+    r"|(?:(?<![A-Za-z0-9])m\s*2(?![A-Za-z0-9])|\bmodule\s*2\b)\s*(?:as\s+)?\(?\s*(?:1st|first|primary)\b"
+    r"|(?:首選|第一志願|第一選擇)\s*[:：=\-]?\s*(?:m\s*2(?![A-Za-z0-9])|module\s*2\b|單元\s*[二2](?!\d))"
+    r")",
+    re.IGNORECASE,
+)
+_MATH_BACKUP_M1_RE = re.compile(
+    r"(?:"
+    r"(?:2nd|second|backup|alt(?:ernative)?|fallback)(?:\s+choice)?\s*[:：=\-]?\s*(?:(?<![A-Za-z0-9])m\s*1(?![A-Za-z0-9])|\bmodule\s*1\b|單元\s*[一1](?!\d))"
+    r"|(?:(?<![A-Za-z0-9])m\s*1(?![A-Za-z0-9])|\bmodule\s*1\b)\s*(?:as\s+)?\(?\s*(?:2nd|second|backup|alt(?:ernative)?|fallback)\b"
+    r"|(?:次選|後備|備選|第二志願|第二選擇)\s*[:：=\-]?\s*(?:m\s*1(?![A-Za-z0-9])|module\s*1\b|單元\s*[一1](?!\d))"
+    r")",
+    re.IGNORECASE,
+)
+_MATH_BACKUP_M2_RE = re.compile(
+    r"(?:"
+    r"(?:2nd|second|backup|alt(?:ernative)?|fallback)(?:\s+choice)?\s*[:：=\-]?\s*(?:(?<![A-Za-z0-9])m\s*2(?![A-Za-z0-9])|\bmodule\s*2\b|單元\s*[二2](?!\d))"
+    r"|(?:(?<![A-Za-z0-9])m\s*2(?![A-Za-z0-9])|\bmodule\s*2\b)\s*(?:as\s+)?\(?\s*(?:2nd|second|backup|alt(?:ernative)?|fallback)\b"
+    r"|(?:次選|後備|備選|第二志願|第二選擇)\s*[:：=\-]?\s*(?:m\s*2(?![A-Za-z0-9])|module\s*2\b|單元\s*[二2](?!\d))"
+    r")",
+    re.IGNORECASE,
+)
+_MATH_PREFER_M1_RE = re.compile(
+    r"(?:"
+    r"\bprefer(?:s|red|ring)?\s+(?:taking\s+|to\s+take\s+)?(?:(?<![A-Za-z0-9])m\s*1(?![A-Za-z0-9])|\bmodule\s*1\b|calculus\s*(?:&|and)\s*stat)"
+    r"|(?:(?<![A-Za-z0-9])m\s*1(?![A-Za-z0-9])|\bmodule\s*1\b)\s+preferred\b"
+    r"|(?:優先|傾向|較喜歡)\s*[:：=\-]?\s*(?:m\s*1(?![A-Za-z0-9])|module\s*1\b|單元\s*[一1](?!\d))"
+    r")",
+    re.IGNORECASE,
+)
+_MATH_PREFER_M2_RE = re.compile(
+    r"(?:"
+    r"\bprefer(?:s|red|ring)?\s+(?:taking\s+|to\s+take\s+)?(?:(?<![A-Za-z0-9])m\s*2(?![A-Za-z0-9])|\bmodule\s*2\b|algebra\s*(?:&|and)\s*calc)"
+    r"|(?:(?<![A-Za-z0-9])m\s*2(?![A-Za-z0-9])|\bmodule\s*2\b)\s+preferred\b"
+    r"|(?:優先|傾向|較喜歡)\s*[:：=\-]?\s*(?:m\s*2(?![A-Za-z0-9])|module\s*2\b|單元\s*[二2](?!\d))"
+    r")",
+    re.IGNORECASE,
+)
+_MATH_EXCL_M1_RE = re.compile(
+    r"(?:\b(?:not|no|without|exclude|excluding)\s+(?:m\s*1(?![A-Za-z0-9])|module\s*1\b)|不(?:選修?|修讀?|要)\s*(?:m\s*1(?![A-Za-z0-9])|單元\s*[一1](?!\d)))",
+    re.IGNORECASE,
+)
+_MATH_EXCL_M2_RE = re.compile(
+    r"(?:\b(?:not|no|without|exclude|excluding)\s+(?:m\s*2(?![A-Za-z0-9])|module\s*2\b)|不(?:選修?|修讀?|要)\s*(?:m\s*2(?![A-Za-z0-9])|單元\s*[二2](?!\d)))",
+    re.IGNORECASE,
+)
+_MATH_ONLY_RE = re.compile(r"(?:\bonly\b|只(?:選修?|修讀?))", re.IGNORECASE)
+_MATH_PREFER_RE = re.compile(r"(?:\bprefer(?:s|red|ring)?\b|優先|傾向)", re.IGNORECASE)
+_MATH_PAREN_EXT_MARK_RE = re.compile(r"^\s*math(?:s|ematics)?\s*\(\s*extended\s*\)\s*$", re.IGNORECASE)
+_MATH_YES_TOKENS = frozenset({
+    "yes", "y", "true", "✓", "✔", "x", "join", "take", "taking", "select", "selected",
+    "interested", "apply", "enrol", "enroll", "是", "有", "選", "選修", "修讀", "參加", "報讀",
+})
+
+
+def _strip_math_option_prefix(raw_val: Any) -> str:
+    s = re.sub(r"\s+", " ", _clean_str(raw_val).replace("\u3000", " ")).strip()
+    if not s:
+        return ""
+    stripped = _MATH_OPT_PREFIX_RE.sub("", s, count=1).strip()
+    return stripped or s
+
+
+def is_explicit_math_none(raw_val: Any) -> bool:
+    """Return True when a non-empty value explicitly means Core Math / neither M1 nor M2."""
+    raw_s = re.sub(r"\s+", " ", _clean_str(raw_val).replace("\u3000", " ")).strip()
+    if not raw_s:
+        return False
+    stripped = _strip_math_option_prefix(raw_s)
+    for cand in (raw_s, stripped):
+        cl = cand.lower()
+        if cl in _MATH_MOD_NONE_EXACT and cl != "":
+            return True
+        if _MATH_MOD_DUAL_NEG_RE.search(cand):
+            return True
+        if _MATH_MOD_NEG_LEAD_RE.match(cand):
+            # Guard against affirmative dual negation edge case like "Not M1, M2 only" (handled below)
+            return True
+        if _MATH_LEAD_NO_M1_RE.match(cand) and not _MATH_M2_TOKEN_RE.search(cand):
+            return True
+        if _MATH_LEAD_NO_M2_RE.match(cand) and not _MATH_M1_TOKEN_RE.search(cand):
+            return True
+    return False
+
+
+def _detect_single_math_module_col(raw_header: str) -> str | None:
+    """Return 'M1' or 'M2' when a choice-sheet column tracks one extended module (e.g. '[M1]', 'M2')."""
+    s = _clean_str(raw_header)
+    if not s:
+        return None
+    hn = _norm_header(s)
+    if (
+        _ROSTER_WEIGHT_TAG_RE.search(s)
+        or _ROSTER_MARK_SUFFIX_RE.search(hn)
+        or ORDER_SUFFIX_RE.search(s)
+        or "appeal" in hn
+        or hn in MATH_STATUS_HEADERS
+        or hn in MATH_ORDER_COL_HEADERS
+    ):
+        return None
+    m_br = BRACKET_SUBJ_RE.search(s)
+    if m_br:
+        inner = m_br.group(1).strip()
+        if inner and not inner.isdigit() and inner.upper() != "F":
+            has_m1 = bool(_MATH_M1_TOKEN_RE.search(inner))
+            has_m2 = bool(_MATH_M2_TOKEN_RE.search(inner))
+            if has_m1 and not has_m2:
+                return "M1"
+            if has_m2 and not has_m1:
+                return "M2"
+            return None
+    has_m1 = bool(_MATH_M1_TOKEN_RE.search(s))
+    has_m2 = bool(_MATH_M2_TOKEN_RE.search(s))
+    if has_m1 and not has_m2:
+        return "M1"
+    if has_m2 and not has_m1:
+        return "M2"
+    return None
+
+
+def _detect_math_pref_slot_header(raw_header: str) -> str | None:
+    """Return 'math_1st' or 'math_backup' for two-column M1/M2 preference headers (incl. Google Form brackets)."""
+    s = _clean_str(raw_header)
+    hn = _norm_header(s)
+    if not hn:
+        return None
+    if hn in MATH_1ST_HEADERS:
+        return "math_1st"
+    if hn in MATH_BACKUP_HEADERS:
+        return "math_backup"
+    if (
+        _ROSTER_WEIGHT_TAG_RE.search(s)
+        or _ROSTER_MARK_SUFFIX_RE.search(hn)
+        or ORDER_SUFFIX_RE.search(s)
+        or "appeal" in hn
+    ):
+        return None
+    has_math_ctx = (
+        "m1/m2" in hn
+        or "m1 / m2" in hn
+        or "m1 or m2" in hn
+        or "extended part" in hn
+        or "extended module" in hn
+        or "數學延伸" in s
+        or ("math" in hn and ("module" in hn or "extended" in hn or "m1" in hn or "m2" in hn))
+        or (bool(_MATH_M1_TOKEN_RE.search(s)) and bool(_MATH_M2_TOKEN_RE.search(s)))
+    )
+    if not has_math_ctx:
+        return None
+    m_br = BRACKET_SUBJ_RE.search(s)
+    slot_text = _norm_header(m_br.group(1)) if m_br else hn
+    is_1st = bool(re.search(r"(?:\b(?:1st|first|primary)(?:\s+(?:choice|pref(?:erence)?))?\b|\bchoice\s*1\b|首選|第一志願|第一選擇)", slot_text, re.IGNORECASE))
+    is_2nd = bool(re.search(r"(?:\b(?:2nd|second|backup|alt(?:ernative)?|fallback)(?:\s+(?:choice|pref(?:erence)?))?\b|\bchoice\s*2\b|次選|後備|備選|第二志願|第二選擇)", slot_text, re.IGNORECASE))
+    if is_1st and not is_2nd:
+        return "math_1st"
+    if is_2nd and not is_1st:
+        return "math_backup"
+    return None
+
+
+def _parse_single_module_col_cell(val: Any) -> tuple[str, int]:
+    """Interpret one cell under a dedicated [M1] or [M2] column.
+
+    Returns ('rank', r), ('yes', 1), or ('none', 0).
+    """
+    if val is None:
+        return ("none", 0)
+    if isinstance(val, bool):
+        return ("yes", 1) if val else ("none", 0)
+    s = _clean_str(val)
+    if not s:
+        return ("none", 0)
+    if is_explicit_math_none(s):
+        return ("none", 0)
+    rv = parse_rank_value(s)
+    if rv is not None:
+        return ("rank", rv)
+    stripped = _strip_math_option_prefix(s)
+    low = stripped.lower()
+    if low in _MATH_YES_TOKENS:
+        return ("yes", 1)
+    if re.search(r"(?:\b(?:1st|first|primary)\b|首選|第一志願|第一選擇)", low, re.IGNORECASE):
+        return ("rank", 1)
+    if re.search(r"(?:\b(?:2nd|second|backup|alt(?:ernative)?|fallback)\b|次選|後備|備選|第二志願|第二選擇)", low, re.IGNORECASE):
+        return ("rank", 2)
+    m_ord = re.search(r"\b(\d+)\s*(?:st|nd|rd|th)\b", low, re.IGNORECASE)
+    if m_ord:
+        return ("rank", int(m_ord.group(1)))
+    if _MATH_M1_TOKEN_RE.search(stripped) or _MATH_M2_TOKEN_RE.search(stripped):
+        return ("yes", 1)
+    return ("none", 0)
+
+
+def _combine_separate_m1_m2_cells(m1_val: Any, m2_val: Any) -> str:
+    """Combine dedicated [M1] and [M2] ranking/selection columns into canonical choice."""
+    k1, v1 = _parse_single_module_col_cell(m1_val)
+    k2, v2 = _parse_single_module_col_cell(m2_val)
+    if k1 == "none" and k2 == "none":
+        return ""
+    if k1 != "none" and k2 == "none":
+        return "M1"
+    if k2 != "none" and k1 == "none":
+        return "M2"
+    if k1 == "rank" and k2 == "rank":
+        return "M2>M1" if v2 < v1 else "M1>M2"
+    if k1 == "rank" and k2 == "yes":
+        return "M2>M1" if v1 >= 2 else "M1>M2"
+    if k2 == "rank" and k1 == "yes":
+        return "M1>M2" if v2 >= 2 else "M2>M1"
+    return "M1>M2"
 
 
 def _is_math_module_header(raw_header: str) -> bool:
@@ -784,15 +1105,41 @@ def _is_math_module_header(raw_header: str) -> bool:
         return False
     if hn in MATH_MODULE_HEADERS or hn in MATH_CHOICE_HEADERS:
         return True
-    if _ROSTER_WEIGHT_TAG_RE.search(s) or _ROSTER_MARK_SUFFIX_RE.search(hn):
+    if (
+        _ROSTER_WEIGHT_TAG_RE.search(s)
+        or _ROSTER_MARK_SUFFIX_RE.search(hn)
+        or ORDER_SUFFIX_RE.search(s)
+        or _MATH_PAREN_EXT_MARK_RE.match(s)
+        or "appeal" in hn
+    ):
         return False
-    if hn in MATH_1ST_HEADERS or hn in MATH_BACKUP_HEADERS or hn in MATH_STATUS_HEADERS or hn in MATH_ORDER_COL_HEADERS:
+    if (
+        hn in MATH_1ST_HEADERS
+        or hn in MATH_BACKUP_HEADERS
+        or hn in MATH_STATUS_HEADERS
+        or hn in MATH_ORDER_COL_HEADERS
+    ):
         return False
+    if _detect_single_math_module_col(s) is not None:
+        return False
+    if _detect_math_pref_slot_header(s) is not None:
+        return False
+    if (
+        "m1/m2" in hn
+        or "m1 / m2" in hn
+        or "m1 or m2" in hn
+        or "m1 & m2" in hn
+        or "m1 and m2" in hn
+        or "extended part" in hn
+        or "extended module" in hn
+        or "數學延伸" in s
+    ):
+        return True
+    if _MATH_M1_TOKEN_RE.search(s) and _MATH_M2_TOKEN_RE.search(s):
+        return True
     return ("math" in hn) and (
         "module" in hn
-        or "m1/m2" in hn
-        or "m1 / m2" in hn
-        or ("extended" in hn and ("m1" in hn or "m2" in hn))
+        or ("extended" in hn and ("m1" in hn or "m2" in hn or "choice" in hn or "prefer" in hn or "take" in hn))
     )
 
 
@@ -842,18 +1189,40 @@ def normalize_math_module_cap(raw_val: Any, default: int = DEFAULT_MATH_MODULE_C
 
 def _extract_single_math_mod(raw_val: Any) -> str:
     s = _clean_str(raw_val)
-    if not s:
+    if not s or is_explicit_math_none(s):
         return ""
-    sl = re.sub(r"\s+", " ", s).strip().lower()
-    if sl in _MATH_MOD_NONE_EXACT or _MATH_MOD_NEG_RE.match(sl):
-        return ""
-    m1 = _MATH_M1_TOKEN_RE.search(s)
-    m2 = _MATH_M2_TOKEN_RE.search(s)
+    stripped = _strip_math_option_prefix(s)
+    m1 = _MATH_M1_TOKEN_RE.search(stripped)
+    m2 = _MATH_M2_TOKEN_RE.search(stripped)
     if m1 and not m2:
         return "M1"
     if m2 and not m1:
         return "M2"
     if m1 and m2:
+        gt12 = bool(_MATH_GT_M1_M2_RE.search(stripped))
+        gt21 = bool(_MATH_GT_M2_M1_RE.search(stripped))
+        if gt21 and not gt12:
+            return "M2"
+        if gt12 and not gt21:
+            return "M1"
+        f2 = bool(_MATH_FIRST_M2_RE.search(stripped) or _MATH_BACKUP_M1_RE.search(stripped))
+        f1 = bool(_MATH_FIRST_M1_RE.search(stripped) or _MATH_BACKUP_M2_RE.search(stripped))
+        if f2 and not f1:
+            return "M2"
+        if f1 and not f2:
+            return "M1"
+        p2 = bool(_MATH_PREFER_M2_RE.search(stripped))
+        p1 = bool(_MATH_PREFER_M1_RE.search(stripped))
+        if p2 and not p1:
+            return "M2"
+        if p1 and not p2:
+            return "M1"
+        ex2 = bool(_MATH_EXCL_M2_RE.search(stripped))
+        ex1 = bool(_MATH_EXCL_M1_RE.search(stripped))
+        if ex2 and not ex1:
+            return "M1"
+        if ex1 and not ex2:
+            return "M2"
         return "M1" if m1.start() < m2.start() else "M2"
     return ""
 
@@ -882,34 +1251,52 @@ def normalize_math_module_choice(raw_val: Any, backup_val: Any = None) -> str:
         return f"{mods[0]}>{mods[1]}" if len(mods) >= 2 else mods[0]
 
     s = _clean_str(raw_val)
-    if not s:
+    if not s or is_explicit_math_none(s):
         return ""
-    sl = re.sub(r"\s+", " ", s).strip().lower()
-    if sl in _MATH_MOD_NONE_EXACT or _MATH_MOD_NEG_RE.match(sl):
-        return ""
+    stripped = _strip_math_option_prefix(s)
 
     # Exact canonical strings fast path
-    compact = re.sub(r"\s+", "", s).upper()
+    compact = re.sub(r"\s+", "", stripped).replace("＞", ">").upper()
     if compact in ("M1", "M2", "M1>M2", "M2>M1"):
         return compact
 
-    # Explicit ordinal/backup annotations when both modules or backup mentioned
-    has_m1 = _MATH_M1_TOKEN_RE.search(s)
-    has_m2 = _MATH_M2_TOKEN_RE.search(s)
+    # Explicit ranking operator, ordinal/backup, preference, and single-exclusion rules
+    has_m1 = _MATH_M1_TOKEN_RE.search(stripped)
+    has_m2 = _MATH_M2_TOKEN_RE.search(stripped)
 
     if has_m1 and has_m2:
-        if _MATH_FIRST_M2_RE.search(s) or _MATH_BACKUP_M1_RE.search(s):
+        gt12 = bool(_MATH_GT_M1_M2_RE.search(stripped))
+        gt21 = bool(_MATH_GT_M2_M1_RE.search(stripped))
+        if gt21 and not gt12:
             return "M2>M1"
-        if _MATH_FIRST_M1_RE.search(s) or _MATH_BACKUP_M2_RE.search(s):
+        if gt12 and not gt21:
             return "M1>M2"
+        f2 = bool(_MATH_FIRST_M2_RE.search(stripped) or _MATH_BACKUP_M1_RE.search(stripped))
+        f1 = bool(_MATH_FIRST_M1_RE.search(stripped) or _MATH_BACKUP_M2_RE.search(stripped))
+        if f2 and not f1:
+            return "M2>M1"
+        if f1 and not f2:
+            return "M1>M2"
+        p2 = bool(_MATH_PREFER_M2_RE.search(stripped))
+        p1 = bool(_MATH_PREFER_M1_RE.search(stripped))
+        if p2 and not p1:
+            return "M2>M1"
+        if p1 and not p2:
+            return "M1>M2"
+        ex2 = bool(_MATH_EXCL_M2_RE.search(stripped))
+        ex1 = bool(_MATH_EXCL_M1_RE.search(stripped))
+        if ex2 and not ex1:
+            return "M1"
+        if ex1 and not ex2:
+            return "M2"
         return "M1>M2" if has_m1.start() < has_m2.start() else "M2>M1"
 
     if has_m1:
-        if _MATH_PREFER_RE.search(s) and not _MATH_ONLY_RE.search(s):
+        if _MATH_PREFER_RE.search(stripped) and not _MATH_ONLY_RE.search(stripped):
             return "M1>M2"
         return "M1"
     if has_m2:
-        if _MATH_PREFER_RE.search(s) and not _MATH_ONLY_RE.search(s):
+        if _MATH_PREFER_RE.search(stripped) and not _MATH_ONLY_RE.search(stripped):
             return "M2>M1"
         return "M2"
     return ""
@@ -932,17 +1319,15 @@ def parse_math_module_prefs(raw_val: Any, backup_val: Any = None) -> list[str]:
 def normalize_assigned_math_module(raw_val: Any) -> str:
     """Normalize an assigned Mathematics Extended Part module to '', 'M1', or 'M2'."""
     s = _clean_str(raw_val)
-    if not s:
+    if not s or is_explicit_math_none(s):
         return ""
-    sl = re.sub(r"\s+", " ", s).strip().lower()
-    if sl in _MATH_MOD_NONE_EXACT or _MATH_MOD_NEG_RE.match(sl):
-        return ""
-    compact = re.sub(r"\s+", "", s).upper()
+    stripped = _strip_math_option_prefix(s)
+    compact = re.sub(r"\s+", "", stripped).upper()
     if compact in ("M1", "M2"):
         return compact
-    # Reject dual preference expressions like 'M1>M2' only if explicitly dual; take single token
-    m1 = _MATH_M1_TOKEN_RE.search(s)
-    m2 = _MATH_M2_TOKEN_RE.search(s)
+    # Reject dual preference expressions like 'M1>M2' unless only one module is referenced
+    m1 = _MATH_M1_TOKEN_RE.search(stripped)
+    m2 = _MATH_M2_TOKEN_RE.search(stripped)
     if m1 and not m2:
         return "M1"
     if m2 and not m1:
@@ -1345,6 +1730,8 @@ def _detect_columns(
         if not h_str:
             continue
         hn = _norm_header(h_str)
+        single_math_mod = _detect_single_math_module_col(h_str)
+        math_slot = _detect_math_pref_slot_header(h_str)
         if hn in CLASS_HEADERS and "class" not in id_cols:
             id_cols["class"] = c_idx
         elif hn in NUM_HEADERS and "num" not in id_cols:
@@ -1365,14 +1752,18 @@ def _detect_columns(
             id_cols["chi_name"] = c_idx
         elif hn in ELECTIVE_COUNT_HEADERS and "in_school_count" not in id_cols:
             id_cols["in_school_count"] = c_idx
-        elif hn in MATH_1ST_HEADERS and "math_1st" not in id_cols:
-            id_cols["math_1st"] = c_idx
-        elif hn in MATH_BACKUP_HEADERS and "math_backup" not in id_cols:
-            id_cols["math_backup"] = c_idx
-        elif hn in MATH_CHOICE_HEADERS and "math_choice" not in id_cols:
-            id_cols["math_choice"] = c_idx
-        elif _is_math_module_header(h_str) and "math_module" not in id_cols:
-            id_cols["math_module"] = c_idx
+        elif single_math_mod == "M1":
+            id_cols.setdefault("math_m1_col", c_idx)
+        elif single_math_mod == "M2":
+            id_cols.setdefault("math_m2_col", c_idx)
+        elif math_slot == "math_1st":
+            id_cols.setdefault("math_1st", c_idx)
+        elif math_slot == "math_backup":
+            id_cols.setdefault("math_backup", c_idx)
+        elif hn in MATH_CHOICE_HEADERS:
+            id_cols.setdefault("math_choice", c_idx)
+        elif _is_math_module_header(h_str):
+            id_cols.setdefault("math_module", c_idx)
         elif hn in MATH_STATUS_HEADERS or hn in MATH_ORDER_COL_HEADERS:
             continue
         elif hn in IGNORED_HEADERS:
@@ -1474,6 +1865,54 @@ def suggest_subject_config(
     return configs
 
 
+def _is_form_responses_sheet(sheet_name: str, id_cols: dict[str, int]) -> bool:
+    """Return True for Google Form response tables (by Timestamp/Email columns or sheet name)."""
+    if "timestamp" in id_cols or "email" in id_cols:
+        return True
+    sn = _norm_header(sheet_name)
+    return "form response" in sn or sn in {"responses", "all responses", "raw responses"}
+
+
+def _extract_row_math_choice(row: list[Any], id_cols: dict[str, int]) -> tuple[str, bool]:
+    """Extract canonical M1/M2 choice and whether any math cell on this row was non-empty."""
+    def _cell(key: str) -> Any:
+        idx = id_cols.get(key)
+        return row[idx] if idx is not None and idx < len(row) else None
+
+    if "math_1st" in id_cols or "math_backup" in id_cols:
+        raw_1st = _cell("math_1st")
+        raw_bak = _cell("math_backup")
+        if _clean_str(raw_1st) or _clean_str(raw_bak):
+            return normalize_math_module_choice(raw_1st, backup_val=raw_bak), True
+    if "math_m1_col" in id_cols or "math_m2_col" in id_cols:
+        raw_m1 = _cell("math_m1_col")
+        raw_m2 = _cell("math_m2_col")
+        if (raw_m1 is not None and (isinstance(raw_m1, bool) or _clean_str(raw_m1))) or (
+            raw_m2 is not None and (isinstance(raw_m2, bool) or _clean_str(raw_m2))
+        ):
+            return _combine_separate_m1_m2_cells(raw_m1, raw_m2), True
+    if "math_choice" in id_cols:
+        raw_choice = _cell("math_choice")
+        if _clean_str(raw_choice):
+            return normalize_math_module_choice(raw_choice), True
+    if "math_module" in id_cols:
+        raw_single = _cell("math_module")
+        if _clean_str(raw_single):
+            return normalize_math_module_choice(raw_single), True
+    return "", False
+
+
+def _is_newer_form_submission(
+    new_ts: tuple[int, float],
+    new_seq: int,
+    prev_ts: tuple[int, float],
+    prev_seq: int,
+) -> bool:
+    if new_ts[0] == 1 and prev_ts[0] == 1:
+        return (new_ts[1], new_seq) >= (prev_ts[1], prev_seq)
+    return new_seq >= prev_seq
+
+
 def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
     """Parse student subject preferences from .numbers, .xlsx, or .csv/.tsv bytes."""
     sheets = read_spreadsheet_sheets(data, filename)
@@ -1491,6 +1930,7 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
     seen_ids: set[str] = set()
     student_idx_by_id: dict[str, int] = {}
     student_ts_by_id: dict[str, tuple[tuple[int, float], int]] = {}
+    student_meta_by_id: dict[str, dict[str, Any]] = {}
     row_seq = 0
     dedup_count = 0
 
@@ -1510,7 +1950,11 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
         header_row = grid[header_idx]
         status_hdr_name = _clean_str(header_row[id_cols["status"]]) if "status" in id_cols and id_cols["status"] < len(header_row) else ""
         tier_hdr_name = _clean_str(header_row[id_cols["priority_tier"]]) if "priority_tier" in id_cols and id_cols["priority_tier"] < len(header_row) else ""
-        is_form_sheet = ("timestamp" in id_cols) or ("email" in id_cols)
+        is_form_sheet = _is_form_responses_sheet(sheet_name, id_cols)
+        sheet_has_math_col = any(
+            k in id_cols for k in ("math_1st", "math_backup", "math_m1_col", "math_m2_col", "math_choice", "math_module")
+        )
+        sheet_has_ext_cols = bool(sheet_ext_cols)
 
         for _, ext_h in sheet_ext_cols:
             if ext_h.lower() not in seen_ext_cols:
@@ -1572,28 +2016,130 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
             raw_ts = row[id_cols["timestamp"]] if "timestamp" in id_cols and id_cols["timestamp"] < len(row) else None
             ts_key = _parse_timestamp_sort_key(raw_ts)
 
+            name_val = (
+                _clean_str(row[id_cols["name"]])
+                if "name" in id_cols and id_cols["name"] < len(row)
+                else ""
+            )
+            chi_val = (
+                _clean_str(row[id_cols["chi_name"]])
+                if "chi_name" in id_cols and id_cols["chi_name"] < len(row)
+                else ""
+            )
+
+            # Parse per-student external electives and M1/M2 choice before cross-sheet merge
+            external_3rd: list[str] = []
+            external_4th: list[str] = []
+            for ext_c_idx, ext_h in sheet_ext_cols:
+                if ext_c_idx >= len(row):
+                    continue
+                kind, label = _parse_external_cell(ext_h, row[ext_c_idx])
+                if kind == "3rd" and label:
+                    if label not in external_3rd:
+                        external_3rd.append(label)
+                elif kind == "4th" and label:
+                    if label not in external_4th:
+                        external_4th.append(label)
+
+            math_module_val, row_has_math_raw = _extract_row_math_choice(row, id_cols)
+
             replacing_idx: int | None = None
+            merge_prev_for_curated: dict[str, Any] | None = None
+            merge_prev_meta: dict[str, Any] | None = None
             if id_str in seen_ids:
-                if is_form_sheet and has_real_id and id_str in student_idx_by_id:
-                    prev_ts, prev_seq = student_ts_by_id[id_str]
-                    dedup_count += 1
-                    validation_issues.append(
-                        {
-                            "severity": "warning",
-                            "sheet": sheet_name,
-                            "row": r_idx + 1,
-                            "student": id_str,
-                            "message": f"Duplicate form submission for student ID '{id_str}'; kept latest submission.",
-                        }
-                    )
-                    # Keep latest timestamp (or later row if timestamps are equal/unparseable)
-                    if ts_key[0] == 1 and prev_ts[0] == 1:
-                        new_is_newer = (ts_key[1], row_seq) >= (prev_ts[1], prev_seq)
-                    else:
-                        new_is_newer = row_seq >= prev_seq
-                    if not new_is_newer:
+                prev_meta = student_meta_by_id.get(id_str)
+                if has_real_id and id_str in student_idx_by_id and prev_meta is not None:
+                    prev_idx = student_idx_by_id[id_str]
+                    prev_st = students[prev_idx]
+                    prev_is_form = bool(prev_meta["is_form"])
+                    same_sheet = prev_meta["sheet"] == sheet_name
+                    if prev_is_form and is_form_sheet:
+                        prev_ts, prev_seq = student_ts_by_id[id_str]
+                        dedup_count += 1
+                        validation_issues.append(
+                            {
+                                "severity": "warning",
+                                "sheet": sheet_name,
+                                "row": r_idx + 1,
+                                "student": id_str,
+                                "message": f"Duplicate form submission for student ID '{id_str}'; kept latest submission.",
+                            }
+                        )
+                        new_is_newer = _is_newer_form_submission(ts_key, row_seq, prev_ts, prev_seq)
+                        if not new_is_newer:
+                            if not prev_meta["has_math_col"] and not prev_meta["has_math_raw"] and row_has_math_raw:
+                                prev_st["math_module"] = math_module_val
+                                prev_st["math_module_choice"] = math_module_val
+                                prev_meta["has_math_raw"] = True
+                                prev_meta["form_math_raw"] = True
+                                prev_meta["form_math_val"] = math_module_val
+                            continue
+                        if not sheet_has_math_col and not row_has_math_raw and prev_meta["has_math_raw"]:
+                            math_module_val = str(prev_st.get("math_module_choice") or "")
+                            row_has_math_raw = True
+                        replacing_idx = prev_idx
+                    elif prev_is_form and not is_form_sheet and not same_sheet:
+                        # Curated per-class sheet supersedes earlier Form Responses row; backfill missing fields
+                        dedup_count += 1
+                        validation_issues.append(
+                            {
+                                "severity": "warning",
+                                "sheet": sheet_name,
+                                "row": r_idx + 1,
+                                "student": id_str,
+                                "message": f"Merged student ID '{id_str}' across '{prev_meta['sheet']}' and '{sheet_name}'; kept '{sheet_name}'.",
+                            }
+                        )
+                        replacing_idx = prev_idx
+                        merge_prev_for_curated = prev_st
+                        merge_prev_meta = prev_meta
+                    elif (not prev_is_form) and is_form_sheet and not same_sheet:
+                        # Earlier curated per-class sheet stays primary; backfill missing fields from latest form row
+                        dedup_count += 1
+                        validation_issues.append(
+                            {
+                                "severity": "warning",
+                                "sheet": sheet_name,
+                                "row": r_idx + 1,
+                                "student": id_str,
+                                "message": f"Merged student ID '{id_str}' across '{prev_meta['sheet']}' and '{sheet_name}'; kept '{prev_meta['sheet']}'.",
+                            }
+                        )
+                        prev_form_ts = prev_meta.get("form_ts")
+                        form_is_newer = (
+                            prev_form_ts is None
+                            or _is_newer_form_submission(ts_key, row_seq, prev_form_ts[0], prev_form_ts[1])
+                        )
+                        if form_is_newer:
+                            prev_meta["form_ts"] = (ts_key, row_seq)
+                            if row_has_math_raw:
+                                prev_meta["form_math_raw"] = True
+                                prev_meta["form_math_val"] = math_module_val
+                            elif sheet_has_math_col:
+                                prev_meta["form_math_raw"] = False
+                                prev_meta["form_math_val"] = ""
+                            if not prev_meta["has_math_raw"] and prev_meta["form_math_raw"]:
+                                prev_st["math_module"] = prev_meta["form_math_val"]
+                                prev_st["math_module_choice"] = prev_meta["form_math_val"]
+                            if not prev_st.get("email") and email_val:
+                                prev_st["email"] = email_val
+                            if not prev_st.get("chi_name") and chi_val:
+                                prev_st["chi_name"] = chi_val
+                            if not prev_meta["has_ext_cols"] and sheet_has_ext_cols:
+                                prev_st["external_3rd"] = list(external_3rd)
+                                prev_st["external_4th"] = list(external_4th)
                         continue
-                    replacing_idx = student_idx_by_id[id_str]
+                    else:
+                        validation_issues.append(
+                            {
+                                "severity": "warning",
+                                "sheet": sheet_name,
+                                "row": r_idx + 1,
+                                "student": id_str,
+                                "message": f"Duplicate student ID '{id_str}'; disambiguated automatically.",
+                            }
+                        )
+                        id_str = f"{id_str}_{r_idx + 1}"
                 else:
                     validation_issues.append(
                         {
@@ -1607,16 +2153,6 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
                     id_str = f"{id_str}_{r_idx + 1}"
             seen_ids.add(id_str)
 
-            name_val = (
-                _clean_str(row[id_cols["name"]])
-                if "name" in id_cols and id_cols["name"] < len(row)
-                else ""
-            )
-            chi_val = (
-                _clean_str(row[id_cols["chi_name"]])
-                if "chi_name" in id_cols and id_cols["chi_name"] < len(row)
-                else ""
-            )
             if not name_val and not chi_val:
                 name_val = f"Student {id_str}"
 
@@ -1663,20 +2199,6 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
             # Preserve integer ID when purely numeric for compatibility with Form A exports
             id_out: int | str = int(id_str) if id_str.isdigit() else id_str
 
-            # Parse per-student external electives and optional explicit in-school elective count
-            external_3rd: list[str] = []
-            external_4th: list[str] = []
-            for ext_c_idx, ext_h in sheet_ext_cols:
-                if ext_c_idx >= len(row):
-                    continue
-                kind, label = _parse_external_cell(ext_h, row[ext_c_idx])
-                if kind == "3rd" and label:
-                    if label not in external_3rd:
-                        external_3rd.append(label)
-                elif kind == "4th" and label:
-                    if label not in external_4th:
-                        external_4th.append(label)
-
             in_school_override: int | None = None
             if "in_school_count" in id_cols and id_cols["in_school_count"] < len(row):
                 raw_cnt = parse_rank_value(row[id_cols["in_school_count"]])
@@ -1685,39 +2207,20 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
 
             raw_status = row[id_cols["status"]] if "status" in id_cols and id_cols["status"] < len(row) else None
             raw_tier = row[id_cols["priority_tier"]] if "priority_tier" in id_cols and id_cols["priority_tier"] < len(row) else None
-            raw_math_1st = (
-                row[id_cols["math_1st"]]
-                if "math_1st" in id_cols and id_cols["math_1st"] < len(row)
-                else None
-            )
-            raw_math_bak = (
-                row[id_cols["math_backup"]]
-                if "math_backup" in id_cols and id_cols["math_backup"] < len(row)
-                else None
-            )
-            raw_math_choice = (
-                row[id_cols["math_choice"]]
-                if "math_choice" in id_cols and id_cols["math_choice"] < len(row)
-                else None
-            )
-            raw_math_single = (
-                row[id_cols["math_module"]]
-                if "math_module" in id_cols and id_cols["math_module"] < len(row)
-                else None
-            )
-            if "math_1st" in id_cols or "math_backup" in id_cols:
-                math_module_val = normalize_math_module_choice(raw_math_1st, backup_val=raw_math_bak)
-                if not math_module_val and (raw_math_choice is not None or raw_math_single is not None):
-                    math_module_val = normalize_math_module_choice(
-                        raw_math_choice if _clean_str(raw_math_choice) else raw_math_single
-                    )
-            elif "math_choice" in id_cols and _clean_str(raw_math_choice):
-                math_module_val = normalize_math_module_choice(raw_math_choice)
-            else:
-                math_module_val = normalize_math_module_choice(raw_math_single)
             is_excluded, excl_reason, priority_tier, priority_rank = _classify_student_status(
                 cls_val, status_hdr_name, raw_status, tier_hdr_name, raw_tier
             )
+
+            if merge_prev_for_curated is not None and merge_prev_meta is not None:
+                if not row_has_math_raw and merge_prev_meta.get("form_math_raw"):
+                    math_module_val = str(merge_prev_meta.get("form_math_val") or "")
+                if not email_val and merge_prev_for_curated.get("email"):
+                    email_val = str(merge_prev_for_curated["email"])
+                if not chi_val and merge_prev_for_curated.get("chi_name"):
+                    chi_val = str(merge_prev_for_curated["chi_name"])
+                if not sheet_has_ext_cols and merge_prev_meta.get("has_ext_cols"):
+                    external_3rd = list(merge_prev_for_curated.get("external_3rd") or [])
+                    external_4th = list(merge_prev_for_curated.get("external_4th") or [])
 
             student_obj: dict[str, Any] = {
                 "class": cls_val,
@@ -1743,10 +2246,42 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
 
             if replacing_idx is not None:
                 students[replacing_idx] = student_obj
-                student_ts_by_id[id_str] = (ts_key, row_seq)
+                if is_form_sheet:
+                    student_ts_by_id[id_str] = (ts_key, row_seq)
+                    student_meta_by_id[id_str] = {
+                        "sheet": sheet_name,
+                        "is_form": True,
+                        "has_math_col": sheet_has_math_col,
+                        "has_math_raw": row_has_math_raw,
+                        "has_ext_cols": sheet_has_ext_cols,
+                        "form_ts": (ts_key, row_seq),
+                        "form_math_raw": row_has_math_raw,
+                        "form_math_val": math_module_val,
+                    }
+                elif merge_prev_meta is not None:
+                    student_meta_by_id[id_str] = {
+                        "sheet": sheet_name,
+                        "is_form": False,
+                        "has_math_col": sheet_has_math_col,
+                        "has_math_raw": row_has_math_raw,
+                        "has_ext_cols": sheet_has_ext_cols,
+                        "form_ts": merge_prev_meta.get("form_ts"),
+                        "form_math_raw": bool(merge_prev_meta.get("form_math_raw")),
+                        "form_math_val": str(merge_prev_meta.get("form_math_val") or ""),
+                    }
             else:
                 student_idx_by_id[id_str] = len(students)
                 student_ts_by_id[id_str] = (ts_key, row_seq)
+                student_meta_by_id[id_str] = {
+                    "sheet": sheet_name,
+                    "is_form": is_form_sheet,
+                    "has_math_col": sheet_has_math_col,
+                    "has_math_raw": row_has_math_raw,
+                    "has_ext_cols": sheet_has_ext_cols,
+                    "form_ts": (ts_key, row_seq) if is_form_sheet else None,
+                    "form_math_raw": row_has_math_raw if is_form_sheet else False,
+                    "form_math_val": math_module_val if is_form_sheet else "",
+                }
                 students.append(student_obj)
 
     if not students or not subjects:
@@ -1986,6 +2521,7 @@ def _grid_looks_like_marksheet(grid: list[list[Any]], header_idx: int, id_cols: 
             or hn in MATH_BACKUP_HEADERS
             or hn in MATH_STATUS_HEADERS
             or hn in MATH_ORDER_COL_HEADERS
+            or _detect_math_pref_slot_header(h_str) is not None
             or _is_math_module_header(h_str)
         ):
             continue
@@ -5121,8 +5657,10 @@ def _detect_round1_columns(
         elif hn in GENERIC_EXTERNAL_HEADERS and "external" not in id_cols:
             id_cols["external"] = c_idx
             used_cols.add(c_idx)
-        elif _is_math_module_header(h_str) and "math_module" not in id_cols:
-            id_cols["math_module"] = c_idx
+        elif _is_math_module_header(h_str):
+            id_cols.setdefault("math_module", c_idx)
+            used_cols.add(c_idx)
+        elif _detect_single_math_module_col(h_str) is not None or _detect_math_pref_slot_header(h_str) is not None:
             used_cols.add(c_idx)
         elif hn in ROUND1_SEAT_HEADERS and "in_school_count" not in id_cols:
             id_cols["in_school_count"] = c_idx

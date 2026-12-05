@@ -288,6 +288,17 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(parsed["demand"]["Econ"]["top_3"], 74)
         self.assertEqual(parsed["demand"]["VA"]["top_3"], 6)
         self.assertEqual(sum(parsed["demand"][s]["top_3"] for s in parsed["subjects"]), 418)
+        md = parsed["math_demand"]
+        self.assertEqual(md["m1_only"], 28)
+        self.assertEqual(md["m2_only"], 7)
+        self.assertEqual(md["m1_backup_m2"], 47)
+        self.assertEqual(md["m2_backup_m1"], 45)
+        self.assertEqual(md["none"], 15)
+        self.assertEqual(md["m1_1st"], 75)
+        self.assertEqual(md["m2_1st"], 52)
+        self.assertEqual(md["m1_backup"], 45)
+        self.assertEqual(md["m2_backup"], 47)
+        self.assertEqual(md["total_applicants"], 127)
 
 
 if __name__ == "__main__":

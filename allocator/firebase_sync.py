@@ -33,6 +33,7 @@ from .parsers import (
     DROP_NONE,
     VALID_MATH_APPEALS,
     format_math_appeal_display,
+    is_explicit_math_none,
     normalize_assigned_math_module,
     normalize_math_appeal,
     normalize_math_module_cap,
@@ -1569,7 +1570,7 @@ class LocalPortalStore:
         raw_math_mod = str(payload.get("mathModule") or "").strip()[:120]
         if raw_math_mod not in VALID_MATH_MODULES:
             math_mod = normalize_math_module_choice(raw_math_mod)
-            if raw_math_mod and not math_mod and raw_math_mod.lower() not in ("none", "neither", "core", "core mathematics", "do not join"):
+            if raw_math_mod and not math_mod and not is_explicit_math_none(raw_math_mod):
                 raise ValueError(f"Unsupported mathModule choice '{raw_math_mod}'.")
         else:
             math_mod = raw_math_mod
@@ -1994,8 +1995,16 @@ def push_submissions_from_cohort(
 
         ext3 = _extract_first_external(st, "external3rd", "external_3rd")
         ext4 = _extract_first_external(st, "external4th", "external_4th")
-        raw_math = st.get("mathModule") if "mathModule" in st else st.get("math_module")
-        math_mod = (str(raw_math or "").strip() or "Neither")[:120]
+        raw_math = (
+            st.get("mathModule")
+            if st.get("mathModule") not in (None, "")
+            else (
+                st.get("math_module_choice")
+                if st.get("math_module_choice") not in (None, "")
+                else st.get("math_module")
+            )
+        )
+        math_mod = normalize_math_module_choice(raw_math) or "Neither"
         in_school_blocks = 2 if ext3 else min(3, len(offered))
         email = _derive_student_email(sid, st.get("email"), domain=domain)[:120]
 
