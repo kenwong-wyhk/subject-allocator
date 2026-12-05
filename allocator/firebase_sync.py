@@ -96,6 +96,7 @@ ALLOWED_SUBMISSION_KEYS = frozenset(
         "mathModule",
         "external3rd",
         "external4th",
+        "inSchoolBlocks",
         "submittedAt",
         "updatedAt",
         "clientNote",
@@ -649,9 +650,10 @@ def sanitize_student_roster_doc(
     if not sid:
         raise ValueError("Cannot sanitize student roster document without a studentId.")
 
-    cls_name = str(student.get("class") or "").strip()[:16]
+    cls_name = str(student.get("class") or student.get("class_name") or "").strip()[:16]
+    raw_num = student.get("num") if student.get("num") not in (None, "") else student.get("class_no")
     try:
-        num_val = int(student.get("num") or 0)
+        num_val = int(raw_num or 0)
     except (TypeError, ValueError):
         num_val = 0
     eng_name = str(student.get("name") or "").strip()[:120]
@@ -1131,6 +1133,31 @@ class FirestoreRestClient:
                 break
         return results
 
+    def list_doc_ids(self, collection_path: str, page_size: int = 300) -> list[str]:
+        """Return every document ID present in `collection_path` (paginated)."""
+        doc_ids: list[str] = []
+        page_token: str | None = None
+        base = self._doc_url(collection_path)
+        while True:
+            params = {"pageSize": str(page_size)}
+            if page_token:
+                params["pageToken"] = page_token
+            url = f"{base}?{urllib.parse.urlencode(params)}"
+            try:
+                resp = self._request_json("GET", url)
+            except FirestoreError as exc:
+                if exc.status_code == 404:
+                    return []
+                raise
+            for raw_doc in resp.get("documents") or []:
+                doc_id = extract_doc_id(raw_doc)
+                if doc_id:
+                    doc_ids.append(doc_id)
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+        return doc_ids
+
     def batch_write_docs(
         self,
         items: list[tuple[str, dict[str, Any]]],
@@ -1266,6 +1293,12 @@ class LocalPortalStore:
         with self._lock:
             bucket = self._collections.get(col, {})
             return [copy.deepcopy(v) for v in bucket.values()]
+
+    def list_doc_ids(self, collection_path: str, page_size: int = 300) -> list[str]:
+        col = collection_path.strip("/")
+        with self._lock:
+            bucket = self._collections.get(col, {})
+            return list(bucket.keys())
 
     def batch_write_docs(
         self,
@@ -1607,6 +1640,215 @@ def push_roster(
         "pushed_count": written,
         "skipped_excluded": skipped_excluded,
         "synced_at": utc_now_iso(),
+    }
+
+
+def _extract_first_external(student: dict[str, Any], camel_key: str, snake_key: str) -> str:
+    raw = student.get(camel_key)
+    if raw is None:
+        raw = student.get(snake_key)
+    val = ""
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            cleaned = str(item or "").strip()
+            if cleaned and cleaned.lower() != "none":
+                val = cleaned
+                break
+    else:
+        cleaned = str(raw or "").strip()
+        if cleaned and cleaned.lower() != "none":
+            val = cleaned
+    return val[:120]
+
+
+def push_submissions_from_cohort(
+    client: FirestoreRestClient | LocalPortalStore,
+    students: list[dict[str, Any]],
+    *,
+    offered_subjects: list[str],
+    all_subjects: list[str] | None = None,
+    excluded_ids: list[str] | set[str] | None = None,
+    domain: str = DEFAULT_SCHOOL_DOMAIN,
+    overwrite_existing: bool = False,
+) -> dict[str, Any]:
+    """Seed sanitized `/submissions/{studentId}` documents from local cohort rankings.
+
+    Skips excluded students, rows without a valid complete rank permutation, and
+    (by default, `overwrite_existing=False`) any student who already has a submission.
+    Remaps rank permutations via `remap_ranks_for_offered_subjects` whenever
+    `offered_subjects` differs from `all_subjects` (e.g. when a 0-class subject is off).
+    """
+    offered = normalize_offered_subjects(offered_subjects)
+    if not offered:
+        raise ValueError("At least one offered subject is required to push file choices.")
+    source_subjects = (
+        normalize_offered_subjects(all_subjects)
+        if all_subjects is not None
+        else list(offered)
+    )
+    excl_set = {_clean_student_id(x) for x in (excluded_ids or []) if _clean_student_id(x)}
+
+    existing_ids: set[str] = set()
+    if not overwrite_existing:
+        if hasattr(client, "list_doc_ids"):
+            for doc_id in client.list_doc_ids("submissions"):
+                esid = _clean_student_id(doc_id)
+                if esid:
+                    existing_ids.add(esid)
+        else:
+            for existing_doc in client.list_docs("submissions"):
+                esid = _clean_student_id(existing_doc.get("studentId"))
+                if esid:
+                    existing_ids.add(esid)
+
+    now_ts = FirestoreTimestamp(utc_now_iso())
+    items: list[tuple[str, dict[str, Any]]] = []
+    seen_ids: set[str] = set()
+    skipped_excluded = 0
+    skipped_existing = 0
+    skipped_invalid = 0
+    remapped_count = 0
+
+    for st in students or []:
+        if not isinstance(st, dict):
+            skipped_invalid += 1
+            continue
+        sid = _clean_student_id(
+            st.get("studentId")
+            if st.get("studentId") not in (None, "")
+            else (st.get("id_str") if st.get("id_str") not in (None, "") else st.get("id"))
+        )
+        if not sid or sid in seen_ids:
+            continue
+        if sid in excl_set or bool(st.get("excluded")):
+            skipped_excluded += 1
+            continue
+        if not overwrite_existing and sid in existing_ids:
+            skipped_existing += 1
+            seen_ids.add(sid)
+            continue
+
+        raw_ranks = st.get("ranks")
+        if not isinstance(raw_ranks, list) or len(raw_ranks) == 0:
+            skipped_invalid += 1
+            continue
+        int_ranks: list[int] = []
+        ranks_ok = True
+        for r in raw_ranks:
+            if isinstance(r, bool) or not isinstance(r, int):
+                ranks_ok = False
+                break
+            int_ranks.append(r)
+        if not ranks_ok:
+            skipped_invalid += 1
+            continue
+
+        final_ranks: list[int] | None = None
+        needs_remap = (
+            len(source_subjects) > 0
+            and len(int_ranks) == len(source_subjects)
+            and [s.lower() for s in source_subjects] != [s.lower() for s in offered]
+        )
+        if needs_remap:
+            final_ranks = remap_ranks_for_offered_subjects(int_ranks, source_subjects, offered)
+            if final_ranks is not None:
+                remapped_count += 1
+        elif len(int_ranks) == len(offered):
+            try:
+                final_ranks = validate_choice_submission({"ranks": int_ranks}, offered)
+            except ValueError:
+                final_ranks = None
+
+        if final_ranks is None:
+            skipped_invalid += 1
+            continue
+
+        ext3 = _extract_first_external(st, "external3rd", "external_3rd")
+        ext4 = _extract_first_external(st, "external4th", "external_4th")
+        raw_math = st.get("mathModule") if "mathModule" in st else st.get("math_module")
+        math_mod = (str(raw_math or "").strip() or "Neither")[:120]
+        in_school_blocks = 2 if ext3 else min(3, len(offered))
+        email = _derive_student_email(sid, st.get("email"), domain=domain)[:120]
+
+        doc: dict[str, Any] = {
+            "studentId": sid,
+            "email": email,
+            "ranks": final_ranks,
+            "mathModule": math_mod,
+            "external3rd": ext3,
+            "external4th": ext4,
+            "inSchoolBlocks": in_school_blocks,
+            "submittedAt": now_ts,
+            "updatedAt": now_ts,
+        }
+        if set(doc.keys()) - ALLOWED_SUBMISSION_KEYS:
+            raise PrivacyViolationError("Submission document keys do not match whitelist.")
+        assert_outbound_safe(doc, context=f"submissions/{sid}")
+        seen_ids.add(sid)
+        items.append((f"submissions/{sid}", doc))
+
+    written = client.batch_write_docs(items)
+    return {
+        "ok": True,
+        "pushed_count": written,
+        "skipped_existing": skipped_existing,
+        "skipped_excluded": skipped_excluded,
+        "skipped_invalid": skipped_invalid,
+        "remapped_count": remapped_count,
+        "offered_subjects": offered,
+        "synced_at": utc_now_iso(),
+    }
+
+
+def clear_portal_data(
+    client: FirestoreRestClient | LocalPortalStore,
+    *,
+    clear_results: bool = True,
+    close_stage: bool = False,
+) -> dict[str, Any]:
+    """Delete documents in `students`, `submissions`, `results`, and `appeals`.
+
+    Strictly preserves `/auditLogs` (append-only) and `/config/admins`.
+    """
+    target_collections = ["students", "submissions", "appeals"]
+    if clear_results:
+        target_collections.insert(2, "results")
+
+    deleted_counts: dict[str, int] = {
+        "students": 0,
+        "submissions": 0,
+        "results": 0,
+        "appeals": 0,
+    }
+    for col in target_collections:
+        if hasattr(client, "list_doc_ids"):
+            doc_ids = list(client.list_doc_ids(col))
+        else:
+            doc_ids = [
+                sid
+                for d in client.list_docs(col)
+                if (sid := _clean_student_id(d.get("studentId")))
+            ]
+        removed = 0
+        for doc_id in doc_ids:
+            if client.delete_doc(f"{col}/{doc_id}"):
+                removed += 1
+        deleted_counts[col] = removed
+
+    stage_after: str | None = None
+    if close_stage:
+        existing_cfg = client.get_doc("config/public")
+        if existing_cfg is not None:
+            existing_cfg["stage"] = "closed"
+            saved = client.patch_doc("config/public", sanitize_public_config_doc(existing_cfg))
+            stage_after = str(saved.get("stage") or "closed")
+
+    return {
+        "ok": True,
+        "deleted": deleted_counts,
+        "deleted_total": sum(deleted_counts.values()),
+        "stage": stage_after,
+        "cleared_at": utc_now_iso(),
     }
 
 

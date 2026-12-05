@@ -28,6 +28,7 @@ from allocator.firebase_sync import (
     ALLOWED_PUBLIC_CONFIG_KEYS,
     ALLOWED_RESULT_KEYS,
     ALLOWED_ROSTER_KEYS,
+    ALLOWED_SUBMISSION_KEYS,
     FORBIDDEN_SENSITIVE_KEYS,
     FirestoreRestClient,
     FirestoreTimestamp,
@@ -36,6 +37,7 @@ from allocator.firebase_sync import (
     _SYSTEM_CA_BUNDLE_PATHS,
     _build_verified_ssl_context,
     assert_outbound_safe,
+    clear_portal_data,
     derive_offered_subjects,
     fetch_submission_status,
     firestore_doc_to_py,
@@ -46,6 +48,7 @@ from allocator.firebase_sync import (
     pull_stage2_appeals,
     push_portal_config,
     push_roster,
+    push_submissions_from_cohort,
     py_to_firestore_fields,
     remap_ranks_for_offered_subjects,
     sanitize_appeal_explanation,
@@ -58,6 +61,7 @@ from allocator.parsers import (
     baseline_from_stage1_scenario,
     parse_allocation_order,
     parse_student_choices,
+    parse_student_roster,
 )
 from allocator.sample_data import generate_sample_csvs
 from allocator.solver import solve_scenarios
@@ -947,6 +951,54 @@ class TestFirebaseProjectConfigAndRules(unittest.TestCase):
         self.assertIn("allow read: if isTeacher();", m_aud.group(1))
         self.assertIn("allow update, delete: if false;", m_aud.group(1))
 
+        # Verify isValidTeacherSubmission exists and matches isValidSubmission key whitelist
+        m_stu_sub = re.search(
+            r"function isValidSubmission\(studentId\)\s*\{(.*?)\n    \}",
+            rules,
+            re.DOTALL,
+        )
+        m_tch_sub = re.search(
+            r"function isValidTeacherSubmission\(studentId\)\s*\{(.*?)\n    \}",
+            rules,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_stu_sub)
+        self.assertIsNotNone(m_tch_sub)
+        assert m_stu_sub is not None and m_tch_sub is not None
+        stu_body = m_stu_sub.group(1)
+        tch_body = m_tch_sub.group(1)
+
+        stu_keys_m = re.search(r"d\.keys\(\)\.hasOnly\(\[([^\]]+)\]\)", stu_body, re.DOTALL)
+        tch_keys_m = re.search(r"d\.keys\(\)\.hasOnly\(\[([^\]]+)\]\)", tch_body, re.DOTALL)
+        self.assertIsNotNone(stu_keys_m)
+        self.assertIsNotNone(tch_keys_m)
+        assert stu_keys_m is not None and tch_keys_m is not None
+        stu_keys = set(re.findall(r"'([^']+)'", stu_keys_m.group(1)))
+        tch_keys = set(re.findall(r"'([^']+)'", tch_keys_m.group(1)))
+        self.assertEqual(stu_keys, tch_keys)
+        self.assertEqual(tch_keys, set(ALLOWED_SUBMISSION_KEYS))
+        self.assertIn("inSchoolBlocks", tch_keys)
+        self.assertEqual({k.lower() for k in tch_keys} & FORBIDDEN_SENSITIVE_KEYS, set())
+
+        self.assertIn("publicConfigExists()", tch_body)
+        self.assertIn("d.studentId == studentId", tch_body)
+        self.assertIn("d.email is string", tch_body)
+        self.assertIn("d.email.size() > 0", tch_body)
+        self.assertIn("d.email.size() <= 120", tch_body)
+        self.assertIn("isValidRankPermutation(d.ranks, offered.size())", tch_body)
+        self.assertIn("d.inSchoolBlocks is int && d.inSchoolBlocks >= 1 && d.inSchoolBlocks <= 20", tch_body)
+        self.assertIn("d.submittedAt is timestamp", tch_body)
+
+        m_sub_match = re.search(r"match /submissions/\{studentId\}\s*\{([^}]+)\}", rules, re.DOTALL)
+        self.assertIsNotNone(m_sub_match)
+        assert m_sub_match is not None
+        sub_match_body = m_sub_match.group(1)
+        self.assertIn("allow list: if isTeacher();", sub_match_body)
+        self.assertIn("isOwnStudent(studentId)", sub_match_body)
+        self.assertIn("stage1WindowOpen()", sub_match_body)
+        self.assertIn("isValidSubmission(studentId)", sub_match_body)
+        self.assertIn("isTeacher() && isValidTeacherSubmission(studentId)", sub_match_body)
+
     def test_firebase_json_and_gitignore(self) -> None:
         fb_json = json.loads((REPO_ROOT / "firebase" / "firebase.json").read_text(encoding="utf-8"))
         self.assertEqual(fb_json["firestore"]["rules"], "firestore.rules")
@@ -1675,6 +1727,607 @@ class TestFirestoreSslVerification(unittest.TestCase):
         self.assertEqual(default_ctx.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(default_ctx.check_hostname)
         self.assertGreater(len(default_ctx.get_ca_certs()), 0)
+
+    def test_rest_client_delete_doc_uses_verified_ssl_context(self) -> None:
+        class _EmptyResponse:
+            def read(self) -> bytes:
+                return b"{}"
+
+            def __enter__(self) -> _EmptyResponse:
+                return self
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+                return False
+
+        custom_ctx = _build_verified_ssl_context()
+        seen: list[tuple[str, str, Any]] = []
+
+        def fake_urlopen(req: Any, *args: Any, **kwargs: Any) -> _EmptyResponse:
+            seen.append((req.get_method(), req.full_url, kwargs.get("context")))
+            return _EmptyResponse()
+
+        client = FirestoreRestClient("demo-proj", id_token="tok", ssl_context=custom_ctx)
+        with mock.patch("allocator.firebase_sync.urllib.request.urlopen", side_effect=fake_urlopen):
+            deleted = client.delete_doc("students/260001")
+        self.assertTrue(deleted)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], "DELETE")
+        self.assertTrue(seen[0][1].endswith("/students/260001"))
+        self.assertIs(seen[0][2], custom_ctx)
+        self.assertEqual(seen[0][2].verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(seen[0][2].check_hostname)
+
+
+def _build_minimal_multi_sheet_xlsx(sheets: list[tuple[str, list[list[Any]]]]) -> bytes:
+    """Create a valid pure-stdlib multi-sheet .xlsx workbook for roster parser tests."""
+    import io
+    import zipfile
+    from xml.sax.saxutils import escape as xml_escape
+
+    def col_letter(idx: int) -> str:
+        out = ""
+        n = idx + 1
+        while n > 0:
+            n, rem = divmod(n - 1, 26)
+            out = chr(65 + rem) + out
+        return out
+
+    wb_sheets_xml = []
+    wb_rels_xml = []
+    ct_overrides = [
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+    ]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for s_idx, (name, rows) in enumerate(sheets, start=1):
+            rid = f"rId{s_idx}"
+            wb_sheets_xml.append(f'<sheet name="{xml_escape(name)}" sheetId="{s_idx}" r:id="{rid}"/>')
+            wb_rels_xml.append(
+                f'<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{s_idx}.xml"/>'
+            )
+            ct_overrides.append(
+                f'<Override PartName="/xl/worksheets/sheet{s_idx}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            )
+            row_xml_parts = []
+            for r_i, row in enumerate(rows, start=1):
+                cell_parts = []
+                for c_i, val in enumerate(row):
+                    if val is None or val == "":
+                        continue
+                    ref = f"{col_letter(c_i)}{r_i}"
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        cell_parts.append(f'<c r="{ref}"><v>{val}</v></c>')
+                    else:
+                        cell_parts.append(
+                            f'<c r="{ref}" t="inlineStr"><is><t>{xml_escape(str(val))}</t></is></c>'
+                        )
+                row_xml_parts.append(f'<row r="{r_i}">{"".join(cell_parts)}</row>')
+            sheet_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f'<sheetData>{"".join(row_xml_parts)}</sheetData>'
+                "</worksheet>"
+            )
+            zf.writestr(f"xl/worksheets/sheet{s_idx}.xml", sheet_xml.encode("utf-8"))
+
+        zf.writestr(
+            "[Content_Types].xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                f'{"".join(ct_overrides)}'
+                "</Types>"
+            ).encode("utf-8"),
+        )
+        zf.writestr(
+            "_rels/.rels",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+                "</Relationships>"
+            ).encode("utf-8"),
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                f'<sheets>{"".join(wb_sheets_xml)}</sheets>'
+                "</workbook>"
+            ).encode("utf-8"),
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                f'{"".join(wb_rels_xml)}'
+                "</Relationships>"
+            ).encode("utf-8"),
+        )
+    return buf.getvalue()
+
+
+class TestChoicesPreviewRosterImportAndSeeding(unittest.TestCase):
+    """Tests for (A) Choices preview helper, (B) opt-in choice seeding, and (C) roster import + clear portal."""
+
+    def test_parse_student_roster_plain_csv_multisheet_xlsx_marksheet_and_choices(self) -> None:
+        # 1. Plain CSV namelist with F3 Repeater marker + summary footer row
+        plain_csv = (
+            "Class,#,ID,Name,姓名,Email,Status\n"
+            "3W,1,260001,Alice Chan,陳小明,s260001@wahyan.edu.hk,\n"
+            "3W,2,260002,Bob Lee,李大文,,F3 Repeater\n"
+            "3Y,1,260003,Carol Ng,吳嘉樂,S260003@WAHYAN.EDU.HK,Active\n"
+            "Total,,,3,,,\n"
+        ).encode("utf-8")
+        res_csv = parse_student_roster(plain_csv, "f3_namelist.csv")
+        self.assertFalse(res_csv["has_choices"])
+        self.assertTrue(res_csv["roster_only"])
+        self.assertEqual(res_csv["source_kind"], "namelist")
+        self.assertEqual(res_csv["total_students"], 3)
+        self.assertEqual(res_csv["active_students_count"], 2)
+        self.assertEqual(res_csv["excluded_count"], 1)
+        self.assertEqual(res_csv["class_counts"], {"3W": 2, "3Y": 1})
+        self.assertEqual(res_csv["students"][0]["id_str"], "260001")
+        self.assertEqual(res_csv["students"][0]["class_name"], "3W")
+        self.assertEqual(res_csv["students"][0]["class_no"], 1)
+        self.assertEqual(res_csv["students"][0]["email"], "s260001@wahyan.edu.hk")
+        self.assertTrue(res_csv["students"][1]["excluded"])
+        self.assertEqual(res_csv["students"][2]["email"], "s260003@wahyan.edu.hk")
+        assert_outbound_safe(res_csv, context="parse_student_roster/csv")
+
+        # 2. Multi-sheet .xlsx namelist (class inferred from sheet names, skips non-roster Notes sheet)
+        xlsx_bytes = _build_minimal_multi_sheet_xlsx(
+            [
+                ("Notes", [["School term note only"]]),
+                ("3W", [["#", "ID", "Name", "姓名", "Repeater"], [1, 260101, "David Ho", "何大偉", ""], [2, 260102, "Eric Mak", "麥志強", "Yes"]]),
+                ("3H", [["#", "ID", "Name", "Email"], [1, 260201, "Frank Lam", "s260201@wahyan.edu.hk"]]),
+            ]
+        )
+        res_xlsx = parse_student_roster(xlsx_bytes, "f3_classes.xlsx")
+        self.assertFalse(res_xlsx["has_choices"])
+        self.assertTrue(res_xlsx["roster_only"])
+        self.assertEqual(res_xlsx["total_students"], 3)
+        self.assertEqual(res_xlsx["active_students_count"], 2)
+        self.assertEqual(res_xlsx["excluded_count"], 1)
+        self.assertEqual(res_xlsx["classes"], ["3W", "3H"])
+        self.assertTrue(res_xlsx["students"][1]["excluded"])
+        assert_outbound_safe(res_xlsx, context="parse_student_roster/xlsx")
+
+        # 3. Master Marksheet .xlsx (with 1..4 Rank columns & exam marks!) -> marks completely stripped!
+        mm_bytes = _build_minimal_multi_sheet_xlsx(
+            [
+                (
+                    "Master",
+                    [
+                        ["Form 3 Annual Master Marksheet 2026-2027"],
+                        [
+                            "Class", "#", "ID", "Name", "姓名", "Status",
+                            "CHIN Total [100]", "ENG Total [100]", "MATHS Total [100]",
+                            "Computer Literacy [100]", "Physics [100]", "Physics Rank",
+                            "Chemistry [100]", "Chemistry Rank", "Average Score",
+                        ],
+                        ["3W", 1, 260301, "Grace Lau", "劉思雅", "", 84.5, 91.25, 96.75, 88.0, 94.5, 1, 92.25, 1, 91.375],
+                        ["3W", 2, 260302, "Henry Tse", "謝浩然", "F3 Repeater", 41.5, 48.25, 44.75, 52.0, 39.5, 3, 42.25, 3, 44.125],
+                        ["3K", 1, 260303, "Ivan Wong", "黃子軒", "", 78.5, 82.25, 85.75, 79.0, 81.5, 2, 80.25, 2, 81.25],
+                        ["Average", "", "", "", "", "", 68.1, 73.9, 75.7, 73.0, 71.8, "", 71.6, "", 72.25],
+                    ],
+                )
+            ]
+        )
+        res_mm = parse_student_roster(mm_bytes, "F3_Master_Marksheet.xlsx")
+        self.assertFalse(res_mm["has_choices"])
+        self.assertTrue(res_mm["roster_only"])
+        self.assertEqual(res_mm["source_kind"], "master_marksheet")
+        self.assertEqual(res_mm["total_students"], 3)
+        self.assertEqual(res_mm["active_students_count"], 2)
+        self.assertEqual(res_mm["excluded_count"], 1)
+        assert_outbound_safe(res_mm, context="parse_student_roster/marksheet")
+        dumped_mm = json.dumps(res_mm, ensure_ascii=False)
+        for secret_val in ("91.25", "96.75", "94.5", "91.375", "44.125", "72.25", "Average Score", "Physics Rank"):
+            self.assertNotIn(secret_val, dumped_mm)
+        self.assertEqual(_collect_all_keys(res_mm) & FORBIDDEN_SENSITIVE_KEYS, set())
+
+        # 4. Full ranked choices CSV -> has_choices=True, roster_only=False
+        sample_choices_csv, _ = generate_sample_csvs()
+        res_choices = parse_student_roster(sample_choices_csv, "sample_choices.csv")
+        self.assertTrue(res_choices["has_choices"])
+        self.assertFalse(res_choices["roster_only"])
+        self.assertGreaterEqual(len(res_choices["subjects"]), 6)
+        self.assertGreater(res_choices["total_students"], 0)
+
+        # Optional real Form A .numbers smoke test if mounted locally
+        form_a = Path(
+            "/Users/teacher/Library/CloudStorage/GoogleDrive-kenwong@wahyan.edu.hk"
+            "/My Drive/2627/Subject Selection/Form A - Mock Subject Selection (Responses).numbers"
+        )
+        if form_a.is_file():
+            res_fa = parse_student_roster(form_a.read_bytes(), form_a.name)
+            self.assertTrue(res_fa["has_choices"])
+            self.assertFalse(res_fa["roster_only"])
+            self.assertEqual(res_fa["total_students"], 142)
+
+    def test_push_submissions_from_cohort_remaps_va_zero_skips_excluded_and_existing(self) -> None:
+        all_subjects = ["Phy", "Chem", "Bio", "Econ", "BAFS", "Geog", "Hist", "C.Hist", "ICT", "VA"]
+        offered_9 = [s for s in all_subjects if s != "VA"]
+
+        students = [
+            {
+                "id_str": "260001",
+                "class": "3W",
+                "num": 1,
+                "name": "Student One",
+                # VA ranked 2nd -> after VA=0, Chem..ICT shift up by 1!
+                "ranks": [1, 3, 4, 5, 6, 7, 8, 9, 10, 2],
+                "external_3rd": [],
+                "external_4th": ["Music"],
+                "marks": 99.5,  # must never leak
+            },
+            {
+                "id_str": "260002",
+                "class": "3W",
+                "num": 2,
+                "name": "Student Two Ext3",
+                "ranks": [2, 1, 3, 4, 5, 6, 7, 8, 9, 10],
+                "external_3rd": ["PE"],
+                "external_4th": [],
+                "math_module": "M2",
+            },
+            {
+                "id_str": "260003",
+                "class": "3W",
+                "num": 3,
+                "name": "Already Submitted",
+                "ranks": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+                "external_3rd": [],
+                "external_4th": [],
+            },
+            {
+                "id_str": "260004",
+                "class": "3W",
+                "num": 4,
+                "name": "Excluded Flag",
+                "ranks": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+                "excluded": True,
+            },
+            {
+                "id_str": "260005",
+                "class": "3W",
+                "num": 5,
+                "name": "Excluded By List",
+                "ranks": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            },
+            {
+                "id_str": "260006",
+                "class": "3W",
+                "num": 6,
+                "name": "Invalid Duplicate Ranks",
+                "ranks": [1, 1, 3, 4, 5, 6, 7, 8, 9, 10],
+            },
+        ]
+
+        store = LocalPortalStore()
+        push_portal_config(store, {"stage": "stage1_open", "offeredSubjects": offered_9})
+        push_roster(store, students, excluded_ids=["260005"])
+        # Pre-seed an existing student submission for 260003
+        original_ranks = [9, 8, 7, 6, 5, 4, 3, 2, 1]
+        store.student_submit_stage1("260003", {"ranks": original_ranks, "mathModule": "M1"})
+
+        res1 = push_submissions_from_cohort(
+            store,
+            students,
+            offered_subjects=offered_9,
+            all_subjects=all_subjects,
+            excluded_ids=["260005"],
+            overwrite_existing=False,
+        )
+        self.assertTrue(res1["ok"])
+        self.assertEqual(res1["pushed_count"], 2)
+        self.assertEqual(res1["skipped_existing"], 1)
+        self.assertEqual(res1["skipped_excluded"], 2)
+        self.assertEqual(res1["skipped_invalid"], 1)
+        self.assertEqual(res1["remapped_count"], 2)
+
+        sub1 = store.get_doc("submissions/260001")
+        sub2 = store.get_doc("submissions/260002")
+        sub3 = store.get_doc("submissions/260003")
+        assert sub1 is not None and sub2 is not None and sub3 is not None
+        self.assertEqual(sub1["ranks"], [1, 2, 3, 4, 5, 6, 7, 8, 9])
+        self.assertEqual(sub1["mathModule"], "Neither")
+        self.assertEqual(sub1["external3rd"], "")
+        self.assertEqual(sub1["external4th"], "Music")
+        self.assertEqual(sub1["inSchoolBlocks"], 3)
+        self.assertTrue(set(sub1.keys()).issubset(ALLOWED_SUBMISSION_KEYS))
+        assert_outbound_safe(sub1, context="sub1")
+
+        self.assertEqual(sub2["ranks"], [2, 1, 3, 4, 5, 6, 7, 8, 9])
+        self.assertEqual(sub2["mathModule"], "M2")
+        self.assertEqual(sub2["external3rd"], "PE")
+        self.assertEqual(sub2["inSchoolBlocks"], 2)
+        assert_outbound_safe(sub2, context="sub2")
+
+        # Existing student 260003 untouched!
+        self.assertEqual(sub3["ranks"], original_ranks)
+        self.assertEqual(sub3["mathModule"], "M1")
+        self.assertIsNone(store.get_doc("submissions/260004"))
+        self.assertIsNone(store.get_doc("submissions/260005"))
+        self.assertIsNone(store.get_doc("submissions/260006"))
+
+        # overwrite_existing=True updates 260003
+        res2 = push_submissions_from_cohort(
+            store,
+            students,
+            offered_subjects=offered_9,
+            all_subjects=all_subjects,
+            excluded_ids=["260005"],
+            overwrite_existing=True,
+        )
+        self.assertEqual(res2["pushed_count"], 3)
+        self.assertEqual(res2["skipped_existing"], 0)
+        sub3_after = store.get_doc("submissions/260003")
+        assert sub3_after is not None
+        self.assertEqual(sub3_after["ranks"], [1, 2, 3, 4, 5, 6, 7, 8, 9])
+
+    def test_clear_portal_data_preserves_audit_logs_and_admins_on_local_and_rest(self) -> None:
+        def _seed(client: LocalPortalStore | FirestoreRestClient) -> None:
+            push_portal_config(
+                client,
+                {"stage": "stage1_open", "offeredSubjects": ["Phy", "Chem", "Bio"]},
+                admin_emails=["kenwong@wahyan.edu.hk", "vp@wahyan.edu.hk"],
+            )
+            push_roster(
+                client,
+                [
+                    {"id_str": "260001", "class": "3W", "num": 1, "name": "Alice"},
+                    {"id_str": "260002", "class": "3W", "num": 2, "name": "Bob"},
+                ],
+            )
+            push_submissions_from_cohort(
+                client,
+                [{"id_str": "260001", "ranks": [1, 2, 3]}],
+                offered_subjects=["Phy", "Chem", "Bio"],
+            )
+            client.patch_doc(
+                "results/260001",
+                sanitize_result_doc(
+                    {"id_str": "260001", "assignments": [{"block": "X1", "subject": "Phy"}]},
+                    is_final=False,
+                ),
+            )
+            client.patch_doc(
+                "appeals/260001",
+                {
+                    "studentId": "260001",
+                    "email": "s260001@wahyan.edu.hk",
+                    "dropSubject": "Phy",
+                    "addSubject": "Chem",
+                    "submittedAt": FirestoreTimestamp("2026-06-01T00:00:00Z"),
+                },
+            )
+            client.create_doc(
+                "auditLogs",
+                {
+                    "studentId": "260001",
+                    "email": "s260001@wahyan.edu.hk",
+                    "action": "stage1_submit",
+                    "stage": "stage1_open",
+                    "summary": "Initial submit",
+                    "createdAt": FirestoreTimestamp("2026-06-01T00:00:00Z"),
+                },
+                document_id="log_keep_1",
+            )
+
+        # LocalPortalStore
+        local = LocalPortalStore()
+        _seed(local)
+        cleared_no_res = clear_portal_data(local, clear_results=False, close_stage=False)
+        self.assertEqual(cleared_no_res["deleted"]["students"], 2)
+        self.assertEqual(cleared_no_res["deleted"]["submissions"], 1)
+        self.assertEqual(cleared_no_res["deleted"]["results"], 0)
+        self.assertEqual(cleared_no_res["deleted"]["appeals"], 1)
+        self.assertEqual(len(local.list_docs("results")), 1)
+        self.assertEqual(len(local.list_docs("auditLogs")), 1)
+        self.assertIsNotNone(local.get_doc("config/admins"))
+        self.assertEqual((local.get_doc("config/public") or {}).get("stage"), "stage1_open")
+
+        cleared_all = clear_portal_data(local, clear_results=True, close_stage=True)
+        self.assertEqual(cleared_all["deleted"]["results"], 1)
+        self.assertEqual(cleared_all["stage"], "closed")
+        self.assertEqual(len(local.list_docs("results")), 0)
+        self.assertEqual(len(local.list_docs("auditLogs")), 1)
+        self.assertIsNotNone(local.get_doc("config/admins"))
+
+        # FirestoreRestClient against MockFirestoreServer
+        mock_fs = MockFirestoreServer()
+        mock_fs.start()
+        try:
+            rest = FirestoreRestClient(
+                project_id=mock_fs.project_id,
+                id_token=mock_fs.expected_token,
+                base_url=mock_fs.base_url,
+            )
+            _seed(rest)
+            res = clear_portal_data(rest, clear_results=True, close_stage=False)
+            self.assertEqual(res["deleted"], {"students": 2, "submissions": 1, "results": 1, "appeals": 1})
+            self.assertEqual(res["deleted_total"], 5)
+            remaining = set(mock_fs.all_py_docs().keys())
+            self.assertIn("auditLogs/log_keep_1", remaining)
+            self.assertIn("config/admins", remaining)
+            self.assertIn("config/public", remaining)
+            self.assertFalse(any(k.startswith(("students/", "submissions/", "results/", "appeals/")) for k in remaining))
+        finally:
+            mock_fs.stop()
+
+    def test_http_endpoints_parse_roster_include_choices_and_clear(self) -> None:
+        mock_fs = MockFirestoreServer()
+        mock_fs.start()
+        store = LocalPortalStore()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            srv = create_server(
+                "127.0.0.1",
+                0,
+                quiet=True,
+                portal_config_path=Path(tmpdir) / ".portal_config.json",
+                portal_backups_dir=Path(tmpdir) / "backups",
+                local_portal=store,
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                def _post(path: str, payload: dict[str, Any], headers: dict[str, str] | None = None) -> dict[str, Any]:
+                    raw = json.dumps(payload).encode("utf-8")
+                    hdrs = {"Content-Type": "application/json", **(headers or {})}
+                    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=raw, headers=hdrs, method="POST")
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                # 1. Clear pre-seeded simulator roster & verify 0/0 status
+                clr0 = _post("/api/portal/clear", {"target": "simulator"})
+                self.assertTrue(clr0["ok"])
+                self.assertEqual(clr0["status"]["total_roster"], 0)
+
+                # 2. Parse plain namelist CSV
+                namelist = "Class,#,ID,Name,Email\n3W,1,260501,Sam Ho,s260501@wahyan.edu.hk\n3W,2,260502,Tim Lo,\n"
+                parsed_nl = _post("/api/portal/parse-roster", {"filename": "names.csv", "text": namelist})
+                self.assertTrue(parsed_nl["roster_only"])
+                self.assertFalse(parsed_nl["has_choices"])
+                self.assertEqual(parsed_nl["total_students"], 2)
+
+                # 3. Parse choices CSV & push with include_choices=True and VA excluded (3 -> 2 subjects)
+                choices_csv = (
+                    "Class,#,ID,Name,Phy,Chem,VA,PE\n"
+                    "3W,1,260601,Uma Li,1st,3rd,2nd,\n"
+                    '3W,2,260602,Vic Wu,2nd,1st,3rd,"Yes, PE as a 3rd elective"\n'
+                )
+                parsed_ch = _post("/api/portal/parse-roster", {"filename": "choices.csv", "text": choices_csv})
+                self.assertTrue(parsed_ch["has_choices"])
+                self.assertFalse(parsed_ch["roster_only"])
+
+                for target_kwargs in (
+                    {"target": "simulator"},
+                    {
+                        "target": "firebase",
+                        "project_id": mock_fs.project_id,
+                        "firestore_base_url": mock_fs.base_url,
+                        "id_token": mock_fs.expected_token,
+                    },
+                ):
+                    pushed = _post(
+                        "/api/portal/push-roster",
+                        {
+                            **target_kwargs,
+                            "students": parsed_ch["students"],
+                            "config": {"stage": "stage1_open", "offeredSubjects": ["Phy", "Chem"]},
+                            "all_subjects": ["Phy", "Chem", "VA"],
+                            "include_choices": True,
+                            "overwrite_choices": False,
+                        },
+                    )
+                    self.assertEqual(pushed["pushed_count"], 2)
+                    self.assertEqual(pushed["choices_pushed_count"], 2)
+                    self.assertEqual(pushed["choices_skipped_existing"], 0)
+
+                    # Pushing again skips existing submissions by default
+                    pushed_again = _post(
+                        "/api/portal/push-roster",
+                        {
+                            **target_kwargs,
+                            "students": parsed_ch["students"],
+                            "all_subjects": ["Phy", "Chem", "VA"],
+                            "offered_subjects": ["Phy", "Chem"],
+                            "include_choices": True,
+                        },
+                    )
+                    self.assertEqual(pushed_again["choices_pushed_count"], 0)
+                    self.assertEqual(pushed_again["choices_skipped_existing"], 2)
+
+                    # Clear portal
+                    cleared = _post("/api/portal/clear", {**target_kwargs, "clear_results": True})
+                    self.assertEqual(cleared["deleted"]["students"], 2)
+                    self.assertEqual(cleared["deleted"]["submissions"], 2)
+                    self.assertEqual(cleared["status"]["total_roster"], 0)
+                    self.assertEqual(cleared["status"]["submitted_count"], 0)
+
+                # Verify index.html wires all new Stage 1 & Student portal IDs
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10) as resp:
+                    html = resp.read()
+                for token in (
+                    b"choicesPreviewDisclosure",
+                    b"choicesPreviewClassSelect",
+                    b"choicesPreviewSearchInput",
+                    b"portalIncludeChoicesCheck",
+                    b"portalRosterDropzone",
+                    b"portalRosterFileInput",
+                    b"portalRosterMeta",
+                    b"btnPortalClear",
+                ):
+                    self.assertIn(token, html)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                mock_fs.stop()
+
+    def test_frontend_choices_preview_helper_via_node(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node binary not available")
+        app_js_url = (REPO_ROOT / "static" / "js" / "app.js").resolve().as_uri()
+        script = f"""
+import assert from 'node:assert/strict';
+import {{ computePreviewRowChoices }} from {json.dumps(app_js_url)};
+
+const all10 = ['Phy', 'Chem', 'Bio', 'Econ', 'BAFS', 'Geog', 'Hist', 'C.Hist', 'ICT', 'VA'];
+const offered9 = all10.filter((s) => s !== 'VA');
+
+// Standard student with VA ranked 2nd
+const stNormal = {{
+  ranks: [1, 3, 4, 5, 6, 7, 8, 9, 10, 2],
+  external_3rd: [],
+  external_4th: ['Music'],
+}};
+const p10 = computePreviewRowChoices(stNormal, all10, all10, 3);
+assert.deepEqual(p10.primary.map((x) => [x.rank, x.subject]), [[1, 'Phy'], [2, 'VA'], [3, 'Chem']]);
+assert.equal(p10.backups.length, 7);
+assert.equal(p10.backups[6].rank, 10);
+assert.deepEqual(p10.external, ['4th: Music']);
+
+// VA = 0 -> VA stripped, remaining shifted to 1..9
+const p9 = computePreviewRowChoices(stNormal, all10, offered9, 3);
+assert.deepEqual(p9.primary.map((x) => [x.rank, x.subject]), [[1, 'Phy'], [2, 'Chem'], [3, 'Bio']]);
+assert.equal(p9.backups.length, 6);
+assert.equal(p9.backups[0].rank, 4);
+assert.equal(p9.backups[5].rank, 9);
+assert.ok(!p9.backups.some((x) => x.subject === 'VA'));
+
+// External 3rd student -> Primary shows 1st-2nd only; backups start at 3rd
+const stExt3 = {{
+  ranks: [2, 1, 3, 4, 5, 6, 7, 8, 9, 10],
+  external_3rd: ['PE'],
+  external_4th: [],
+}};
+const pe9 = computePreviewRowChoices(stExt3, all10, offered9, 3);
+assert.deepEqual(pe9.primary.map((x) => [x.rank, x.subject]), [[1, 'Chem'], [2, 'Phy']]);
+assert.equal(pe9.backups.length, 7);
+assert.equal(pe9.backups[0].rank, 3);
+assert.equal(pe9.backups[0].subject, 'Bio');
+assert.equal(pe9.backups[6].rank, 9);
+assert.deepEqual(pe9.external, ['3rd: PE']);
+console.log('PREVIEW_HELPER_OK');
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+        self.assertIn("PREVIEW_HELPER_OK", proc.stdout)
 
 
 if __name__ == "__main__":

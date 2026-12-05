@@ -44,6 +44,7 @@ from allocator.firebase_sync import (
     LocalPortalStore,
     PrivacyViolationError,
     assert_outbound_safe,
+    clear_portal_data,
     derive_offered_subjects,
     fetch_submission_status,
     load_local_portal_config,
@@ -54,6 +55,7 @@ from allocator.firebase_sync import (
     pull_stage2_appeals,
     push_portal_config,
     push_roster,
+    push_submissions_from_cohort,
     remap_ranks_for_offered_subjects,
     sanitize_public_config_doc,
     sanitize_result_doc,
@@ -70,6 +72,7 @@ from allocator.parsers import (
     parse_f4_repeaters,
     parse_round1_result,
     parse_student_choices,
+    parse_student_roster,
     validate_appeals,
 )
 from allocator.sample_data import load_sample_cohort, load_sample_stage2_appeals
@@ -699,6 +702,10 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                 self._handle_portal_push_config()
             elif path == "/api/portal/push-roster":
                 self._handle_portal_push_roster()
+            elif path == "/api/portal/parse-roster":
+                self._handle_portal_parse_roster()
+            elif path == "/api/portal/clear":
+                self._handle_portal_clear()
             elif path == "/api/portal/status":
                 self._handle_portal_status()
             elif path == "/api/portal/pull-stage1":
@@ -1244,16 +1251,39 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         res = push_portal_config(client, cfg, admin_emails=admin_emails)
         self._send_json(res)
 
+    def _handle_portal_parse_roster(self) -> None:
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if "application/json" in ctype:
+            body = self._read_json_body()
+            raw, filename = self._extract_body_bytes(body, "roster.csv")
+        else:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            filename = urllib.parse.unquote(self.headers.get("X-Filename", "roster.csv"))
+        result = parse_student_roster(raw, filename)
+        self._send_json(result)
+
+    def _handle_portal_clear(self) -> None:
+        body = self._read_json_body()
+        client = self._resolve_portal_client(body)
+        clear_results = bool(body.get("clear_results", True))
+        close_stage = bool(body.get("close_stage", False))
+        res = clear_portal_data(client, clear_results=clear_results, close_stage=close_stage)
+        status = fetch_submission_status(client)
+        self._send_json({**res, "status": status})
+
     def _handle_portal_push_roster(self) -> None:
         body = self._read_json_body()
         client = self._resolve_portal_client(body)
         students = body.get("students") or []
         if not students:
-            raise ValueError("Load a student cohort in Stage 1 before pushing the roster.")
+            raise ValueError("Load a student roster or cohort before pushing.")
         saved_cfg = load_local_portal_config(self._portal_config_path())
         domain = str(body.get("school_domain") or saved_cfg.get("schoolDomain") or DEFAULT_SCHOOL_DOMAIN).strip()
         excluded_ids = body.get("excluded_ids") or []
         include_excluded = bool(body.get("include_excluded", False))
+        include_choices = bool(body.get("include_choices", False))
+        overwrite_choices = bool(body.get("overwrite_choices", False))
 
         cfg_res = None
         if body.get("config"):
@@ -1267,7 +1297,53 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             domain=domain,
             include_excluded=include_excluded,
         )
-        self._send_json({**roster_res, "config_result": cfg_res})
+
+        choices_res: dict[str, Any] | None = None
+        if include_choices:
+            all_subjects = (
+                body.get("all_subjects")
+                if "all_subjects" in body
+                else body.get("allSubjects")
+            )
+            raw_offered = (
+                body.get("offered_subjects")
+                if "offered_subjects" in body
+                else body.get("offeredSubjects")
+            )
+            if raw_offered is None and cfg_res and isinstance(cfg_res.get("config"), dict):
+                raw_offered = cfg_res["config"].get("offeredSubjects")
+            if raw_offered is None and isinstance(body.get("config"), dict):
+                raw_offered = (
+                    body["config"].get("offeredSubjects")
+                    if "offeredSubjects" in body["config"]
+                    else body["config"].get("offered_subjects")
+                )
+            if raw_offered is None:
+                pub_doc = client.get_doc("config/public") or {}
+                raw_offered = pub_doc.get("offeredSubjects")
+            if raw_offered is None:
+                raw_offered = all_subjects or []
+            offered = normalize_offered_subjects(raw_offered)
+            choices_res = push_submissions_from_cohort(
+                client,
+                students,
+                offered_subjects=offered,
+                all_subjects=list(all_subjects) if isinstance(all_subjects, list) else None,
+                excluded_ids=excluded_ids,
+                domain=domain,
+                overwrite_existing=overwrite_choices,
+            )
+
+        self._send_json(
+            {
+                **roster_res,
+                "config_result": cfg_res,
+                "choices_result": choices_res,
+                "choices_pushed_count": choices_res["pushed_count"] if choices_res else 0,
+                "choices_skipped_existing": choices_res["skipped_existing"] if choices_res else 0,
+                "choices_skipped_invalid": choices_res["skipped_invalid"] if choices_res else 0,
+            }
+        )
 
     def _handle_portal_status(self) -> None:
         body = self._read_json_body()

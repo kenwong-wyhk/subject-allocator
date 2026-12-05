@@ -60,6 +60,7 @@ const state = {
     localConfig: null,   // Loaded from /api/portal/config
     firebaseAuth: null,  // { app, auth, authMod }
     teacherUser: null,   // Firebase User object when signed in
+    roster: null,        // Optional roster-only upload held inside Student portal
     status: null,        // Latest fetch_submission_status payload
     loadedOnce: false,
     lastSyncedLocalOfferedKey: null,
@@ -154,6 +155,60 @@ export function computeVisibleF4Ranks(allSubjects, offeredSubjects, fullOrder = 
     rankBySubject.set(subj, idx + 1);
   });
   return rankBySubject;
+}
+
+export function computePreviewRowChoices(student, allSubjects, offeredSubjects, nBlocks = 3) {
+  const all = Array.isArray(allSubjects) ? allSubjects : [];
+  const offered = Array.isArray(offeredSubjects) ? offeredSubjects : all;
+  const offeredLower = new Set(offered.map((s) => String(s ?? "").trim().toLowerCase()).filter(Boolean));
+  const rawRanks = student && Array.isArray(student.ranks) ? student.ranks : [];
+  const entries = [];
+  for (let i = 0; i < all.length; i++) {
+    const subj = String(all[i] ?? "").trim();
+    if (!subj || !offeredLower.has(subj.toLowerCase())) continue;
+    const raw = Number(rawRanks[i]);
+    if (!Number.isFinite(raw)) continue;
+    entries.push({ subject: subj, originalRank: raw, idx: i });
+  }
+  entries.sort((a, b) => (a.originalRank !== b.originalRank ? a.originalRank - b.originalRank : a.idx - b.idx));
+  const shifted = entries.map((item, pos) => ({
+    rank: pos + 1,
+    subject: item.subject,
+    originalRank: item.originalRank,
+  }));
+  const blocks = Math.max(1, Number(nBlocks) || 3);
+  const reqCount = studentRequiredElectives(student, blocks);
+  const primaryCount = Math.min(shifted.length, reqCount);
+  const ext3 = student && Array.isArray(student.external_3rd) ? student.external_3rd.filter(Boolean) : [];
+  const ext4 = student && Array.isArray(student.external_4th) ? student.external_4th.filter(Boolean) : [];
+  const external = [
+    ...ext3.map((s) => `3rd: ${s}`),
+    ...ext4.map((s) => `4th: ${s}`),
+  ];
+  return {
+    primary: shifted.slice(0, primaryCount),
+    backups: shifted.slice(primaryCount),
+    external,
+    primaryCount,
+    totalOffered: shifted.length,
+  };
+}
+
+function isCohortRosterOnly(cohort) {
+  return Boolean(
+    cohort &&
+      (cohort.roster_only ||
+        cohort.has_choices === false ||
+        !Array.isArray(cohort.subjects) ||
+        cohort.subjects.length === 0)
+  );
+}
+
+function countRankedStudents(cohort) {
+  if (!cohort || isCohortRosterOnly(cohort)) return 0;
+  return (cohort.students || []).filter(
+    (st) => st && Array.isArray(st.ranks) && st.ranks.length >= 2
+  ).length;
 }
 
 function getStage1OfferedSubjects() {
@@ -282,12 +337,16 @@ function updateHeaderStatus() {
   } else {
     if (state.cohort) {
       const part = getActiveParticipants();
-      const offered = getStage1OfferedSubjects();
-      const subjLabel =
-        offered && offered.length < state.cohort.subjects.length
-          ? `${offered.length} offered`
-          : `${state.cohort.subjects.length} subjects`;
-      badge.textContent = `${part.activeAll.length} students, ${subjLabel}`;
+      if (isCohortRosterOnly(state.cohort)) {
+        badge.textContent = `${part.activeAll.length} students, roster only`;
+      } else {
+        const offered = getStage1OfferedSubjects();
+        const subjLabel =
+          offered && offered.length < state.cohort.subjects.length
+            ? `${offered.length} offered`
+            : `${state.cohort.subjects.length} subjects`;
+        badge.textContent = `${part.activeAll.length} students, ${subjLabel}`;
+      }
     } else {
       badge.textContent = "No cohort";
     }
@@ -397,7 +456,9 @@ function computeLiveDemand(studentsList, subjects) {
 // ---------------------------------------------------------------------------
 
 function applyCohort(cohortData) {
+  const rosterOnly = isCohortRosterOnly(cohortData);
   state.cohort = cohortData;
+  state.portal.roster = null;
   state.results = null;
   state.resultsStale = false;
   state.activeScenarioSlug = null;
@@ -417,12 +478,13 @@ function applyCohort(cohortData) {
   state.f4DraftOrder = [...(cohortData.subjects || [])];
   state.portal.lastSyncedLocalOfferedKey = null;
 
-  // Populate pre-marked excluded F3 repeaters and F4 priority repeaters from choices file
-  (cohortData.excluded_candidates || []).forEach((cand) => {
+  // Populate pre-marked excluded F3 repeaters and F4 priority repeaters from choices/roster file
+  const rawExcluded = cohortData.excluded_candidates || cohortData.excluded_students || [];
+  rawExcluded.forEach((cand) => {
     state.excludedMap[cand.id_str] = {
       id_str: cand.id_str,
-      class: cand.class || "",
-      num: cand.num || 0,
+      class: cand.class || cand.class_name || "",
+      num: cand.num ?? cand.class_no ?? 0,
       name: cand.name || "",
       chi_name: cand.chi_name || "",
       reason: cand.reason || "Marked Excluded",
@@ -439,24 +501,35 @@ function applyCohort(cohortData) {
   });
 
   const nBlocks = state.blockNames.length;
-  state.subjectsConfig = buildSuggestedSubjectsConfig(cohortData, nBlocks, Number($("defaultCapInput").value) || 32);
+  state.subjectsConfig = rosterOnly
+    ? []
+    : buildSuggestedSubjectsConfig(cohortData, nBlocks, Number($("defaultCapInput").value) || 32);
 
   // Update header badge & summary line
-  const clsSummary = Object.entries(cohortData.class_counts)
+  const classCounts = cohortData.class_counts || {};
+  const clsSummary = Object.entries(classCounts)
     .map(([cls, cnt]) => `${cls} ${cnt}`)
     .join(", ");
   updateHeaderStatus();
-  $("setupSummaryLine").textContent = `${cohortData.filename} — ${cohortData.total_students} students (${clsSummary})`;
+  $("setupSummaryLine").textContent = rosterOnly
+    ? `${cohortData.filename} — ${cohortData.total_students} roster only (${clsSummary})`
+    : `${cohortData.filename} — ${cohortData.total_students} students (${clsSummary})`;
   $("setupSummaryLine").hidden = false;
 
   // Render choices meta tags
-  const metaParts = [
-    `<span class="tag tag--accent">${escapeHtml(cohortData.filename)}</span>`,
-    `<span class="tag">${cohortData.total_students} students</span>`,
-    ...Object.entries(cohortData.class_counts).map(
-      ([c, n]) => `<span class="tag">${escapeHtml(c)} ${n}</span>`
-    ),
-  ];
+  const rankedCount = countRankedStudents(cohortData);
+  const metaParts = [`<span class="tag tag--accent">${escapeHtml(cohortData.filename)}</span>`];
+  if (rosterOnly) {
+    metaParts.push(`<span class="tag tag--backup">${cohortData.total_students} roster only</span>`);
+  } else if (rankedCount === cohortData.total_students) {
+    metaParts.push(`<span class="tag tag--success">${rankedCount} ranked</span>`);
+  } else {
+    metaParts.push(`<span class="tag">${cohortData.total_students} students</span>`);
+    metaParts.push(`<span class="tag tag--success">${rankedCount} ranked</span>`);
+  }
+  Object.entries(classCounts).forEach(([c, n]) => {
+    metaParts.push(`<span class="tag">${escapeHtml(c)} ${n}</span>`);
+  });
   if (cohortData.deduplicated_submissions > 0) {
     metaParts.push(`<span class="tag">${cohortData.deduplicated_submissions} duplicate${cohortData.deduplicated_submissions === 1 ? "" : "s"} merged</span>`);
   }
@@ -467,7 +540,7 @@ function applyCohort(cohortData) {
   const extSum = cohortData.external_summary || {};
   const reducedCnt = Number(extSum.reduced_load_students ?? cohortData.reduced_load_students ?? 0);
   const extraCnt = Number(extSum.extra_elective_students ?? cohortData.extra_elective_students ?? 0);
-  if (reducedCnt > 0 || extraCnt > 0) {
+  if (!rosterOnly && (reducedCnt > 0 || extraCnt > 0)) {
     const ext3Subjs = Object.keys(extSum.external_3rd_counts || {}).join("/");
     const tags = [];
     if (reducedCnt > 0) {
@@ -505,6 +578,18 @@ function applyCohort(cohortData) {
   $("btnToggleSetup").hidden = true;
   setSetupCollapsed(false);
 
+  const runBtn = $("btnRunOptimize");
+  if (runBtn) {
+    runBtn.disabled = rosterOnly;
+    runBtn.title = rosterOnly
+      ? "Upload ranked choices or pull submissions from Student portal before running"
+      : "";
+  }
+
+  const incCheck = $("portalIncludeChoicesCheck");
+  if (incCheck) incCheck.checked = false;
+
+  resetChoicesPreviewFilters();
   renderOrderMeta();
   renderBlockNameInputs();
   renderRepeatersUI();
@@ -514,18 +599,184 @@ function applyCohort(cohortData) {
     $("repeatersDisclosure").open = false;
   }
   renderSubjectsConfigTable();
+  renderChoicesPreview();
   updateScoringTargetLabels();
   updateCapacitySummary();
   refreshPortalBridgeUI();
-  scheduleLocalOfferedSubjectsSync({ immediate: true, force: true });
+  if (!rosterOnly) {
+    scheduleLocalOfferedSubjectsSync({ immediate: true, force: true });
+  }
+}
+
+function resetChoicesPreviewFilters() {
+  const disc = $("choicesPreviewDisclosure");
+  if (disc) disc.open = false;
+  const clsSel = $("choicesPreviewClassSelect");
+  if (clsSel) clsSel.value = "all";
+  const searchInp = $("choicesPreviewSearchInput");
+  if (searchInp) searchInp.value = "";
+  populateChoicesPreviewClasses();
+}
+
+function populateChoicesPreviewClasses() {
+  const sel = $("choicesPreviewClassSelect");
+  if (!sel) return;
+  const prev = sel.value || "all";
+  const classes = [];
+  const seen = new Set();
+  if (state.cohort && !isCohortRosterOnly(state.cohort)) {
+    const allStudents = [...state.f4Repeaters, ...(state.cohort.students || [])];
+    for (const st of allStudents) {
+      const c = String(st.class || st.class_name || "").trim();
+      if (c && !seen.has(c)) {
+        seen.add(c);
+        classes.push(c);
+      }
+    }
+  }
+  sel.innerHTML = [
+    `<option value="all">All classes</option>`,
+    ...classes.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`),
+  ].join("");
+  sel.value = prev === "all" || seen.has(prev) ? prev : "all";
+}
+
+function renderChoicesPreview() {
+  const disc = $("choicesPreviewDisclosure");
+  if (!disc) return;
+  if (!state.cohort || isCohortRosterOnly(state.cohort)) {
+    disc.hidden = true;
+    disc.open = false;
+    const body = $("choicesPreviewBody");
+    if (body) body.innerHTML = "";
+    return;
+  }
+
+  const allSubjects = state.cohort.subjects || [];
+  const offered = getStage1OfferedSubjects() || allSubjects;
+  const offSubjects = (state.subjectsConfig || [])
+    .filter((sc) => sc && Number(sc.max_classes) === 0)
+    .map((sc) => sc.subject);
+  const f4IdSet = new Set(state.f4Repeaters.map((r) => r.id_str));
+  const exclSet = new Set(
+    Object.values(state.excludedMap)
+      .filter((e) => e && e.excluded)
+      .map((e) => e.id_str)
+  );
+  const rows = [
+    ...state.f4Repeaters.map((st) => ({ st, isF4: true, isExcluded: exclSet.has(st.id_str) })),
+    ...(state.cohort.students || [])
+      .filter((st) => !f4IdSet.has(st.id_str))
+      .map((st) => ({ st, isF4: false, isExcluded: exclSet.has(st.id_str) })),
+  ];
+
+  const rankedTotal = rows.filter((r) => r.st && Array.isArray(r.st.ranks) && r.st.ranks.length >= 2).length;
+  if (rankedTotal === 0) {
+    disc.hidden = true;
+    disc.open = false;
+    return;
+  }
+
+  disc.hidden = false;
+  const countBadge = $("choicesPreviewCountBadge");
+  if (countBadge) countBadge.textContent = String(rows.length);
+  const offBadge = $("choicesPreviewOffBadge");
+  if (offBadge) {
+    if (offSubjects.length > 0) {
+      offBadge.textContent = offSubjects.length === 1 ? `${offSubjects[0]} off` : `${offSubjects.length} off`;
+      offBadge.hidden = false;
+    } else {
+      offBadge.textContent = "";
+      offBadge.hidden = true;
+    }
+  }
+
+  populateChoicesPreviewClasses();
+  const clsFilter = ($("choicesPreviewClassSelect") && $("choicesPreviewClassSelect").value) || "all";
+  const query = (($("choicesPreviewSearchInput") && $("choicesPreviewSearchInput").value) || "")
+    .trim()
+    .toLowerCase();
+
+  const filtered = rows.filter(({ st }) => {
+    const cls = String(st.class || st.class_name || "");
+    if (clsFilter !== "all" && cls !== clsFilter) return false;
+    if (!query) return true;
+    const hay = `${cls} #${st.num ?? st.class_no ?? ""} ${st.id_str || st.id || ""} ${st.name || ""} ${st.chi_name || ""}`.toLowerCase();
+    return hay.includes(query);
+  });
+
+  const filterCountEl = $("choicesPreviewFilterCount");
+  if (filterCountEl) {
+    filterCountEl.textContent =
+      filtered.length === rows.length ? `${rows.length} students` : `${filtered.length} of ${rows.length}`;
+  }
+
+  const tbody = $("choicesPreviewBody");
+  if (!tbody) return;
+  if (filtered.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted-cell">No matching students.</td></tr>`;
+    return;
+  }
+
+  const nBlocks = state.blockNames.length;
+  tbody.innerHTML = filtered
+    .map(({ st, isF4, isExcluded }) => {
+      const cls = st.class || st.class_name || "";
+      const num = st.num ?? st.class_no ?? "";
+      const sid = st.id_str || st.id || "";
+      const preview = computePreviewRowChoices(st, allSubjects, offered, nBlocks);
+      const primaryHtml =
+        preview.primary.length > 0
+          ? `<div class="choices-pill-list choices-pill-list--primary">${preview.primary
+              .map(
+                (item) =>
+                  `<span class="rank-pill rank-pill--top">${rankOrdinal(item.rank)} ${escapeHtml(item.subject)}</span>`
+              )
+              .join("")}</div>`
+          : `<span class="merit-note">—</span>`;
+      const backupsHtml =
+        preview.backups.length > 0
+          ? preview.backups
+              .map((item) => `${rankOrdinal(item.rank)} ${escapeHtml(item.subject)}`)
+              .join(", ")
+          : "—";
+      const extHtml =
+        preview.external.length > 0
+          ? `<div class="choices-pill-list">${preview.external
+              .map((lbl) => `<span class="rank-pill rank-pill--ext">${escapeHtml(lbl)}</span>`)
+              .join("")}</div>`
+          : `<span class="merit-note">—</span>`;
+      const chiPart = st.chi_name
+        ? ` <span class="choices-name-chi">${escapeHtml(st.chi_name)}</span>`
+        : "";
+      const roleTag = isExcluded
+        ? ` <span class="tag tag--off">Excluded</span>`
+        : isF4
+          ? ` <span class="tag tag--accent">F4</span>`
+          : "";
+      return `
+        <tr class="${isExcluded ? "is-row-excluded" : ""}">
+          <td>${escapeHtml(cls)}</td>
+          <td class="num">${escapeHtml(num)}</td>
+          <td class="num">${escapeHtml(sid)}</td>
+          <td>${escapeHtml(st.name || "")}${chiPart}${roleTag}</td>
+          <td>${primaryHtml}</td>
+          <td class="choices-backups-cell">${backupsHtml}</td>
+          <td>${extHtml}</td>
+        </tr>
+      `;
+    })
+    .join("");
 }
 
 function buildSuggestedSubjectsConfig(cohortData, nBlocks, defaultCap) {
+  const subjects = cohortData.subjects || [];
+  const demand = cohortData.demand || {};
   const topKey = `top_${nBlocks}`;
   const threshold = Math.max(2, Math.floor(defaultCap * 0.22));
-  const lowDem = cohortData.subjects
+  const lowDem = subjects
     .map((s) => {
-      const d = cohortData.demand[s] || {};
+      const d = demand[s] || {};
       return { s, v: d[topKey] !== undefined ? d[topKey] : (d.top_3 || 0) };
     })
     .filter((x) => x.v <= threshold)
@@ -533,8 +784,8 @@ function buildSuggestedSubjectsConfig(cohortData, nBlocks, defaultCap) {
     .slice(0, 2);
   const flexSet = new Set(lowDem.map((x) => x.s));
 
-  return cohortData.subjects.map((subj) => {
-    const d = cohortData.demand[subj] || {};
+  return subjects.map((subj) => {
+    const d = demand[subj] || {};
     const topDem = d[topKey] !== undefined ? d[topKey] : (d.top_3 || 0);
     let minC = 1;
     let maxC = 1;
@@ -1160,6 +1411,8 @@ function renderRepeatersUI() {
   renderF4RanksGrid();
   renderF4Table();
   renderOrderPriorityHint();
+  renderChoicesPreview();
+  renderPortalRosterControls();
 }
 
 function renderExcludedChecklist() {
@@ -1613,19 +1866,35 @@ async function handleChoicesUpload(file) {
   clearAlert();
   try {
     const b64 = await readFileAsBase64(file);
-    const data = await apiJson("/api/parse", {
-      method: "POST",
-      body: JSON.stringify({ filename: file.name, content_base64: b64 }),
-    });
-    applyCohort(data);
+    try {
+      const data = await apiJson("/api/parse", {
+        method: "POST",
+        body: JSON.stringify({ filename: file.name, content_base64: b64 }),
+      });
+      applyCohort(data);
+    } catch (parseErr) {
+      if (parseErr && parseErr.status === 400) {
+        try {
+          const rosterData = await apiJson("/api/portal/parse-roster", {
+            method: "POST",
+            body: JSON.stringify({ filename: file.name, content_base64: b64 }),
+          });
+          applyCohort(rosterData);
+          return;
+        } catch (_) {
+          // Fall through to report original choices parse error
+        }
+      }
+      throw parseErr;
+    }
   } catch (err) {
     showAlert("Could not parse student choices file", err.message);
   }
 }
 
 async function parseOrderFromSource(source, { resetFormulas = true } = {}) {
-  if (!state.cohort) {
-    showAlert("Load student choices first", "Upload a student choices file or load the sample cohort before applying an allocation order.");
+  if (!state.cohort || isCohortRosterOnly(state.cohort)) {
+    showAlert("Load ranked student choices first", "Upload a student choices file (with ranks) or load the sample cohort before applying an allocation order.");
     return;
   }
   clearAlert();
@@ -1725,6 +1994,7 @@ function handleBlockCountChange() {
   }
   renderBlockNameInputs();
   renderSubjectsConfigTable();
+  renderChoicesPreview();
   updateScoringTargetLabels();
   updateCapacitySummary();
   updateF4RankHighlights();
@@ -1736,6 +2006,10 @@ function renderSubjectsConfigTable() {
   $("thTopK").textContent = `Top-${k}`;
   const topKey = `top_${k}`;
   const tbody = $("subjectsConfigBody");
+  if (isCohortRosterOnly(state.cohort) || state.subjectsConfig.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="12" class="muted-cell">No ranked subjects loaded yet.</td></tr>`;
+    return;
+  }
   const part = getActiveParticipants();
   const liveDemand = computeLiveDemand(part.activeAll, state.cohort.subjects || []);
 
@@ -1835,6 +2109,7 @@ function renderSubjectsConfigTable() {
     }
     updateCapacitySummary();
     if (wasOff !== nowOff) {
+      renderChoicesPreview();
       renderF4RanksGrid();
       renderF4Table();
       updateStage1FormulaOffStates();
@@ -1865,9 +2140,21 @@ function renderSubjectsConfigTable() {
 
 function updateCapacitySummary() {
   if (!state.cohort) return;
-  const k = state.blockNames.length;
   const part = getActiveParticipants();
   const students = part.activeAll;
+  const runBtn = $("btnRunOptimize");
+  if (isCohortRosterOnly(state.cohort)) {
+    const tags = [
+      `<span class="tag">${students.length} students</span>`,
+      `<span class="tag tag--backup">Roster only</span>`,
+    ];
+    if (part.excludedIds.length > 0) tags.push(`<span class="tag">-${part.excludedIds.length} excluded</span>`);
+    $("capacityCheckMeta").innerHTML = tags.join("");
+    if (runBtn && !state.solving) runBtn.disabled = true;
+    return;
+  }
+  if (runBtn && !state.solving) runBtn.disabled = false;
+  const k = state.blockNames.length;
   let needed = 0;
   for (const st of students) {
     needed += studentRequiredElectives(st, k);
@@ -1949,7 +2236,7 @@ function setSetupCollapsed(collapsed) {
 // ---------------------------------------------------------------------------
 
 async function handleRunOptimize() {
-  if (!state.cohort || state.solving) return;
+  if (!state.cohort || isCohortRosterOnly(state.cohort) || state.solving) return;
   clearAlert();
   state.solving = true;
 
@@ -2012,7 +2299,7 @@ async function handleRunOptimize() {
     showAlert("Allocation failed", err.message);
   } finally {
     state.solving = false;
-    btn.disabled = false;
+    btn.disabled = Boolean(!state.cohort || isCohortRosterOnly(state.cohort));
     btn.textContent = "Run allocation";
     $("loadingState").hidden = true;
   }
@@ -4328,9 +4615,184 @@ function renderPortalStatus(data, statusTarget = state.portal.target) {
   }
 }
 
+function getActivePortalRosterSource() {
+  if (state.portal.roster) {
+    const r = state.portal.roster;
+    const allStudents = Array.isArray(r.students) ? r.students : [];
+    const activeStudents = allStudents.filter((st) => st && !st.excluded);
+    const excludedIds = allStudents
+      .filter((st) => st && st.excluded)
+      .map((st) => String(st.id_str ?? st.id ?? ""))
+      .filter(Boolean);
+    return {
+      filename: r.filename || "roster.csv",
+      students: allStudents,
+      activeStudents,
+      excludedIds,
+      totalCount: allStudents.length,
+      activeCount: activeStudents.length,
+      excludedCount: excludedIds.length,
+      hasChoices: false,
+      rosterOnly: true,
+      sourceKind: r.source_kind || "namelist",
+      allSubjects: [],
+    };
+  }
+  if (state.cohort) {
+    const part = getActiveParticipants();
+    const hasChoices =
+      !isCohortRosterOnly(state.cohort) && countRankedStudents(state.cohort) > 0;
+    return {
+      filename: state.cohort.filename || "choices.csv",
+      students: state.cohort.students || [],
+      activeStudents: part.activeAll,
+      excludedIds: part.excludedIds,
+      totalCount: (state.cohort.students || []).length + part.f4List.length,
+      activeCount: part.activeAll.length,
+      excludedCount: part.excludedIds.length,
+      hasChoices,
+      rosterOnly: !hasChoices,
+      sourceKind: state.cohort.source_kind || (hasChoices ? "choices" : "namelist"),
+      allSubjects: [...(state.cohort.subjects || [])],
+    };
+  }
+  return null;
+}
+
+function renderPortalRosterControls() {
+  const metaEl = $("portalRosterMeta");
+  const checkEl = $("portalIncludeChoicesCheck");
+  const source = getActivePortalRosterSource();
+  if (metaEl) {
+    if (!source) {
+      metaEl.innerHTML = `<span class="tag">No roster file</span>`;
+    } else if (source.hasChoices) {
+      const tags = [
+        `<span class="tag tag--accent">${escapeHtml(source.filename)}</span>`,
+        `<span class="tag tag--success">${source.activeCount} ranked</span>`,
+      ];
+      if (source.excludedCount > 0) {
+        tags.push(`<span class="tag">-${source.excludedCount} excluded</span>`);
+      }
+      metaEl.innerHTML = tags.join("");
+    } else {
+      const tags = [
+        `<span class="tag tag--accent">${escapeHtml(source.filename)}</span>`,
+        `<span class="tag tag--backup">${source.activeCount} roster only</span>`,
+      ];
+      if (source.sourceKind === "master_marksheet") {
+        tags.push(`<span class="tag">Marks stripped</span>`);
+      }
+      if (source.excludedCount > 0) {
+        tags.push(`<span class="tag">-${source.excludedCount} excluded</span>`);
+      }
+      metaEl.innerHTML = tags.join("");
+    }
+  }
+  if (checkEl) {
+    const canInclude = Boolean(source && source.hasChoices);
+    checkEl.disabled = !canInclude;
+    if (!canInclude) {
+      checkEl.checked = false;
+    }
+  }
+}
+
+async function handlePortalRosterUpload(file) {
+  clearAlert();
+  clearPortalFeedback();
+  try {
+    const b64 = await readFileAsBase64(file);
+    const data = await apiJson("/api/portal/parse-roster", {
+      method: "POST",
+      body: JSON.stringify({ filename: file.name, content_base64: b64 }),
+    });
+    if (data.has_choices) {
+      state.portal.roster = null;
+      applyCohort(data);
+      const exclNote =
+        data.excluded_candidates && data.excluded_candidates.length > 0
+          ? ` (${data.excluded_candidates.length} excluded)`
+          : "";
+      showPortalFeedback(
+        "Choices loaded",
+        `${data.active_students_count} ranked students ready${exclNote}.`
+      );
+    } else {
+      if (!state.cohort || isCohortRosterOnly(state.cohort)) {
+        applyCohort(data);
+      } else {
+        state.portal.roster = data;
+        renderPortalRosterControls();
+      }
+      const exclNote = data.excluded_count ? `, ${data.excluded_count} excluded` : "";
+      const marksNote = data.source_kind === "master_marksheet" ? " Marks stripped in memory." : "";
+      showPortalFeedback(
+        "Roster loaded",
+        `${data.active_students_count} students (roster only${exclNote}).${marksNote}`
+      );
+    }
+  } catch (err) {
+    showAlert("Could not parse roster file", err.message);
+  }
+}
+
+async function handlePortalClear() {
+  clearAlert();
+  clearPortalFeedback();
+  const reqTarget = state.portal.target;
+  const targetLabel = reqTarget === "firebase" ? "Live Firebase" : "Simulator";
+  const confirmed = window.confirm(
+    `Clear all students, submissions, results, and appeals from ${targetLabel}?\n\nActivity logs and admin emails are kept.`
+  );
+  if (!confirmed) return;
+
+  const btn = $("btnPortalClear");
+  const prevText = btn ? btn.textContent : "Clear portal";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Clearing…";
+  }
+  try {
+    const res = await portalApiPost("/api/portal/clear", {
+      clear_results: true,
+      close_stage: false,
+    });
+    if (res.status) {
+      renderPortalStatus(res.status, reqTarget);
+    } else {
+      await handlePortalRefreshStatus(true);
+    }
+    if (reqTarget === "simulator") {
+      broadcastPortalChange("cleared");
+    }
+    const del = res.deleted || {};
+    const parts = [
+      del.students ? `${del.students} students` : "",
+      del.submissions ? `${del.submissions} submissions` : "",
+      del.results ? `${del.results} results` : "",
+      del.appeals ? `${del.appeals} appeals` : "",
+    ].filter(Boolean);
+    showPortalFeedback(
+      "Portal cleared",
+      parts.length > 0
+        ? `Removed ${parts.join(", ")} from ${targetLabel}.`
+        : `${targetLabel} is already empty.`
+    );
+  } catch (err) {
+    showAlert("Could not clear portal", err.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
+  }
+}
+
 function refreshPortalBridgeUI() {
   syncPortalSubjectsField();
   updatePortalSubjectDriftBadge();
+  renderPortalRosterControls();
 
   const sel = $("portalScenarioSelect");
   const scenarios = (state.results && state.results.scenarios) || [];
@@ -4410,24 +4872,40 @@ async function handlePortalPushConfigOnly() {
 async function handlePortalPushRosterAndConfig() {
   clearAlert();
   clearPortalFeedback();
-  if (!state.cohort) {
-    showAlert("No cohort loaded", "Load a student cohort in Stage 1 (or click Load sample cohort) before pushing the roster.");
+  const source = getActivePortalRosterSource();
+  if (!source) {
+    showAlert("No roster loaded", "Upload a namelist or choices file before pushing the roster.");
     return;
   }
   const reqTarget = state.portal.target;
-  const part = getActiveParticipants();
   const settings = collectPortalSettingsFromForm();
   if (settings.offeredSubjects.length === 0) {
-    showAlert("No offered subjects", "Enable at least one subject (max classes > 0) in Stage 1 before pushing config.");
+    showAlert("No offered subjects", "Enable at least one subject (max classes > 0) or enter offered subjects before pushing.");
     return;
+  }
+  const includeCheck = $("portalIncludeChoicesCheck");
+  const includeChoices = Boolean(includeCheck && includeCheck.checked && source.hasChoices);
+  const btn = $("btnPortalPushRoster");
+  const prevText = btn ? btn.textContent : "Push roster & config";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Pushing…";
   }
   try {
     const res = await portalApiPost("/api/portal/push-roster", {
-      students: part.activeAll,
-      excluded_ids: part.excludedIds,
+      students: source.activeStudents,
+      excluded_ids: source.excludedIds,
       school_domain: $("portalDomainInput").value.trim() || "wahyan.edu.hk",
       config: settings,
       admin_emails: splitCsvList($("portalAdminsInput").value),
+      include_choices: includeChoices,
+      overwrite_choices: false,
+      ...(includeChoices
+        ? {
+            all_subjects: source.allSubjects,
+            offered_subjects: settings.offeredSubjects,
+          }
+        : {}),
     });
     const pushedOffered = [...settings.offeredSubjects];
     if (reqTarget === "firebase") {
@@ -4440,13 +4918,25 @@ async function handlePortalPushRosterAndConfig() {
         offeredSubjects: pushedOffered,
       });
     }
-    showPortalFeedback(
-      "Roster pushed",
-      `Sent ${res.pushed_count} students${res.skipped_excluded ? ` (${res.skipped_excluded} excluded skipped)` : ""}.`
-    );
+    const rosterNote = `${res.pushed_count} student${res.pushed_count === 1 ? "" : "s"}${res.skipped_excluded ? ` (${res.skipped_excluded} excluded skipped)` : ""}`;
+    if (includeChoices && res.choices_result) {
+      const cr = res.choices_result;
+      const skips = [];
+      if (cr.skipped_existing) skips.push(`${cr.skipped_existing} existing skipped`);
+      if (cr.skipped_invalid) skips.push(`${cr.skipped_invalid} invalid skipped`);
+      const choiceNote = `${cr.pushed_count} choice${cr.pushed_count === 1 ? "" : "s"}${skips.length ? ` (${skips.join(", ")})` : ""}`;
+      showPortalFeedback("Roster & choices pushed", `Sent ${rosterNote}; seeded ${choiceNote}.`);
+    } else {
+      showPortalFeedback("Roster pushed", `Sent ${rosterNote}.`);
+    }
     await handlePortalRefreshStatus(true);
   } catch (err) {
     showAlert("Could not push roster & config", err.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
   }
 }
 
@@ -4612,7 +5102,7 @@ async function handleSimSeedDemo(kind) {
   clearPortalFeedback();
   try {
     const body = { kind };
-    if (kind === "stage1" && state.cohort) {
+    if (kind === "stage1" && state.cohort && !isCohortRosterOnly(state.cohort)) {
       const offered = getStage1OfferedSubjects() || [];
       body.students = getActiveParticipants().activeAll;
       body.subjects = offered;
@@ -4675,6 +5165,13 @@ function init() {
   wireDropzone($("choicesDropzone"), $("choicesFileInput"), handleChoicesUpload);
   wireDropzone($("orderDropzone"), $("orderFileInput"), handleOrderUpload);
   wireDropzone($("f4Dropzone"), $("f4FileInput"), handleF4FileUpload);
+  wireDropzone($("portalRosterDropzone"), $("portalRosterFileInput"), handlePortalRosterUpload);
+
+  $("choicesPreviewClassSelect").addEventListener("change", renderChoicesPreview);
+  $("choicesPreviewSearchInput").addEventListener("input", renderChoicesPreview);
+  $("choicesPreviewDisclosure").addEventListener("toggle", () => {
+    if ($("choicesPreviewDisclosure").open) renderChoicesPreview();
+  });
 
   $("excludeSearchInput").addEventListener("input", renderExcludeStudentPicker);
   $("btnAddExcluded").addEventListener("click", handleAddExcludedStudent);
@@ -4717,10 +5214,11 @@ function init() {
     updateCapacitySummary();
   });
   $("btnResetSuggested").addEventListener("click", () => {
-    if (!state.cohort) return;
+    if (!state.cohort || isCohortRosterOnly(state.cohort)) return;
     const cap = Math.max(1, parseInt($("defaultCapInput").value, 10) || 32);
     state.subjectsConfig = buildSuggestedSubjectsConfig(state.cohort, state.blockNames.length, cap);
     renderSubjectsConfigTable();
+    renderChoicesPreview();
     renderF4RanksGrid();
     renderF4Table();
     updateStage1FormulaOffStates();
@@ -4879,6 +5377,7 @@ function init() {
   $("btnPortalRefreshStatus").addEventListener("click", () => handlePortalRefreshStatus(false));
   $("btnPortalPushConfigOnly").addEventListener("click", handlePortalPushConfigOnly);
   $("btnPortalPushRoster").addEventListener("click", handlePortalPushRosterAndConfig);
+  $("btnPortalClear").addEventListener("click", handlePortalClear);
   $("btnPortalCopyMissingEmails").addEventListener("click", async () => {
     const missing = (state.portal.status && state.portal.status.missing_students) || [];
     const emails = missing.map((m) => m.email).filter(Boolean).join(", ");

@@ -1396,6 +1396,437 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
     }
 
 
+_ROSTER_SUMMARY_LABELS = frozenset(
+    {
+        "average",
+        "avg",
+        "mean",
+        "median",
+        "sd",
+        "std",
+        "std dev",
+        "standard deviation",
+        "highest",
+        "lowest",
+        "max",
+        "min",
+        "maximum",
+        "minimum",
+        "total",
+        "grand total",
+        "sum",
+        "count",
+        "pass",
+        "pass %",
+        "pass rate",
+        "fail",
+        "fail %",
+        "summary",
+        "remark",
+        "remarks",
+        "full mark",
+        "full marks",
+        "weight",
+        "weighting",
+    }
+)
+_ROSTER_WEIGHT_TAG_RE = re.compile(r"\[\s*(?:\d+(?:\.\d+)?|f)\s*\]\s*$", re.IGNORECASE)
+_ROSTER_MARK_SUFFIX_RE = re.compile(
+    r"(?:^|\b)(?:rank|score|scores|mark|marks|grade|gpa|total|average|avg)\s*$",
+    re.IGNORECASE,
+)
+_ROSTER_REPEATER_HEADERS = frozenset(
+    {"repeater", "repeater status", "repeater_status", "f3 repeater", "s3 repeater"}
+)
+_ROSTER_REPEATER_YES = frozenset({"yes", "y", "true", "1", "r", "rep", "repeater"})
+_ROSTER_REPEATER_TOKENS = frozenset({"repeater", "repeat", "repeating", "retaining", "retained"})
+
+
+def _extract_roster_id_cols(header_row: list[Any]) -> dict[str, int]:
+    """Identify student identity columns from a single worksheet header row."""
+    id_cols: dict[str, int] = {}
+    for c_idx, raw_h in enumerate(header_row):
+        h_str = _clean_str(raw_h)
+        if not h_str:
+            continue
+        hn = _norm_header(h_str)
+        if hn in CLASS_HEADERS and "class" not in id_cols:
+            id_cols["class"] = c_idx
+        elif hn in NUM_HEADERS and "num" not in id_cols:
+            id_cols["num"] = c_idx
+        elif hn in ID_HEADERS and "id" not in id_cols:
+            id_cols["id"] = c_idx
+        elif hn in EMAIL_HEADERS and "email" not in id_cols:
+            id_cols["email"] = c_idx
+        elif hn in STATUS_HEADERS and "status" not in id_cols:
+            id_cols["status"] = c_idx
+        elif hn in PRIORITY_TIER_HEADERS and "priority_tier" not in id_cols:
+            id_cols["priority_tier"] = c_idx
+        elif hn in NAME_HEADERS and "name" not in id_cols:
+            id_cols["name"] = c_idx
+        elif hn in CHI_NAME_HEADERS and "chi_name" not in id_cols:
+            id_cols["chi_name"] = c_idx
+    return id_cols
+
+
+def _find_roster_header(grid: list[list[Any]]) -> tuple[int, dict[str, int]] | None:
+    """Locate the strongest identity header row within the top 20 rows of a sheet."""
+    best_idx = -1
+    best_cols: dict[str, int] = {}
+    best_score = (0, 0)
+    primary_keys = {"id", "email", "name", "chi_name"}
+    for r_idx, row in enumerate(grid[:20]):
+        if not row:
+            continue
+        cols = _extract_roster_id_cols(row)
+        if not cols:
+            continue
+        prim_cnt = sum(1 for k in primary_keys if k in cols)
+        has_cls_num = "class" in cols and "num" in cols
+        if prim_cnt == 0 and not has_cls_num:
+            continue
+        score = (len(cols), prim_cnt)
+        if score > best_score:
+            best_score = score
+            best_idx = r_idx
+            best_cols = cols
+    if best_idx == -1:
+        return None
+    return best_idx, best_cols
+
+
+def _grid_looks_like_marksheet(grid: list[list[Any]], header_idx: int, id_cols: dict[str, int]) -> bool:
+    """Return True if a sheet carries Master Marksheet or exam-score markers."""
+    header_row = grid[header_idx]
+    if _detect_master_marksheet_columns(header_row)["is_marksheet"]:
+        return True
+
+    id_col_indices = set(id_cols.values())
+    weight_tag_cols = 0
+    mark_suffix_cols = 0
+    overall_cols = 0
+    non_id_indices: list[int] = []
+
+    for c_idx, raw_h in enumerate(header_row):
+        if c_idx in id_col_indices:
+            continue
+        h_str = _clean_str(raw_h)
+        if not h_str:
+            continue
+        hn = _norm_header(h_str)
+        if hn in TIMESTAMP_HEADERS or hn in ELECTIVE_COUNT_HEADERS or hn in IGNORED_HEADERS:
+            continue
+        non_id_indices.append(c_idx)
+        if _ROSTER_WEIGHT_TAG_RE.search(h_str):
+            weight_tag_cols += 1
+        if hn in OVERALL_HEADERS:
+            overall_cols += 1
+        elif _ROSTER_MARK_SUFFIX_RE.search(hn):
+            mark_suffix_cols += 1
+
+    if weight_tag_cols >= 2 or mark_suffix_cols >= 2 or (overall_cols >= 1 and (weight_tag_cols >= 1 or mark_suffix_cols >= 1)):
+        return True
+
+    score_like_cols = 0
+    sample_rows = grid[header_idx + 1 : header_idx + 41]
+    for c_idx in non_id_indices:
+        has_score_val = False
+        for row in sample_rows:
+            if c_idx >= len(row):
+                continue
+            val = row[c_idx]
+            if val is None or _clean_str(val) == "":
+                continue
+            fv = parse_float_value(val)
+            if fv is not None and (abs(fv - round(fv)) > 1e-6 or fv > 30):
+                has_score_val = True
+                break
+        if has_score_val:
+            score_like_cols += 1
+    return score_like_cols >= 2 or (overall_cols >= 1 and score_like_cols >= 1)
+
+
+def _sheet_has_valid_choice_ranks(grid: list[list[Any]]) -> bool:
+    """Return True if a sheet has >= 2 subject preference rank columns with ranks in 1..M."""
+    try:
+        header_idx, id_cols, subj_cols, _ = _detect_columns(grid)
+    except ValueError:
+        return False
+    if len(subj_cols) < 2:
+        return False
+    if _grid_looks_like_marksheet(grid, header_idx, id_cols):
+        return False
+    header_row = grid[header_idx]
+    for c_idx, _ in subj_cols:
+        raw_h = _clean_str(header_row[c_idx]) if c_idx < len(header_row) else ""
+        hn = _norm_header(raw_h)
+        if _ROSTER_WEIGHT_TAG_RE.search(raw_h) or _ROSTER_MARK_SUFFIX_RE.search(hn):
+            return False
+
+    m = len(subj_cols)
+    total_vals = 0
+    in_range_vals = 0
+    for row in grid[header_idx + 1 :]:
+        if not row:
+            continue
+        for c_idx, _ in subj_cols:
+            if c_idx >= len(row):
+                continue
+            rv = parse_rank_value(row[c_idx])
+            if rv is not None:
+                total_vals += 1
+                if 1 <= rv <= m:
+                    in_range_vals += 1
+    return total_vals > 0 and (in_range_vals / total_vals) >= 0.5
+
+
+def parse_student_roster(data: bytes, filename: str) -> dict[str, Any]:
+    """Parse a student namelist, Master Marksheet (marks stripped), or ranked choice file.
+
+    Supports `.numbers`, `.xlsx`, `.csv`, and `.tsv`. When `>= 2` ranked subject
+    preference columns are present (and the file is not an exam marksheet), delegates
+    to `parse_student_choices` and returns `has_choices=True, roster_only=False`.
+    Otherwise extracts ONLY sanitized identity fields (`id_str`, `class_name`,
+    `class_no`, `name`, `chi_name`, `email`, plus auto-detected `excluded` flags)
+    with all exam marks/scores stripped in memory, returning
+    `has_choices=False, roster_only=True`.
+    """
+    sheets = read_spreadsheet_sheets(data, filename)
+    if not sheets:
+        raise ValueError("The uploaded file contains no readable worksheets.")
+
+    detected_marksheet = False
+    has_choice_sheet = False
+    for _, grid in sheets:
+        if not grid or all(all(c is None or _clean_str(c) == "" for c in row) for row in grid):
+            continue
+        hdr_found = _find_roster_header(grid)
+        if hdr_found is not None and _grid_looks_like_marksheet(grid, hdr_found[0], hdr_found[1]):
+            detected_marksheet = True
+        elif _sheet_has_valid_choice_ranks(grid):
+            has_choice_sheet = True
+
+    if has_choice_sheet and not detected_marksheet:
+        cohort = parse_student_choices(data, filename)
+        return {
+            **cohort,
+            "has_choices": True,
+            "roster_only": False,
+        }
+
+    # Parse strictly as sanitized identity roster (all marks/scores discarded in memory)
+    students: list[dict[str, Any]] = []
+    excluded_students: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    skipped_rows = 0
+    multi_sheet = len(sheets) > 1
+    seq_per_class: dict[str, int] = {}
+    seen_ids: set[str] = set()
+    usable_sheets = 0
+
+    for sheet_name, grid in sheets:
+        if not grid or all(all(c is None or _clean_str(c) == "" for c in row) for row in grid):
+            continue
+        hdr_found = _find_roster_header(grid)
+        if hdr_found is None:
+            if multi_sheet:
+                warnings.append(
+                    {
+                        "severity": "warning",
+                        "sheet": sheet_name,
+                        "row": 1,
+                        "message": f"Skipped sheet '{sheet_name}': no student identity columns found.",
+                    }
+                )
+            continue
+
+        usable_sheets += 1
+        header_idx, id_cols = hdr_found
+        header_row = grid[header_idx]
+        status_hdr_name = (
+            _clean_str(header_row[id_cols["status"]])
+            if "status" in id_cols and id_cols["status"] < len(header_row)
+            else ""
+        )
+        status_hdr_low = _norm_header(status_hdr_name)
+        tier_hdr_name = (
+            _clean_str(header_row[id_cols["priority_tier"]])
+            if "priority_tier" in id_cols and id_cols["priority_tier"] < len(header_row)
+            else ""
+        )
+
+        for r_idx in range(header_idx + 1, len(grid)):
+            row = grid[r_idx]
+            if not row or all(c is None or _clean_str(c) == "" for c in row):
+                continue
+
+            raw_cls = (
+                _clean_str(row[id_cols["class"]])
+                if "class" in id_cols and id_cols["class"] < len(row)
+                else ""
+            )
+            raw_num = row[id_cols["num"]] if "num" in id_cols and id_cols["num"] < len(row) else None
+            num_parsed = parse_rank_value(raw_num)
+
+            raw_email = (
+                _clean_str(row[id_cols["email"]])
+                if "email" in id_cols and id_cols["email"] < len(row)
+                else ""
+            )
+            email_val = raw_email.lower() if "@" in raw_email else ""
+            email_id = extract_email_student_id(email_val)
+
+            raw_id = row[id_cols["id"]] if "id" in id_cols and id_cols["id"] < len(row) else None
+            explicit_id = _clean_id(raw_id)
+            if explicit_id and "@" in explicit_id:
+                extracted = extract_email_student_id(explicit_id)
+                if not email_val:
+                    email_val = explicit_id.lower()
+                if extracted:
+                    explicit_id = extracted
+
+            name_val = (
+                _clean_str(row[id_cols["name"]])
+                if "name" in id_cols and id_cols["name"] < len(row)
+                else ""
+            )
+            chi_val = (
+                _clean_str(row[id_cols["chi_name"]])
+                if "chi_name" in id_cols and id_cols["chi_name"] < len(row)
+                else ""
+            )
+
+            # Skip blank identity rows or marksheet sub-header / summary footer rows
+            if not explicit_id and not email_val and not name_val and not chi_val:
+                skipped_rows += 1
+                continue
+            probe_candidates = [
+                re.sub(r"[:：]+$", "", candidate.strip().lower())
+                for candidate in (raw_cls, name_val, explicit_id, chi_val)
+                if candidate and candidate.strip()
+            ]
+            is_summary_label = any(
+                lbl in _ROSTER_SUMMARY_LABELS
+                or any(
+                    lbl.startswith(f"{pfx} ")
+                    for pfx in ("average", "total", "grand total", "full mark", "pass rate", "std dev")
+                )
+                for lbl in probe_candidates
+            )
+            if is_summary_label and not email_val and num_parsed is None and (
+                not explicit_id or explicit_id.lower() in _ROSTER_SUMMARY_LABELS
+            ):
+                skipped_rows += 1
+                continue
+
+            cls_val = raw_cls or (sheet_name if multi_sheet else "Cohort")
+            seq_per_class[cls_val] = seq_per_class.get(cls_val, 0) + 1
+            num_val = num_parsed if num_parsed is not None else seq_per_class[cls_val]
+
+            has_real_id = bool(explicit_id or email_id)
+            id_str = explicit_id or email_id or f"{cls_val}-{num_val:02d}"
+            if id_str in seen_ids:
+                if has_real_id:
+                    warnings.append(
+                        {
+                            "severity": "warning",
+                            "sheet": sheet_name,
+                            "row": r_idx + 1,
+                            "student": id_str,
+                            "message": f"Duplicate student ID '{id_str}'; kept first row.",
+                        }
+                    )
+                    skipped_rows += 1
+                    continue
+                id_str = f"{id_str}_{r_idx + 1}"
+            seen_ids.add(id_str)
+
+            if not name_val and not chi_val:
+                name_val = f"Student {id_str}"
+
+            raw_status = row[id_cols["status"]] if "status" in id_cols and id_cols["status"] < len(row) else None
+            raw_tier = row[id_cols["priority_tier"]] if "priority_tier" in id_cols and id_cols["priority_tier"] < len(row) else None
+            is_excluded, excl_reason, _, _ = _classify_student_status(
+                cls_val, status_hdr_name, raw_status, tier_hdr_name, raw_tier
+            )
+            if not is_excluded and not _is_f4_class_name(cls_val):
+                st_low = re.sub(r"\s+", " ", _clean_str(raw_status)).strip().lower()
+                if (status_hdr_low in _ROSTER_REPEATER_HEADERS and st_low in _ROSTER_REPEATER_YES) or (
+                    st_low in _ROSTER_REPEATER_TOKENS
+                ):
+                    is_excluded = True
+                    excl_reason = "F3 Repeater"
+
+            id_out: int | str = int(id_str) if id_str.isdigit() else id_str
+            student_obj: dict[str, Any] = {
+                "id": id_out,
+                "id_str": id_str,
+                "class": cls_val,
+                "class_name": cls_val,
+                "num": num_val,
+                "class_no": num_val,
+                "name": name_val,
+                "chi_name": chi_val,
+                "email": email_val,
+                "excluded": is_excluded,
+                "exclude_reason": excl_reason,
+            }
+            students.append(student_obj)
+            if is_excluded:
+                excluded_students.append(
+                    {
+                        "id": id_out,
+                        "id_str": id_str,
+                        "class": cls_val,
+                        "class_name": cls_val,
+                        "num": num_val,
+                        "class_no": num_val,
+                        "name": name_val,
+                        "chi_name": chi_val,
+                        "reason": excl_reason or "Marked Excluded",
+                    }
+                )
+
+    if usable_sheets == 0:
+        raise ValueError(
+            "Could not locate student identity columns (expected headers such as Class, #, ID, Name, or Email)."
+        )
+    if not students:
+        raise ValueError("No valid student rows were found in the uploaded roster file.")
+
+    class_counts: dict[str, int] = {}
+    class_order: list[str] = []
+    for st in students:
+        cls_val = st["class_name"]
+        if cls_val not in class_counts:
+            class_counts[cls_val] = 0
+            class_order.append(cls_val)
+        class_counts[cls_val] += 1
+
+    active_count = sum(1 for st in students if not st["excluded"])
+    return {
+        "filename": filename,
+        "has_choices": False,
+        "roster_only": True,
+        "source_kind": "master_marksheet" if detected_marksheet else "namelist",
+        "total_students": len(students),
+        "active_students_count": active_count,
+        "excluded_count": len(excluded_students),
+        "subjects": [],
+        "classes": class_order,
+        "class_counts": class_counts,
+        "students": students,
+        "excluded_students": excluded_students,
+        "validation": {
+            "valid": True,
+            "error_count": 0,
+            "warning_count": len(warnings),
+            "issues": warnings[:50],
+            "skipped_rows": skipped_rows,
+        },
+    }
+
+
 # ---------------------------------------------------------------------------
 # Per-Subject Student Allocation Order Parser (Formats A, B, C, & Master Marksheet)
 # ---------------------------------------------------------------------------

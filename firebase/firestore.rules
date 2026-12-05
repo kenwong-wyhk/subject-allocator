@@ -144,6 +144,7 @@ service cloud.firestore {
           'mathModule',
           'external3rd',
           'external4th',
+          'inSchoolBlocks',
           'submittedAt',
           'updatedAt',
           'clientNote'
@@ -151,6 +152,7 @@ service cloud.firestore {
         && d.keys().hasAll(['studentId', 'email', 'ranks', 'submittedAt'])
         && d.studentId is string
         && d.studentId == studentId
+        && d.studentId.size() > 0
         && d.studentId.size() <= 32
         && d.email is string
         && (
@@ -163,12 +165,54 @@ service cloud.firestore {
         && optionalShortString(d, 'external3rd', 120)
         && optionalShortString(d, 'external4th', 120)
         && optionalShortString(d, 'clientNote', 120)
+        && (!('inSchoolBlocks' in d)
+          || d.inSchoolBlocks == null
+          || (d.inSchoolBlocks is int && d.inSchoolBlocks >= 1 && d.inSchoolBlocks <= 20))
         && d.submittedAt is timestamp
         && (
           d.submittedAt == request.time
           || (resource != null && d.submittedAt == resource.data.submittedAt)
         )
         && (!('updatedAt' in d) || d.updatedAt == request.time);
+    }
+
+    function isValidTeacherSubmission(studentId) {
+      let d = request.resource.data;
+      let offered = publicConfig().offeredSubjects;
+      return publicConfigExists()
+        && offered is list
+        && offered.size() >= 1
+        && offered.size() <= 20
+        && d.keys().hasOnly([
+          'studentId',
+          'email',
+          'ranks',
+          'mathModule',
+          'external3rd',
+          'external4th',
+          'inSchoolBlocks',
+          'submittedAt',
+          'updatedAt',
+          'clientNote'
+        ])
+        && d.keys().hasAll(['studentId', 'email', 'ranks', 'submittedAt'])
+        && d.studentId is string
+        && d.studentId == studentId
+        && d.studentId.size() > 0
+        && d.studentId.size() <= 32
+        && d.email is string
+        && d.email.size() > 0
+        && d.email.size() <= 120
+        && isValidRankPermutation(d.ranks, offered.size())
+        && optionalShortString(d, 'mathModule', 120)
+        && optionalShortString(d, 'external3rd', 120)
+        && optionalShortString(d, 'external4th', 120)
+        && optionalShortString(d, 'clientNote', 120)
+        && (!('inSchoolBlocks' in d)
+          || d.inSchoolBlocks == null
+          || (d.inSchoolBlocks is int && d.inSchoolBlocks >= 1 && d.inSchoolBlocks <= 20))
+        && d.submittedAt is timestamp
+        && (!('updatedAt' in d) || d.updatedAt is timestamp);
     }
 
     function isOfferedAppealAdd(val, offered) {
@@ -324,9 +368,10 @@ service cloud.firestore {
     match /submissions/{studentId} {
       allow get: if isOwnStudent(studentId) || isTeacher();
       allow list: if isTeacher();
-      allow create, update: if isOwnStudent(studentId)
-        && stage1WindowOpen()
-        && isValidSubmission(studentId);
+      allow create, update: if (isOwnStudent(studentId)
+          && stage1WindowOpen()
+          && isValidSubmission(studentId))
+        || (isTeacher() && isValidTeacherSubmission(studentId));
       allow delete: if isTeacher();
     }
 
