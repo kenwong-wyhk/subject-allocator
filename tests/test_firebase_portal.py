@@ -807,7 +807,10 @@ class TestLocalStudentPortalAndTeacherApi(unittest.TestCase):
             status, body, hdrs = self._get(route)
             self.assertEqual(status, 200)
             self.assertIn(b"Elective Subject Portal", body)
-            self.assertIn(b"btnPrintChoiceSlip", body)
+            self.assertIn(b"s1ParentDiscussedCheck", body)
+            self.assertIn(b"s2ParentDiscussedCheck", body)
+            self.assertNotIn(b"btnPrintChoiceSlip", body)
+            self.assertNotIn(b"printSlip", body)
             self.assertEqual(hdrs.get("X-Frame-Options"), "DENY")
             self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
             self.assertIn("Referrer-Policy", hdrs)
@@ -822,6 +825,119 @@ class TestLocalStudentPortalAndTeacherApi(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertIn(expected_mime, hdrs.get("Content-Type", ""))
             self.assertGreater(len(body), 200)
+
+    def test_print_slip_removed_and_parent_discussed_consent(self) -> None:
+        html = (REPO_ROOT / "firebase" / "public" / "index.html").read_text(encoding="utf-8")
+        js = (REPO_ROOT / "firebase" / "public" / "js" / "student.js").read_text(encoding="utf-8")
+        css = (REPO_ROOT / "firebase" / "public" / "css" / "student.css").read_text(encoding="utf-8")
+
+        # 1. Print-slip UI, markup, handlers, and print CSS are completely removed
+        for tok in ("btnPrintChoiceSlip", "btnPrintResultSlip", "btnPrintReadonlySlip", 'id="printSlip"', "no-print"):
+            self.assertNotIn(tok, html)
+        for tok in ("window.print(", "triggerPrintSlip", "buildChoicePrintSlipMarkup", "buildResultPrintSlipHtml"):
+            self.assertNotIn(tok, js)
+        for tok in ("@media print", ".print-slip", ".slip-header", ".no-print"):
+            self.assertNotIn(tok, css)
+        # Ensure standalone Firebase Hosting portal has zero /static/ references
+        self.assertNotIn("/static/", html)
+
+        # 2. Required parent/guardian discussion checkboxes are present in HTML
+        self.assertIn('id="s1ParentDiscussedCheck"', html)
+        self.assertIn(
+            "I have discussed these subject choices with my parent or guardian, and we agree on this submission.",
+            html,
+        )
+        self.assertIn('id="s2ParentDiscussedCheck"', html)
+        self.assertIn(
+            "I have discussed this appeal with my parent or guardian, and we agree on this request.",
+            html,
+        )
+
+        # 3. Local simulator rejects explicit parentDiscussed: false (400) and persists parentDiscussed: true
+        _seed_local_portal_sample(self.store, include_results=True)
+        self._post_json("/api/student-portal/stage", {"stage": "stage1_open"})
+        _, picker_raw, _ = self._get("/api/student-portal/roster-picker")
+        picker = json.loads(picker_raw.decode("utf-8"))
+        st0 = picker["students"][0]
+        sid = st0["studentId"]
+        m = len(picker["config"]["offeredSubjects"])
+
+        for bad_val in (False, None, "true", 0):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self._post_json(
+                    "/api/student-portal/submit-stage1",
+                    {
+                        "student_id": sid,
+                        "email": st0["email"],
+                        "ranks": list(range(1, m + 1)),
+                        "parentDiscussed": bad_val,
+                    },
+                )
+            self.assertEqual(ctx.exception.code, 400)
+            ctx.exception.close()
+
+        status, ok_resp = self._post_json(
+            "/api/student-portal/submit-stage1",
+            {
+                "student_id": sid,
+                "email": st0["email"],
+                "ranks": list(range(1, m + 1)),
+                "parentDiscussed": True,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertIs(ok_resp["submission"]["parentDiscussed"], True)
+
+        # Stage 2 appeal rejects parentDiscussed: false (400) and persists parentDiscussed: true
+        self._post_json("/api/student-portal/stage", {"stage": "stage2_open"})
+        _, me_raw, _ = self._get(f"/api/student-portal/me?student_id={sid}")
+        me = json.loads(me_raw.decode("utf-8"))
+        held = [a["subject"] for a in me["result"]["round1Assignments"] if not a.get("isExternal")]
+        add_cand = next(s for s in me["config"]["offeredSubjects"] if s not in held)
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._post_json(
+                "/api/student-portal/submit-appeal",
+                {
+                    "student_id": sid,
+                    "email": st0["email"],
+                    "dropSubject": held[0],
+                    "addSubject": add_cand,
+                    "parentDiscussed": False,
+                },
+            )
+        self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
+
+        status_ap, ok_ap = self._post_json(
+            "/api/student-portal/submit-appeal",
+            {
+                "student_id": sid,
+                "email": st0["email"],
+                "dropSubject": held[0],
+                "addSubject": add_cand,
+                "parentDiscussed": True,
+            },
+        )
+        self.assertEqual(status_ap, 200)
+        self.assertIs(ok_ap["appeal"]["parentDiscussed"], True)
+
+        # 4. Firestore rules whitelist parentDiscussed, require true on student writes, keep optional on teacher seeding
+        rules = (REPO_ROOT / "firebase" / "firestore.rules").read_text(encoding="utf-8")
+        m_stu = re.search(r"function isValidSubmission\(studentId\)\s*\{(.*?)\n    \}", rules, re.DOTALL)
+        m_tch = re.search(r"function isValidTeacherSubmission\(studentId\)\s*\{(.*?)\n    \}", rules, re.DOTALL)
+        m_app = re.search(r"function isValidAppeal\(studentId\)\s*\{(.*?)\n    \}", rules, re.DOTALL)
+        self.assertIsNotNone(m_stu)
+        self.assertIsNotNone(m_tch)
+        self.assertIsNotNone(m_app)
+        assert m_stu is not None and m_tch is not None and m_app is not None
+        self.assertIn("'parentDiscussed'", m_stu.group(1))
+        self.assertIn("d.parentDiscussed == true", m_stu.group(1))
+        self.assertIn("'parentDiscussed'", m_tch.group(1))
+        self.assertNotIn("d.parentDiscussed == true", m_tch.group(1))
+        self.assertIn("(!('parentDiscussed' in d) || d.parentDiscussed is bool)", m_tch.group(1))
+        self.assertIn("'parentDiscussed'", m_app.group(1))
+        self.assertIn("d.parentDiscussed == true", m_app.group(1))
 
     def test_local_portal_config_save_and_load(self) -> None:
         status, saved = self._post_json(
@@ -1321,7 +1437,6 @@ import {{
   getPrimaryChoiceCount,
   describePrimaryHighlight,
   classifyRankRow,
-  buildChoicePrintSlipMarkup,
 }} from {json.dumps(student_js_uri)};
 
 // normalizeExternalChoice
@@ -1385,39 +1500,6 @@ const bothExt = describePrimaryHighlight("Music", {{}}, 10, "VA");
 assert.equal(bothExt.primaryCount, 2);
 assert.ok(bothExt.receiptLoadLabel.includes("Music (External 3rd)"));
 assert.ok(bothExt.receiptLoadLabel.includes("External 4th: VA"));
-
-// Printable Parent Sign-Off Slip markup checks
-const offered = ["Phy", "Chem", "Bio", "Econ", "BAFS", "Geog", "Hist", "C.Hist", "ICT", "VA"];
-const student = {{ studentId: "260003", class: "3A", num: 3, name: "Wong Wing Kit", chiName: "黃永傑", email: "s260003@wahyan.edu.hk" }};
-const slipExt3 = buildChoicePrintSlipMarkup({{
-  student,
-  config: {{ schoolYear: "2026-2027", offeredSubjects: offered }},
-  submission: {{ ranks: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], external3rd: "ERS", external4th: "", mathModule: "M1", submittedAt: "2026-12-05T02:00:00Z" }},
-}});
-assert.equal((slipExt3.match(/slip-row--primary/g) || []).length, 2);
-assert.equal((slipExt3.match(/slip-row--reserve/g) || []).length, 8);
-assert.ok(slipExt3.includes("<td>Top 2</td>"));
-assert.ok(!slipExt3.includes("<td>Top 3</td>"));
-assert.ok(slipExt3.includes("Top 2 + ERS (External 3rd)"));
-
-const slipExt4 = buildChoicePrintSlipMarkup({{
-  student,
-  config: {{ schoolYear: "2026-2027", offeredSubjects: offered }},
-  submission: {{ ranks: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], external3rd: "", external4th: "VA", mathModule: "M2", submittedAt: "2026-12-05T02:00:00Z" }},
-}});
-assert.equal((slipExt4.match(/slip-row--primary/g) || []).length, 3);
-assert.equal((slipExt4.match(/slip-row--reserve/g) || []).length, 7);
-assert.ok(slipExt4.includes("<td>Top 3</td>"));
-assert.ok(!slipExt4.includes("<td>Top 2</td>"));
-
-const slipDraft = buildChoicePrintSlipMarkup({{
-  student,
-  config: {{ schoolYear: "2026-2027", offeredSubjects: offered }},
-  submission: {{ external3rd: "Music", external4th: "", mathModule: "" }},
-  orderedSubjects: offered,
-}});
-assert.ok(slipDraft.includes("Not submitted yet"));
-assert.equal((slipDraft.match(/slip-row--primary/g) || []).length, 2);
 console.log("NODE_PRIMARY_HIGHLIGHT_OK");
 """
         proc = subprocess.run(
@@ -1459,7 +1541,7 @@ console.log("NODE_PRIMARY_HIGHLIGHT_OK");
         self.assertIn(".rank-row--primary", stu_css)
         self.assertIn(".rank-row--reserve", stu_css)
         self.assertIn(".rank-divider", stu_css)
-        self.assertIn(".slip-row--primary", stu_css)
+        self.assertNotIn(".slip-row--primary", stu_css)
         self.assertNotIn(".rank-row--top3", stu_css)
 
         app_js = (REPO_ROOT / "static" / "js" / "app.js").read_text(encoding="utf-8")
@@ -1722,7 +1804,6 @@ import {{
   getAppealAddOptions,
   describePrimaryHighlight,
   classifyRankRow,
-  buildChoicePrintSlipMarkup,
 }} from {json.dumps(student_js_uri)};
 import {{
   deriveOfferedSubjects,
@@ -1791,18 +1872,6 @@ assert.equal(top2Info.primaryCount, 2);
 assert.ok(top2Info.dividerLabel.includes("3rd to 9th"));
 assert.equal(classifyRankRow(2, top2Info.primaryCount).isPrimary, true);
 assert.equal(classifyRankRow(3, top2Info.primaryCount).isReserve, true);
-
-// Print slip strips VA from stale 10-subject submission and preserves Top-2 External 3rd tiers (2 primary + 7 reserve)
-const slip9 = buildChoicePrintSlipMarkup({{
-  student: {{ studentId: "260001", class: "3A", num: 1, name: "Test" }},
-  config: {{ schoolYear: "2026-2027", offeredSubjects: offered9 }},
-  submission: stalePosSub,
-  previousOffered: all10,
-}});
-assert.ok(!slip9.includes("<td>VA</td>"));
-assert.ok(!slip9.includes("<td>10th</td>"));
-assert.equal((slip9.match(/slip-row--primary/g) || []).length, 2);
-assert.equal((slip9.match(/slip-row--reserve/g) || []).length, 7);
 
 // 4. Stage 2 appeal Add dropdown excludes 0-class VA and student's held Round 1 subjects
 const appealFull = getAppealAddOptions(offered9, ["Phy", "Chem", "Bio"], false);

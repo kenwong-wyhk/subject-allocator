@@ -1,0 +1,38 @@
+[
+ {
+  "mode": "redesign",
+  "depth": "restyle",
+  "scope": "app",
+  "shape": "app screen",
+  "theme": "brand (Wah Yan College, Hong Kong)",
+  "axes": "light/roman-serif/cool-navy",
+  "hero": "none",
+  "nav": "WYHK navy masthead with crimson hairline",
+  "footer": "minimal school attribution line",
+  "imagery": "none",
+  "photos": [],
+  "entry": "static/css/app.css, firebase/public/css/student.css",
+  "fingerprint": "app-restyle-wyhk-navy-crimson",
+  "sections": [
+   "setup",
+   "results",
+   "appeals",
+   "portal",
+   "student-ranker",
+   "student-appeal"
+  ],
+  "signature": "block timetable ledger and touch-friendly preference ranker",
+  "waived": [],
+  "answered": [
+   "F4"
+  ],
+  "dropped": [
+   "btnPrintChoiceSlip",
+   "btnPrintReadonlySlip",
+   "btnPrintResultSlip",
+   "printSlip"
+  ],
+  "prompt": "Hallmark v2.0.0 --scope app --redesign restyle in WYHK navy, white and crimson red",
+  "date": "2026-12-05"
+ }
+]

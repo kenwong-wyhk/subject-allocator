@@ -574,8 +574,8 @@ function applyCohort(cohortData) {
     .join(", ");
   updateHeaderStatus();
   $("setupSummaryLine").textContent = rosterOnly
-    ? `${cohortData.filename} — ${cohortData.total_students} roster only (${clsSummary})`
-    : `${cohortData.filename} — ${cohortData.total_students} students (${clsSummary})`;
+    ? `${cohortData.filename}: ${cohortData.total_students} roster only (${clsSummary})`
+    : `${cohortData.filename}: ${cohortData.total_students} students (${clsSummary})`;
   $("setupSummaryLine").hidden = false;
 
   // Render choices meta tags
@@ -1497,7 +1497,7 @@ function renderExcludedChecklist() {
         <div class="excluded-item">
           <label>
             <input type="checkbox" data-excl-id="${escapeHtml(item.id_str)}" ${item.excluded ? "checked" : ""}>
-            <span><strong>${escapeHtml(item.class)} #${item.num}</strong> · ${escapeHtml(item.id_str)} · ${escapeHtml(item.name)} ${escapeHtml(item.chi_name || "")}</span>
+            <span><strong>${escapeHtml(item.class)} #${item.num}</strong> (${escapeHtml(item.id_str)}) ${escapeHtml(item.name)} ${escapeHtml(item.chi_name || "")}</span>
           </label>
           <span class="tag">${escapeHtml(item.reason || "Excluded")}</span>
         </div>
@@ -1539,7 +1539,7 @@ function renderExcludeStudentPicker() {
   sel.innerHTML = candidates
     .map(
       (st) =>
-        `<option value="${escapeHtml(st.id_str)}">${escapeHtml(`${st.class} #${st.num} · ${st.id_str} · ${st.name}${st.chi_name ? " " + st.chi_name : ""}`)}</option>`
+        `<option value="${escapeHtml(st.id_str)}">${escapeHtml(`${st.class} #${st.num} (${st.id_str}) ${st.name}${st.chi_name ? " " + st.chi_name : ""}`)}</option>`
     )
     .join("");
 }
@@ -2748,7 +2748,7 @@ function formatOptimalityNote(sc) {
   if ((sc.excluded_subjects || []).length) {
     parts.push(`off: ${sc.excluded_subjects.join(", ")}`);
   }
-  return parts.join(" — ");
+  return parts.join(", ");
 }
 
 function renderScenarioStrip() {
@@ -2909,7 +2909,7 @@ function renderActiveScenarioViews(sc) {
     <div class="kpi-item">
       <span class="kpi-item__label">+2+ tail</span>
       <span class="kpi-item__value">${ms.tail2Plus}</span>
-      <span class="kpi-item__detail">+2 ${ms.m2} · +3+ ${ms.m3p}</span>
+      <span class="kpi-item__detail">+2: ${ms.m2}, +3+: ${ms.m3p}</span>
     </div>
     <div class="kpi-item">
       <span class="kpi-item__label">Worst choice</span>
@@ -2919,7 +2919,7 @@ function renderActiveScenarioViews(sc) {
     <div class="kpi-item">
       <span class="kpi-item__label">Rank sum</span>
       <span class="kpi-item__value">${sc.total_rank_sum}</span>
-      <span class="kpi-item__detail">Mean ${sc.mean_rank} · Envy ${sc.justified_envy_count}</span>
+      <span class="kpi-item__detail">Mean ${sc.mean_rank}, envy ${sc.justified_envy_count}</span>
     </div>
   `;
 
@@ -2935,7 +2935,7 @@ function renderActiveScenarioViews(sc) {
       const totalCap = classes.reduce((a, c) => a + c.cap, 0);
       const extCount = Number(blkExtCounts[bn] || 0);
       const headSummary = sc.has_external_electives
-        ? `${totalEnrolled} in-school · ${extCount} external`
+        ? `${totalEnrolled} in-school, ${extCount} external`
         : `${classes.length} classes, ${totalEnrolled}/${totalCap} seats`;
 
       const rowsHtml = classes
@@ -3430,7 +3430,7 @@ function applyStage2Baseline(baseline, initialAppeals = null, { preserveFormulaO
   const cleanLabel = formatScoringLabel(baseline.scenario_label || baseline.filename, baseline.n_blocks);
 
   $("s2SetupSummaryLine").textContent =
-    `${cleanLabel} — ${baseline.total_students} students (${baseline.block_names.join(", ")})`;
+    `${cleanLabel}: ${baseline.total_students} students (${baseline.block_names.join(", ")})`;
   $("s2SetupSummaryLine").hidden = false;
 
   const metaTags = [
@@ -3667,7 +3667,7 @@ function renderS2StudentPicker(preferredId = null) {
       const chi = st.chi_name ? ` ${st.chi_name}` : "";
       const f4Tag = st.is_f4_repeater ? " [F4 Priority]" : "";
       const extTag = st.required_electives < b.n_blocks ? " [Ext 3rd]" : "";
-      return `<option value="${escapeHtml(st.id_str)}">${escapeHtml(`${st.class} #${st.num} · ${st.id_str} · ${st.name}${chi}${f4Tag}${extTag}`)}</option>`;
+      return `<option value="${escapeHtml(st.id_str)}">${escapeHtml(`${st.class} #${st.num} (${st.id_str}) ${st.name}${chi}${f4Tag}${extTag}`)}</option>`;
     })
     .join("");
 
@@ -3692,7 +3692,7 @@ function renderS2SelectedStudentDetails(preset = null) {
       }
       const rk = a.rank_ordinal ? ` (${a.rank_ordinal})` : "";
       const mr = b.merit_active && a.merit_rank !== null && a.merit_rank !== undefined
-        ? ` · ${formatOrderValue(a.merit_rank, a.merit_raw, b.merit_value_type)}`
+        ? `, ${formatOrderValue(a.merit_rank, a.merit_raw, b.merit_value_type)}`
         : "";
       return `<span class="tag tag--accent">${escapeHtml(a.block)}: ${escapeHtml(a.subject + rk + mr)}</span>`;
     })
@@ -3716,7 +3716,7 @@ function renderS2SelectedStudentDetails(preset = null) {
     dropOptions.push(`<option value="${DROP_NONE}">None (add 3rd in-school)</option>`);
   }
   $("s2DropSelect").innerHTML = dropOptions.join("");
-  $("s2Drop2Select").innerHTML = `<option value="">— None —</option>` + dropOptions.join("");
+  $("s2Drop2Select").innerHTML = `<option value="">None</option>` + dropOptions.join("");
 
   // Populate Add 1, Backup Add, and Add 2 (annotate with shifted rank & merit vs R1 cut-off)
   const availSubjs = b.subjects.filter((s) => !r1Set.has(s));
@@ -3734,7 +3734,7 @@ function renderS2SelectedStudentDetails(preset = null) {
       }
       hints.push(mStr);
     }
-    const suffix = hints.length ? ` (${hints.join(" · ")})` : "";
+    const suffix = hints.length ? ` (${hints.join(", ")})` : "";
     return `<option value="${escapeHtml(s)}">${escapeHtml(s + suffix)}</option>`;
   };
 
@@ -3743,8 +3743,8 @@ function renderS2SelectedStudentDetails(preset = null) {
     addOpts.push(`<option value="${ADD_EXTERNAL_3RD}">External 3rd (free block)</option>`);
   }
   $("s2AddSelect").innerHTML = addOpts.join("");
-  $("s2BackupSelect").innerHTML = `<option value="">— None —</option>` + addOpts.join("");
-  $("s2Add2Select").innerHTML = `<option value="">— None —</option>` + addOpts.join("");
+  $("s2BackupSelect").innerHTML = `<option value="">None</option>` + addOpts.join("");
+  $("s2Add2Select").innerHTML = `<option value="">None</option>` + addOpts.join("");
 
   if (preset) {
     if (preset.drop_subject) $("s2DropSelect").value = preset.drop_subject;
@@ -3873,22 +3873,22 @@ function renderS2QueueTable() {
   const forcedRej = appeals.filter((a) => a.override === "force_reject").length;
   const totalPairs = appeals.reduce((acc, a) => acc + (a.drop_subject_2 && a.add_subject_2 ? 2 : 1), 0);
   const forcedNote =
-    forcedAppr || forcedRej ? ` · ${forcedAppr} force approve, ${forcedRej} force reject` : "";
+    forcedAppr || forcedRej ? `, ${forcedAppr} force approve, ${forcedRej} force reject` : "";
   $("s2QueueMeta").textContent = `${totalPairs} appeal request${totalPairs === 1 ? "" : "s"} across ${distinctStu} student${distinctStu === 1 ? "" : "s"}${forcedNote}.`;
 
   tbody.innerHTML = appeals
     .map((ap, idx) => {
       const st = getS2StudentById(ap.student_id);
       const r1Text = st
-        ? st.round1_assignments.map((a) => `${a.block}: ${a.is_external ? "Free" : a.subject}`).join(" · ")
+        ? st.round1_assignments.map((a) => `${a.block}: ${a.is_external ? "Free" : a.subject}`).join(", ")
         : "";
-      const mainMove = `${formatAppealSubjectDisplay(ap.drop_subject)} → ${formatAppealSubjectDisplay(ap.add_subject)}`;
+      const mainMove = `${formatAppealSubjectDisplay(ap.drop_subject)} to ${formatAppealSubjectDisplay(ap.add_subject)}`;
       const bakHtml = ap.backup_add
         ? `<div class="merit-note">Backup: ${escapeHtml(formatAppealSubjectDisplay(ap.backup_add))}</div>`
         : "";
       const pair2Html =
         ap.drop_subject_2 && ap.add_subject_2
-          ? `<div class="merit-note">Pair 2: ${escapeHtml(formatAppealSubjectDisplay(ap.drop_subject_2))} → ${escapeHtml(formatAppealSubjectDisplay(ap.add_subject_2))}</div>`
+          ? `<div class="merit-note">Pair 2: ${escapeHtml(formatAppealSubjectDisplay(ap.drop_subject_2))} to ${escapeHtml(formatAppealSubjectDisplay(ap.add_subject_2))}</div>`
           : "";
 
       let meritCell = "—";
@@ -4104,8 +4104,8 @@ async function handleS2ImportAppealsSource(source) {
       box.classList.toggle("alert--info", val.error_count === 0);
       $("s2AppealValidationTitle").textContent =
         `Imported ${val.valid_count} valid appeal(s)` +
-        (val.error_count ? ` · ${val.error_count} invalid row(s) skipped` : "") +
-        (val.warning_count ? ` · ${val.warning_count} warning(s)` : "");
+        (val.error_count ? `, ${val.error_count} invalid row(s) skipped` : "") +
+        (val.warning_count ? `, ${val.warning_count} warning(s)` : "");
       const msgs = [
         ...(val.errors || []).slice(0, 6).map((e) => `Row ${e.row} (${e.student}): ${e.message}`),
         ...(val.warnings || []).slice(0, 4).map((w) => `Row ${w.row} (${w.student}): ${w.message}`),
@@ -4200,7 +4200,7 @@ function renderStage2Results() {
   const swapTxt = res.block_swap_mode === "allow_block_swaps" ? "Allow block swaps" : "Lock blocks";
   const prioTxt = res.appeal_priority_mode === "merit_priority" ? "Merit order" : "Most appeals";
   $("s2SolveNote").textContent =
-    `${swapTxt}, ${prioTxt} — ${res.solve_seconds}s (${sm.total_changed_students} student${sm.total_changed_students === 1 ? "" : "s"} updated)`;
+    `${swapTxt}, ${prioTxt}, ${res.solve_seconds}s (${sm.total_changed_students} student${sm.total_changed_students === 1 ? "" : "s"} updated)`;
 
   // 1. KPI Strip
   const topDelta = sm.topk_seats_delta;
@@ -4209,12 +4209,12 @@ function renderStage2Results() {
     <div class="kpi-item">
       <span class="kpi-item__label">Granted appeals</span>
       <span class="kpi-item__value">${sm.granted_appeals}/${sm.total_appeals}</span>
-      <span class="kpi-item__detail">${sm.granted_pct}% · ${sm.granted_primary} pri · ${sm.granted_backup} bak${sm.granted_forced ? ` · ${sm.granted_forced} forced` : ""}</span>
+      <span class="kpi-item__detail">${sm.granted_pct}%, ${sm.granted_primary} primary, ${sm.granted_backup} backup${sm.granted_forced ? `, ${sm.granted_forced} forced` : ""}</span>
     </div>
     <div class="kpi-item">
       <span class="kpi-item__label">Direct vs swap chains</span>
       <span class="kpi-item__value">${sm.direct_fills} / ${sm.swap_chains}</span>
-      <span class="kpi-item__detail">${sm.direct_fills} direct · ${sm.swap_chains} via swap chain</span>
+      <span class="kpi-item__detail">${sm.direct_fills} direct, ${sm.swap_chains} via swap chain</span>
     </div>
     <div class="kpi-item">
       <span class="kpi-item__label">Non-appealing kept</span>
@@ -4227,9 +4227,9 @@ function renderStage2Results() {
       <span class="kpi-item__detail">${sm.silent_block_shifts_slots} period slot${sm.silent_block_shifts_slots === 1 ? "" : "s"} moved</span>
     </div>
     <div class="kpi-item">
-      <span class="kpi-item__label">Top-${k} (R1 &rarr; Final)</span>
-      <span class="kpi-item__value">${sm.round1_topk_seats} &rarr; ${sm.final_topk_seats}</span>
-      <span class="kpi-item__detail">${topDeltaStr} seats (${sm.round1_topk_pct}% &rarr; ${sm.final_topk_pct}%)</span>
+      <span class="kpi-item__label">Top-${k} (R1 to Final)</span>
+      <span class="kpi-item__value">${sm.round1_topk_seats} to ${sm.final_topk_seats}</span>
+      <span class="kpi-item__detail">${topDeltaStr} seats (${sm.round1_topk_pct}% to ${sm.final_topk_pct}%)</span>
     </div>
     <div class="kpi-item">
       <span class="kpi-item__label">Appellant envy</span>
@@ -4291,23 +4291,28 @@ function renderS2AuditTable() {
 
   $("s2AuditBody").innerHTML = rows
     .map((item) => {
-      const reqMove = `${item.drop_display} → ${item.add_display}`;
+      const reqMove = `${item.drop_display} to ${item.add_display}`;
       const bakLine = item.backup_display ? `<div class="merit-note">Backup: ${escapeHtml(item.backup_display)}</div>` : "";
       const ovLine = item.override !== "auto" ? `<div class="merit-note">Override: ${escapeHtml(item.override)}</div>` : "";
 
       let meritHtml = "—";
       if (res.merit_active && item.add_merit_display) {
-        const cutPart = item.add_r1_cutoff_display ? ` / cut ${item.add_r1_cutoff_display}` : "";
+        const cutLine = item.add_r1_cutoff_display
+          ? `<span class="s2-merit-cut">cut ${escapeHtml(item.add_r1_cutoff_display)}</span>`
+          : "";
         const metBadge =
           item.met_r1_cutoff === true
             ? `<div class="tag tag--success">Met R1 cut-off</div>`
             : item.met_r1_cutoff === false
               ? `<div class="tag tag--error">Below R1 cut-off</div>`
               : "";
-        meritHtml = `<div>${escapeHtml(item.add_merit_display + cutPart)}</div>${metBadge}`;
+        meritHtml = `<div><span class="s2-merit-line">${escapeHtml(item.add_merit_display)}</span>${cutLine}</div>${metBadge}`;
       } else if (item.drop_pref_rank && item.add_pref_rank) {
-        meritHtml = `<span class="merit-note">${rankOrdinal(item.drop_pref_rank)} &rarr; ${rankOrdinal(item.add_pref_rank)}</span>`;
+        meritHtml = `<span class="merit-note">${rankOrdinal(item.drop_pref_rank)} to ${rankOrdinal(item.add_pref_rank)}</span>`;
       }
+      const r1Slots = String(item.round1_slots_str || "").replace(/\s*·\s*/g, ", ");
+      const finalSlots = String(item.final_slots_str || "").replace(/\s*·\s*/g, ", ");
+      const explanationText = String(item.explanation || "").replace(/\s*->\s*/g, " to ");
 
       return `
         <tr>
@@ -4315,7 +4320,7 @@ function renderS2AuditTable() {
             <div class="subj-name">${escapeHtml(item.class)} #${item.num} ${escapeHtml(item.name)}</div>
             <div class="merit-note">${escapeHtml(item.student_id)} ${escapeHtml(item.chi_name || "")}</div>
           </td>
-          <td class="s2-slots-mono">${escapeHtml(item.round1_slots_str)}</td>
+          <td class="s2-slots-mono">${escapeHtml(r1Slots)}</td>
           <td>
             <div class="subj-name">${escapeHtml(reqMove)}</div>
             ${bakLine}
@@ -4323,8 +4328,8 @@ function renderS2AuditTable() {
           </td>
           <td class="num">${meritHtml}</td>
           <td>${statusBadgeHtml(item)}</td>
-          <td class="s2-slots-mono">${escapeHtml(item.final_slots_str)}</td>
-          <td class="s2-reason-cell">${escapeHtml(item.explanation)}</td>
+          <td class="s2-slots-mono">${escapeHtml(finalSlots)}</td>
+          <td class="s2-reason-cell">${escapeHtml(explanationText)}</td>
         </tr>
       `;
     })
@@ -4353,6 +4358,10 @@ function renderS2ChangesTable() {
   $("s2ChangesBody").innerHTML = rows
     .map((ch) => {
       const badgeCls = ch.change_type === "appeal_subject_change" ? "tag--success" : "tag--swap";
+      const chgLabel = String(ch.subject_change_str || "").replace(/\s*->\s*/g, " to ");
+      const r1Slots = String(ch.round1_slots_str || "").replace(/\s*·\s*/g, ", ");
+      const finalSlots = String(ch.final_slots_str || "").replace(/\s*·\s*/g, ", ");
+      const reasonTxt = String(ch.reason || "").replace(/\s*->\s*/g, " to ");
       return `
         <tr>
           <td><span class="tag ${badgeCls}">${escapeHtml(ch.change_label)}</span></td>
@@ -4360,10 +4369,10 @@ function renderS2ChangesTable() {
             <div class="subj-name">${escapeHtml(ch.class)} #${ch.num} ${escapeHtml(ch.name)}</div>
             <div class="merit-note">${escapeHtml(ch.student_id)} ${escapeHtml(ch.chi_name || "")}</div>
           </td>
-          <td class="subj-name">${escapeHtml(ch.subject_change_str)}</td>
-          <td class="s2-slots-mono">${escapeHtml(ch.round1_slots_str)}</td>
-          <td class="s2-slots-mono">${escapeHtml(ch.final_slots_str)}</td>
-          <td class="s2-reason-cell">${escapeHtml(ch.reason)}</td>
+          <td class="subj-name">${escapeHtml(chgLabel)}</td>
+          <td class="s2-slots-mono">${escapeHtml(r1Slots)}</td>
+          <td class="s2-slots-mono">${escapeHtml(finalSlots)}</td>
+          <td class="s2-reason-cell">${escapeHtml(reasonTxt)}</td>
         </tr>
       `;
     })
@@ -4383,7 +4392,7 @@ function renderS2EnrollmentViews() {
       const totalCap = classes.reduce((a, c) => a + c.cap, 0);
       const extCnt = Number(blkExtCounts[bn] || 0);
       const headSummary = res.has_external_electives
-        ? `${totalEnr} in-school · ${extCnt} external`
+        ? `${totalEnr} in-school, ${extCnt} external`
         : `${classes.length} classes, ${totalEnr}/${totalCap} seats`;
 
       const rowsHtml = classes
@@ -4400,7 +4409,7 @@ function renderS2EnrollmentViews() {
             <div class="block-row">
               <div class="block-row__top">
                 <span class="block-row__subj">${escapeHtml(c.section_label)}</span>
-                <span class="block-row__size">${c.enrolled}/${c.cap}${deltaHtml} · ${vacTxt}</span>
+                <span class="block-row__size">${c.enrolled}/${c.cap}${deltaHtml}, ${vacTxt}</span>
               </div>
               <div class="cap-bar" aria-hidden="true">
                 <div class="cap-bar__fill" style="transform: scaleX(${ratio.toFixed(4)})"></div>
@@ -4650,8 +4659,8 @@ function updatePortalSubjectDriftBadge() {
     if (removed.length) parts.push(`Off: ${removed.join(", ")}`);
     if (added.length) parts.push(`Added: ${added.join(", ")}`);
     badge.title = parts.length
-      ? `${parts.join(" · ")} — click Update stage to publish`
-      : "Offered subject order differs from live Firebase — click Update stage to publish";
+      ? `${parts.join(", ")}. Click Update stage to publish.`
+      : "Offered subject order differs from live Firebase. Click Update stage to publish.";
   } else {
     badge.title = "";
   }
@@ -5033,7 +5042,7 @@ function renderPortalStatus(data, statusTarget = state.portal.target) {
           <td>
             <div class="portal-bar-cell">
               <div class="portal-bar" aria-hidden="true">
-                <div class="portal-bar__fill" style="width:${Math.max(0, Math.min(100, row.pct))}%"></div>
+                <div class="portal-bar__fill" style="transform: scaleX(${(Math.max(0, Math.min(100, row.pct)) / 100).toFixed(4)})"></div>
               </div>
               <span class="num">${row.pct}%</span>
             </div>
@@ -5044,6 +5053,11 @@ function renderPortalStatus(data, statusTarget = state.portal.target) {
   }
 
   const missing = data.missing_students || [];
+  const missingTag = $("portalMissingCountTag");
+  if (missingTag) {
+    missingTag.textContent = String(missing.length);
+    missingTag.hidden = missing.length === 0;
+  }
   $("btnPortalCopyMissingEmails").disabled = missing.length === 0;
   const missBody = $("portalMissingBody");
   if (missing.length === 0) {

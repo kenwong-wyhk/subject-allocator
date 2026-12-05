@@ -2,7 +2,15 @@ __pycache__/
 *.pyc
 .DS_Store
 .venv/
-.hallmark/
+.hallmark/before/
+.hallmark/after/
+.hallmark/shots/
+.hallmark/before.json
+.hallmark/before.txt
+.hallmark/after.txt
+.hallmark/compare.html
+.hallmark/.gitignore
+.hallmark/*.png
 allocation_output/
 portal_backups/
 .portal_config.json

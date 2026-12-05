@@ -5,24 +5,74 @@
   --text-display-s: 1.44rem; --text-display: 1.728rem; --text-section: 1.2rem; --text-title: 1rem; --text-lead: 1rem;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1); --ease-in: cubic-bezier(0.7, 0, 0.84, 0); --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
   --dur-micro: 120ms; --dur-short: 220ms; --dur-long: 420ms;
-  --color-error: oklch(52% 0.19 27); --color-success: oklch(50% 0.12 150);
-  --color-error-soft: oklch(94.5% 0.032 27); --color-success-soft: oklch(93.5% 0.042 155);
-  --color-surface: oklch(99.1% 0.007 88);
   --control-height: 36px; --banner-height: 58px;
-  --container: 1440px; --gutter: 64px; --gap-columns: 32px; --section-gap-s: 120px; --section-gap: 144px; --section-gap-l: 176px;
+  --container: 1440px; --gutter: 48px; --gap-columns: 32px; --section-gap-s: 120px; --section-gap: 144px; --section-gap-l: 176px;
   --z-base: 1; --z-raised: 10; --z-dropdown: 100; --z-sticky: 200; --z-sticky-nav: 300; --z-modal: 400; --z-toast: 500; --z-tooltip: 600;
-  --color-paper: oklch(97.6% 0.011 88); --color-paper-2: oklch(96.5% 0.02 160); --color-paper-3: oklch(93% 0.036 160);
-  --color-ink: oklch(21% 0.025 170); --color-ink-2: oklch(31% 0.02 170); --color-muted: oklch(49% 0.024 165);
-  --color-rule: oklch(86.5% 0.022 140);
-  --color-accent: oklch(50% 0.13 160); --color-accent-deep: oklch(42% 0.11 162); --color-accent-soft: oklch(88% 0.08 160); --color-accent-ink: oklch(99% 0.006 160);
-  --color-focus: oklch(45% 0.14 160);
-  --p-mon: oklch(85% 0.052 22); --p-tue: oklch(87.5% 0.058 64); --p-wed: oklch(91.5% 0.064 98); --p-thu: oklch(86.5% 0.075 160);
-  --p-fri: oklch(87% 0.048 210); --p-sat: oklch(84% 0.045 270); --p-sun: oklch(84% 0.048 322);
-  --light: oklch(99.4% 0.016 84); --glint: oklch(99.7% 0.005 88);
-  --font-display: "Schibsted Grotesk", ui-sans-serif, sans-serif; --font-body: "Instrument Sans", ui-sans-serif, sans-serif;
-  --font-outlier: "DM Mono", ui-monospace, monospace;
-  --radius-card: 14px; --radius-input: 10px; --radius-pill: 999px; --rule-hair: 1px;
-  --shadow-card: 0 1px 2px oklch(30% 0.03 165 / 0.08), 0 24px 48px -24px oklch(40% 0.08 165 / 0.35);
-  --shadow-lift: 0 1px 1px oklch(30% 0.03 165 / 0.10), 8px 18px 28px -14px oklch(36% 0.06 165 / 0.32), 18px 40px 60px -30px oklch(40% 0.08 165 / 0.30);
-  --tracking-display: -0.03em; --display-weight: 700;
+
+  /* WYHK crisp white & cool navy-tinted paper ladder */
+  --color-surface: oklch(99.2% 0.005 255);
+  --color-paper: oklch(98.2% 0.005 255);
+  --color-paper-2: oklch(94.2% 0.012 252);
+  --color-paper-3: oklch(90.6% 0.017 250);
+  --color-rule: oklch(83.8% 0.017 251);
+  --color-btn-border: oklch(71.5% 0.019 253);
+
+  /* WYHK slate ink hierarchy (#212934 / #4a4e57) */
+  --color-ink: oklch(26.5% 0.024 256);
+  --color-ink-2: oklch(40.0% 0.020 258);
+  --color-muted: oklch(48.5% 0.020 255);
+
+  /* Primary institutional anchor: WYHK Navy (#003064 / #072c5e) */
+  --color-field: oklch(31.4% 0.103 255);
+  --color-masthead-well: oklch(25.2% 0.085 256);
+  --color-masthead-rule: oklch(46.0% 0.058 252);
+  --color-masthead-hover: oklch(37.5% 0.102 254);
+  --color-accent: oklch(31.4% 0.103 255);
+  --color-accent-deep: oklch(25.2% 0.085 256);
+  --color-accent-soft: oklch(88.2% 0.028 242);
+  --color-accent-wash: oklch(94.6% 0.015 245);
+  --color-accent-ink: oklch(98.6% 0.005 253);
+  --color-accent-ink-2: oklch(90.8% 0.016 244);
+
+  /* Signature signal / seal: WYHK Crimson Red (#9d1111 / #690e0e) */
+  --color-seal: oklch(44.4% 0.171 28);
+  --color-seal-deep: oklch(33.7% 0.124 27);
+  --color-seal-soft: oklch(94.6% 0.024 26);
+  --color-seal-ink: oklch(98.6% 0.005 26);
+
+  /* Focus rings (instant, >= 8:1 contrast on light & dark surfaces) */
+  --color-focus: oklch(40.0% 0.130 255);
+  --color-focus-dark: oklch(93.5% 0.025 242);
+
+  /* Semantic status tokens */
+  --color-error: oklch(44.4% 0.171 28);
+  --color-error-deep: oklch(33.7% 0.124 27);
+  --color-error-soft: oklch(94.6% 0.024 26);
+  --color-success: oklch(41.5% 0.098 155);
+  --color-success-soft: oklch(93.6% 0.026 155);
+  --color-warn-soft: oklch(94.0% 0.032 82);
+  --color-swap-soft: oklch(91.8% 0.026 232);
+  --color-forced-soft: oklch(92.4% 0.024 275);
+
+  /* Subtle timetable block top-rule accents (cool collegiate slate/navy family; crimson reserved for alerts/errors) */
+  --block-rule-0: oklch(31.4% 0.103 255);
+  --block-rule-1: oklch(43.5% 0.072 232);
+  --block-rule-2: oklch(42.0% 0.056 266);
+  --block-rule-3: oklch(46.0% 0.062 208);
+  --block-rule-4: oklch(41.5% 0.088 162);
+
+  /* Typography: Spectral (display/masthead) + Source Sans 3 (body/tables) + ui-monospace (outlier) */
+  --font-display: "Spectral", "Georgia", ui-serif, serif;
+  --font-body: "Source Sans 3", "Source Sans Pro", ui-sans-serif, system-ui, sans-serif;
+  --font-outlier: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --tracking-display: -0.015em;
+  --display-weight: 700;
+
+  /* Crisp institutional geometry */
+  --radius-card: 6px;
+  --radius-input: 4px;
+  --radius-pill: 999px;
+  --rule-hair: 1px;
+  --rule-seal: 2px;
+  --shadow-card: none;
 }

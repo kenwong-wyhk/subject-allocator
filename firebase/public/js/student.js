@@ -570,6 +570,7 @@ function captureAppealFormDraft() {
     addSubject2: ($("appealAdd2Select") && $("appealAdd2Select").value) || "",
     note: ($("appealNoteInput") && $("appealNoteInput").value) || "",
     pair2Open: Boolean($("appealPair2Disclosure") && $("appealPair2Disclosure").open),
+    parentDiscussed: Boolean($("s2ParentDiscussedCheck") && $("s2ParentDiscussedCheck").checked),
   };
 }
 
@@ -592,6 +593,9 @@ function restoreAppealFormDraft(draft) {
   }
   if ($("appealPair2Disclosure") && draft.pair2Open) {
     $("appealPair2Disclosure").open = true;
+  }
+  if ($("s2ParentDiscussedCheck") && draft.parentDiscussed !== undefined) {
+    $("s2ParentDiscussedCheck").checked = Boolean(draft.parentDiscussed);
   }
 }
 
@@ -649,6 +653,7 @@ async function refreshPortalMetadataSilently(trigger = "focus") {
             mathModule: $("mathModuleSelect") ? $("mathModuleSelect").value : "",
             external3rd: getCurrentExternal3rd(),
             external4th: getCurrentExternal4th(),
+            parentDiscussed: Boolean($("s1ParentDiscussedCheck") && $("s1ParentDiscussedCheck").checked),
           }
         : null;
       const prevAppealDraft = prevStage === "stage2_open" ? captureAppealFormDraft() : null;
@@ -746,6 +751,7 @@ async function refreshPortalMetadataSilently(trigger = "focus") {
             mathModule: $("mathModuleSelect") ? $("mathModuleSelect").value : "",
             external3rd: getCurrentExternal3rd(),
             external4th: getCurrentExternal4th(),
+            parentDiscussed: Boolean($("s1ParentDiscussedCheck") && $("s1ParentDiscussedCheck").checked),
           }
         : null;
       const prevAppealDraft = prevStage === "stage2_open" ? captureAppealFormDraft() : null;
@@ -846,10 +852,12 @@ function updateDeadlineCountdown(deadlineVal) {
   const diffMs = d.getTime() - Date.now();
   if (diffMs <= 0) {
     box.classList.add("deadline-box--expired");
+    box.classList.remove("deadline-box--urgent");
     $("deadlineCountdown").textContent = "Closed";
     return;
   }
   box.classList.remove("deadline-box--expired");
+  box.classList.toggle("deadline-box--urgent", diffMs < 24 * 3600 * 1000);
   const totalSec = Math.floor(diffMs / 1000);
   const days = Math.floor(totalSec / 86400);
   const hrs = Math.floor((totalSec % 86400) / 3600);
@@ -900,8 +908,8 @@ function renderWorkspace(options = {}) {
     $("schoolYearSubtitle").hidden = true;
   }
   const summaryEl = $("identitySummary");
-  summaryEl.textContent = `${stu.class || ""} #${stu.num || ""} · ${stu.name || ""}`.trim();
-  summaryEl.title = [stu.chiName || "", stu.email || ""].filter(Boolean).join(" — ");
+  summaryEl.textContent = `${stu.class || ""} #${stu.num || ""}, ${stu.name || ""}`.replace(/^[\s#,]+|[\s,]+$/g, "");
+  summaryEl.title = [stu.chiName || "", stu.email || ""].filter(Boolean).join(", ");
   $("identityEmail").textContent = stu.email || "";
   $("identityEmail").hidden = true;
   $("identityBar").hidden = false;
@@ -1451,11 +1459,22 @@ function renderStage1Ranker({
       pillEl.className = stale ? "pill pill--warn" : "pill pill--success";
     }
     const metaEl = $("s1ReceiptMeta");
-    metaEl.textContent = [timeStr, savedTopList ? `${savedTopList}${extPart}` : ""].filter(Boolean).join(" — ");
+    metaEl.textContent = [timeStr, savedTopList ? `${savedTopList}${extPart}` : ""].filter(Boolean).join(": ");
     metaEl.title = `Saved ${formatDateTime(ts)} (ID: ${state.student.studentId})`;
     $("s1ReceiptBanner").hidden = false;
   } else {
     $("s1ReceiptBanner").hidden = true;
+  }
+
+  const s1ConsentCheck = $("s1ParentDiscussedCheck");
+  if (s1ConsentCheck) {
+    const nextParentDiscussed =
+      prevOptions && prevOptions.parentDiscussed !== undefined
+        ? Boolean(prevOptions.parentDiscussed)
+        : Boolean(state.submission && state.submission.parentDiscussed === true);
+    s1ConsentCheck.checked = nextParentDiscussed;
+    s1ConsentCheck.disabled = expired;
+    setConsentError("s1", "");
   }
 
   $("btnSubmitStage1").textContent = "Save choices";
@@ -1463,6 +1482,25 @@ function renderStage1Ranker({
   $("btnResetDefaultOrder").hidden = expired;
   $("btnSubmitStage1").hidden = expired;
   renderRankRows();
+}
+
+function setConsentError(stageKey, message) {
+  const box = $(`${stageKey}ConsentBox`);
+  const input = $(`${stageKey}ParentDiscussedCheck`);
+  const errEl = $(`${stageKey}ConsentError`);
+  const hasErr = Boolean(message);
+  if (box) box.classList.toggle("is-invalid", hasErr);
+  if (input) {
+    if (hasErr) {
+      input.setAttribute("aria-invalid", "true");
+    } else {
+      input.removeAttribute("aria-invalid");
+    }
+  }
+  if (errEl) {
+    errEl.textContent = message || "";
+    errEl.hidden = !hasErr;
+  }
 }
 
 function renderRankRows() {
@@ -1505,8 +1543,9 @@ function renderRankRows() {
   state.orderedSubjects.forEach((subj, idx) => {
     const rankNum = idx + 1;
     const rowState = classifyRankRow(rankNum, info.primaryCount);
+    const tierText = rankNum === 1 ? "1st choice" : info.tierLabel;
     const tierBadge = rowState.isPrimary
-      ? `<span class="rank-row__tier">${escapeHtml(info.tierLabel)}</span>`
+      ? `<span class="rank-row__tier">${escapeHtml(tierText)}</span>`
       : "";
     const arrowsHtml = expired
       ? ""
@@ -1651,9 +1690,9 @@ function renderRankRows() {
 
   const helperEl = $("s1SubmitHelper");
   if (expired) {
-    helperEl.textContent = "Deadline passed — read-only.";
+    helperEl.textContent = "Deadline passed. Read-only.";
   } else if (state.submission && isSubmissionStaleForOffered(state.submission, offered)) {
-    helperEl.textContent = "Subjects updated — save to confirm";
+    helperEl.textContent = "Subjects updated. Save to confirm.";
   } else if (state.submission) {
     const ts = state.submission.updatedAt || state.submission.submittedAt;
     helperEl.textContent = ts ? `Saved ${formatTimeShort(ts)}` : "Saved";
@@ -1675,6 +1714,16 @@ async function handleSubmitStage1() {
     showAlert("Duplicate external elective", `You cannot select ${ext3} as both your External 3rd and External 4th elective.`);
     return;
   }
+  const s1ConsentCheck = $("s1ParentDiscussedCheck");
+  if (!s1ConsentCheck || !s1ConsentCheck.checked) {
+    setConsentError(
+      "s1",
+      "Confirm that you have discussed your choices with your parent or guardian before submitting."
+    );
+    if (s1ConsentCheck) s1ConsentCheck.focus();
+    return;
+  }
+  setConsentError("s1", "");
   const mathModule = state.config.askMathModule === false ? "" : $("mathModuleSelect").value.trim();
 
   state.busy = true;
@@ -1695,6 +1744,7 @@ async function handleSubmitStage1() {
           mathModule,
           external3rd: ext3,
           external4th: ext4,
+          parentDiscussed: true,
         }),
       });
       state.submission = resp.submission;
@@ -1712,6 +1762,7 @@ async function handleSubmitStage1() {
         mathModule,
         external3rd: ext3,
         external4th: ext4,
+        parentDiscussed: true,
         submittedAt: isUpdate && state.submissionRawSubmittedAt ? state.submissionRawSubmittedAt : serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
@@ -1813,12 +1864,10 @@ function renderResultsPanel(stage) {
     $("finalSlotsWrap").hidden = true;
     $("round1SlotsWrap").hidden = true;
     $("resultPublishedAt").textContent = "";
-    $("btnPrintResultSlip").hidden = true;
     return;
   }
 
   $("resultMissingNote").hidden = true;
-  $("btnPrintResultSlip").hidden = false;
   $("resultPublishedAt").textContent = res.publishedAt ? `Published ${formatTimeShort(res.publishedAt)}` : "";
   $("resultPublishedAt").title = res.publishedAt ? `Published ${formatDateTime(res.publishedAt)}` : "";
 
@@ -1970,9 +2019,9 @@ function renderAppealPanel() {
     $("appealNoteInput").value = ap.note || "";
     $("appealPair2Disclosure").open = Boolean(ap.dropSubject2 && ap.addSubject2);
 
-    const pair1 = `${formatAppealToken(ap.dropSubject)} → ${formatAppealToken(ap.addSubject)}`;
+    const pair1 = `${formatAppealToken(ap.dropSubject)} to ${formatAppealToken(ap.addSubject)}`;
     const bak = ap.backupAdd ? ` (backup: ${ap.backupAdd})` : "";
-    const pair2 = ap.dropSubject2 && ap.addSubject2 ? `; ${ap.dropSubject2} → ${ap.addSubject2}` : "";
+    const pair2 = ap.dropSubject2 && ap.addSubject2 ? `; ${ap.dropSubject2} to ${ap.addSubject2}` : "";
     $("appealReceiptSummary").textContent = `${pair1}${bak}${pair2}`;
     const ts = ap.updatedAt || ap.submittedAt;
     $("appealReceiptMeta").textContent = ts ? `Saved ${formatTimeShort(ts)}` : "";
@@ -1992,6 +2041,12 @@ function renderAppealPanel() {
   updateAppealNoteCounter();
 
   const locked = expired || noResult;
+  const s2ConsentCheck = $("s2ParentDiscussedCheck");
+  if (s2ConsentCheck) {
+    s2ConsentCheck.checked = Boolean(ap && ap.parentDiscussed === true);
+    s2ConsentCheck.disabled = locked;
+    setConsentError("s2", "");
+  }
   [
     "appealDropSelect",
     "appealAddSelect",
@@ -2079,6 +2134,16 @@ async function handleSubmitAppeal(event) {
     showAlert("Reason too long", "Reason must be 300 characters or fewer.");
     return;
   }
+  const s2ConsentCheck = $("s2ParentDiscussedCheck");
+  if (!s2ConsentCheck || !s2ConsentCheck.checked) {
+    setConsentError(
+      "s2",
+      "Confirm that you have discussed this appeal with your parent or guardian before submitting."
+    );
+    if (s2ConsentCheck) s2ConsentCheck.focus();
+    return;
+  }
+  setConsentError("s2", "");
 
   state.busy = true;
   const btn = $("btnSubmitAppeal");
@@ -2099,6 +2164,7 @@ async function handleSubmitAppeal(event) {
           dropSubject2,
           addSubject2,
           note,
+          parentDiscussed: true,
         }),
       });
       state.appeal = resp.appeal;
@@ -2119,6 +2185,7 @@ async function handleSubmitAppeal(event) {
         dropSubject2,
         addSubject2,
         note,
+        parentDiscussed: true,
         submittedAt: isUpdate && state.appealRawSubmittedAt ? state.appealRawSubmittedAt : serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
@@ -2190,7 +2257,7 @@ async function handleWithdrawAppeal() {
 }
 
 // ---------------------------------------------------------------------------
-// Read-Only Stage 1 Receipt & Print Parent Slip
+// Read-Only Stage 1 Receipt
 // ---------------------------------------------------------------------------
 
 function renderReadonlyStage1Receipt(stage) {
@@ -2217,6 +2284,7 @@ function renderReadonlyStage1Receipt(stage) {
   if (sub.mathModule) tags.push(`<span class="pill">Math: ${escapeHtml(sub.mathModule)}</span>`);
   if (ext3) tags.push(`<span class="pill pill--accent">External 3rd: ${escapeHtml(ext3)}</span>`);
   if (ext4) tags.push(`<span class="pill">External 4th: ${escapeHtml(ext4)}</span>`);
+  if (sub.parentDiscussed === true) tags.push(`<span class="pill pill--success">Parent agreed</span>`);
   $("readonlyS1Meta").innerHTML = tags.join("");
 
   const ordered = decoded.map((subj, idx) => ({ subj, rank: idx + 1 }));
@@ -2228,194 +2296,6 @@ function renderReadonlyStage1Receipt(stage) {
     .join("");
   disc.open = stage === "closed";
   disc.hidden = false;
-}
-
-export function buildChoicePrintSlipMarkup({
-  student,
-  config,
-  submission,
-  orderedSubjects = null,
-  previousOffered = null,
-}) {
-  const stu = student || {};
-  const cfg = config || {};
-  const sub = submission || null;
-  const offered = normalizeOfferedSubjects(cfg.offeredSubjects);
-  const resolvedNames = resolveOrderedSubjects({
-    offeredSubjects: offered,
-    submission: sub,
-    draftOrder: orderedSubjects,
-    previousOffered,
-  });
-  const ordered = resolvedNames.map((subj, idx) => ({ subj, rank: idx + 1 }));
-
-  const ext3 = normalizeExternalChoice(sub ? sub.external3rd : "");
-  const ext4 = normalizeExternalChoice(sub ? sub.external4th : "");
-  const info = describePrimaryHighlight(ext3, cfg, ordered.length, ext4);
-
-  const ts =
-    sub && (sub.updatedAt || sub.submittedAt)
-      ? formatDateTime(sub.updatedAt || sub.submittedAt)
-      : "Not submitted yet";
-  const mathVal = sub ? sub.mathModule || "Not specified" : "Not specified";
-  const ext3Val = ext3
-    ? `${ext3} (${info.primaryCount} in-school + 1 free block)`
-    : "None";
-  const ext4Val = ext4 || "None";
-
-  const rowsHtml = ordered
-    .map((item) => {
-      const rowState = classifyRankRow(item.rank, info.primaryCount);
-      const note = rowState.isPrimary ? info.slipPrimaryNote : info.slipReserveNote;
-      return `
-      <tr class="slip-row--${rowState.tier}">
-        <td>${escapeHtml(rankOrdinal(item.rank))}</td>
-        <td>${escapeHtml(item.subj)}</td>
-        <td>${escapeHtml(note)}</td>
-      </tr>`;
-    })
-    .join("");
-
-  return `
-    <div class="slip-header">
-      <div>
-        <div class="slip-title">Elective Subject Choice Slip</div>
-        <div>${escapeHtml(cfg.schoolYear || "")} Parent / Guardian Sign-Off</div>
-      </div>
-      <div style="text-align:right;font-size:9pt;">
-        <div>ID: <strong>${escapeHtml(stu.studentId || "")}</strong></div>
-        <div>Saved: ${escapeHtml(ts)}</div>
-      </div>
-    </div>
-
-    <div class="slip-meta-grid">
-      <div><strong>Student:</strong> ${escapeHtml(stu.name || "")} ${stu.chiName ? `(${escapeHtml(stu.chiName)})` : ""}</div>
-      <div><strong>Class &amp; No.:</strong> ${escapeHtml(stu.class || "")} #${escapeHtml(stu.num || "")}</div>
-      <div><strong>Email:</strong> ${escapeHtml(stu.email || "")}</div>
-      <div><strong>Math module:</strong> ${escapeHtml(mathVal)}</div>
-      <div><strong>External 3rd:</strong> ${escapeHtml(ext3Val)}</div>
-      <div><strong>External 4th:</strong> ${escapeHtml(ext4Val)}</div>
-    </div>
-
-    <div class="slip-load-note">
-      <strong>Summary:</strong> ${escapeHtml(info.receiptLoadLabel)}
-    </div>
-
-    <table class="slip-table">
-      <thead>
-        <tr>
-          <th style="width:80px;">Rank</th>
-          <th>Subject</th>
-          <th style="width:120px;">Tier</th>
-        </tr>
-      </thead>
-      <tbody>${rowsHtml}</tbody>
-    </table>
-
-    <p style="font-size:9pt;">
-      I have reviewed the elective choices submitted above. Final placement depends on timetable blocks and class capacity.
-    </p>
-
-    <div class="slip-signatures">
-      <div>
-        <div class="slip-sig-line">Student signature &amp; date</div>
-      </div>
-      <div>
-        <div class="slip-sig-line">Parent / Guardian signature &amp; date</div>
-      </div>
-    </div>
-  `;
-}
-
-function buildChoicePrintSlipHtml() {
-  const effectiveSubmission = state.submission
-    ? state.submission
-    : {
-        external3rd: getCurrentExternal3rd(),
-        external4th: getCurrentExternal4th(),
-        mathModule: $("mathModuleSelect") ? $("mathModuleSelect").value : "",
-      };
-  const draft = state.student ? readLocalDraft(state.student.studentId) : null;
-  return buildChoicePrintSlipMarkup({
-    student: state.student,
-    config: state.config,
-    submission: effectiveSubmission,
-    orderedSubjects: state.orderedSubjects,
-    previousOffered: draft ? draft.offeredSubjects : state.lastOfferedSubjects,
-  });
-}
-
-function buildResultPrintSlipHtml() {
-  const stu = state.student || {};
-  const cfg = state.config || {};
-  const res = state.result || {};
-  const isFinal = cfg.stage === "final_published" && Array.isArray(res.finalAssignments);
-  const rows = (isFinal ? res.finalAssignments : res.round1Assignments) || [];
-
-  const rowsHtml = rows
-    .map(
-      (a) => `
-      <tr>
-        <td>${escapeHtml(a.block || "")}</td>
-        <td>${escapeHtml(a.subject || "")}</td>
-        <td>${a.isExternal ? "External / Free Study Block" : "In-School Elective"}</td>
-      </tr>`
-    )
-    .join("");
-
-  const appealRow = isFinal && res.appealStatus
-    ? `<p style="font-size:10pt;margin-bottom:12px;"><strong>Appeal Outcome:</strong> ${escapeHtml(res.appealStatus)} — ${escapeHtml(res.appealExplanation || "")}</p>`
-    : "";
-
-  return `
-    <div class="slip-header">
-      <div>
-        <div class="slip-title">${isFinal ? "Final" : "Round 1"} Elective Subject Allocation Slip</div>
-        <div>School Year ${escapeHtml(cfg.schoolYear || "")}</div>
-      </div>
-      <div style="text-align:right;font-size:9pt;">
-        <div>Student ID: <strong>${escapeHtml(stu.studentId || "")}</strong></div>
-        <div>Published: ${escapeHtml(formatDateTime(res.publishedAt))}</div>
-      </div>
-    </div>
-
-    <div class="slip-meta-grid">
-      <div><strong>Student Name:</strong> ${escapeHtml(stu.name || "")} ${stu.chiName ? `(${escapeHtml(stu.chiName)})` : ""}</div>
-      <div><strong>Class &amp; No.:</strong> ${escapeHtml(stu.class || "")} #${escapeHtml(stu.num || "")}</div>
-      <div><strong>School Email:</strong> ${escapeHtml(stu.email || "")}</div>
-      <div><strong>External Elective:</strong> ${escapeHtml(res.round1ExternalLabel || "None")}</div>
-    </div>
-
-    ${appealRow}
-
-    <table class="slip-table">
-      <thead>
-        <tr>
-          <th style="width:100px;">Block</th>
-          <th>Assigned Subject</th>
-          <th style="width:200px;">Type</th>
-        </tr>
-      </thead>
-      <tbody>${rowsHtml}</tbody>
-    </table>
-
-    <div class="slip-signatures">
-      <div>
-        <div class="slip-sig-line">Student Signature &amp; Date</div>
-      </div>
-      <div>
-        <div class="slip-sig-line">Parent / Guardian Signature &amp; Date</div>
-      </div>
-    </div>
-  `;
-}
-
-function triggerPrintSlip(kind) {
-  const slip = $("printSlip");
-  slip.innerHTML = kind === "result" ? buildResultPrintSlipHtml() : buildChoicePrintSlipHtml();
-  slip.setAttribute("aria-hidden", "false");
-  window.print();
-  slip.setAttribute("aria-hidden", "true");
 }
 
 // ---------------------------------------------------------------------------
@@ -2542,10 +2422,14 @@ function wireEvents() {
     renderRankRows();
   });
   $("btnSubmitStage1").addEventListener("click", handleSubmitStage1);
+  $("s1ParentDiscussedCheck").addEventListener("change", () => {
+    state.stage1OptionsDirty = true;
+    setConsentError("s1", "");
+  });
 
-  $("btnPrintChoiceSlip").addEventListener("click", () => triggerPrintSlip("choice"));
-  $("btnPrintReadonlySlip").addEventListener("click", () => triggerPrintSlip("choice"));
-  $("btnPrintResultSlip").addEventListener("click", () => triggerPrintSlip("result"));
+  $("s2ParentDiscussedCheck").addEventListener("change", () => {
+    setConsentError("s2", "");
+  });
 
   $("appealNoteInput").addEventListener("input", updateAppealNoteCounter);
   $("appealForm").addEventListener("submit", handleSubmitAppeal);

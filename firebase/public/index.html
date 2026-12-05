@@ -3,16 +3,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Elective Subject Portal</title>
-  <meta name="description" content="Student elective subject selection, timetable results, and drop/add appeals.">
+  <title>Elective Subject Portal | Wah Yan College, Hong Kong</title>
+  <meta name="description" content="Wah Yan College, Hong Kong Form 3 elective subject selection, timetable results, and drop/add appeals.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Instrument+Sans:wght@400;500;600&family=Schibsted+Grotesk:wght@700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600&family=Spectral:wght@600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="css/student.css">
 </head>
 <body>
-  <!-- Local Preview Bar (localhost /student only, never printed) -->
-  <div id="simBar" class="sim-bar no-print" hidden>
+  <!-- Local Preview Bar (localhost /student only) -->
+  <div id="simBar" class="sim-bar" hidden>
     <div class="portal-container sim-bar__inner">
       <span class="sim-bar__tag">Preview</span>
       <select id="simStageSelect" class="select select--compact" aria-label="Preview stage">
@@ -27,18 +27,11 @@
     </div>
   </div>
 
-  <!-- Header & Identity Bar -->
-  <header class="portal-header no-print">
+  <!-- Institutional WYHK Navy Masthead & Identity Bar -->
+  <header class="portal-header">
     <div class="portal-container portal-header__inner">
       <div class="brand">
-        <span class="brand__mark" aria-hidden="true">
-          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="3" y="3" width="6" height="6" rx="1.5"></rect>
-            <rect x="11" y="3" width="6" height="6" rx="1.5"></rect>
-            <rect x="3" y="11" width="6" height="6" rx="1.5"></rect>
-            <rect x="11" y="11" width="6" height="6" rx="1.5"></rect>
-          </svg>
-        </span>
+        <span class="brand__school">Wah Yan College, Hong Kong</span>
         <div class="brand__copy">
           <span class="brand__title">Elective Subject Portal</span>
           <span id="schoolYearSubtitle" class="brand__sub" hidden></span>
@@ -57,7 +50,7 @@
 
   <main class="portal-container portal-main">
     <!-- Error / Notice Banner -->
-    <div id="portalAlert" class="alert no-print" role="alert" hidden>
+    <div id="portalAlert" class="alert" role="alert" hidden>
       <div class="alert__body">
         <strong id="portalAlertTitle" class="alert__title">Notice</strong>
         <p id="portalAlertMessage"></p>
@@ -66,7 +59,7 @@
     </div>
 
     <!-- Setup Missing Notice (Firebase Hosting without firebase-config.js) -->
-    <section id="configMissingView" class="auth-panel no-print" aria-labelledby="configMissingHeading" hidden>
+    <section id="configMissingView" class="auth-panel" aria-labelledby="configMissingHeading" hidden>
       <h1 id="configMissingHeading">Portal not configured</h1>
       <p class="lead">
         Missing <code>firebase-config.js</code>. Save your Firebase settings in the Teacher app before deploying.
@@ -74,13 +67,13 @@
     </section>
 
     <!-- Loading View -->
-    <section id="loadingView" class="loading-panel no-print" aria-live="polite">
+    <section id="loadingView" class="loading-panel" aria-live="polite">
       <span class="spinner" aria-hidden="true"></span>
       <span id="loadingViewText">Loading…</span>
     </section>
 
     <!-- Sign-In View -->
-    <section id="signInView" class="auth-panel no-print" aria-labelledby="signInHeading" hidden>
+    <section id="signInView" class="auth-panel" aria-labelledby="signInHeading" hidden>
       <h1 id="signInHeading">Sign in</h1>
       <p id="signInLead" class="lead">
         Use your <code>@wahyan.edu.hk</code> Google account.
@@ -109,7 +102,7 @@
     </section>
 
     <!-- Local Preview Empty Roster View -->
-    <section id="simEmptyView" class="auth-panel no-print" aria-labelledby="simEmptyHeading" hidden>
+    <section id="simEmptyView" class="auth-panel" aria-labelledby="simEmptyHeading" hidden>
       <h1 id="simEmptyHeading">No students in Simulator</h1>
       <p class="lead">Push a roster or seed demo data in the Teacher portal.</p>
       <div class="auth-panel__actions">
@@ -118,7 +111,7 @@
     </section>
 
     <!-- Student ID Fallback View (for non-standard email aliases) -->
-    <section id="idLookupView" class="auth-panel no-print" aria-labelledby="idLookupHeading" hidden>
+    <section id="idLookupView" class="auth-panel" aria-labelledby="idLookupHeading" hidden>
       <h1 id="idLookupHeading">Student ID</h1>
       <p class="lead">
         Signed in as <strong id="idLookupEmail"></strong>.
@@ -135,7 +128,7 @@
     <!-- Authenticated Student Workspace -->
     <div id="studentWorkspace" class="portal-stack" hidden>
       <!-- Compact Stage Header & Deadline -->
-      <section class="stage-bar no-print" aria-labelledby="stageBannerTitle">
+      <section class="stage-bar" aria-labelledby="stageBannerTitle">
         <div class="stage-bar__main">
           <div class="stage-bar__row">
             <h1 id="stageBannerTitle" class="stage-bar__heading">Subject choices</h1>
@@ -151,13 +144,13 @@
       </section>
 
       <!-- Closed Portal Panel -->
-      <section id="closedPanel" class="panel panel--compact no-print" aria-labelledby="closedHeading" hidden>
+      <section id="closedPanel" class="panel panel--compact" aria-labelledby="closedHeading" hidden>
         <h2 id="closedHeading" class="visually-hidden">Portal closed</h2>
         <p class="panel__sub">Check back when the next window opens.</p>
       </section>
 
       <!-- STAGE 1: Interactive Preference Ranker -->
-      <section id="stage1Panel" class="panel no-print" aria-labelledby="stage1Heading" hidden>
+      <section id="stage1Panel" class="panel" aria-labelledby="stage1Heading" hidden>
         <h2 id="stage1Heading" class="visually-hidden">Rank elective subjects</h2>
 
         <!-- Saved Receipt Strip (shown once student has saved) -->
@@ -166,7 +159,6 @@
             <span id="s1ReceiptPill" class="pill pill--success">Saved</span>
             <span id="s1ReceiptMeta" class="receipt-strip__meta"></span>
           </div>
-          <button id="btnPrintChoiceSlip" type="button" class="btn btn--sm">Print parent slip</button>
         </div>
 
         <!-- Dynamic Primary / Backup Tier Bar -->
@@ -210,6 +202,15 @@
           </div>
         </div>
 
+        <!-- Required Parent / Guardian Discussion & Agreement Confirmation -->
+        <div id="s1ConsentBox" class="consent-box">
+          <label class="consent-box__label" for="s1ParentDiscussedCheck">
+            <input id="s1ParentDiscussedCheck" class="consent-box__input" name="parent_discussed_s1" type="checkbox" aria-required="true" aria-describedby="s1ConsentError">
+            <span>I have discussed these subject choices with my parent or guardian, and we agree on this submission.</span>
+          </label>
+          <p id="s1ConsentError" class="consent-box__error" role="alert" aria-live="assertive" hidden></p>
+        </div>
+
         <div id="s1Footer" class="panel__footer">
           <span id="s1SubmitHelper" class="field__helper" aria-live="polite"></span>
           <div class="panel__footer-actions">
@@ -220,13 +221,12 @@
       </section>
 
       <!-- RESULTS: Round 1 & Final Timetable -->
-      <section id="resultsPanel" class="panel no-print" aria-labelledby="resultsHeading" hidden>
+      <section id="resultsPanel" class="panel" aria-labelledby="resultsHeading" hidden>
         <div class="panel__head">
           <div class="panel__head-title">
             <h2 id="resultsHeading">Round 1 timetable</h2>
             <span id="resultPublishedAt" class="mono-meta"></span>
           </div>
-          <button id="btnPrintResultSlip" type="button" class="btn btn--sm">Print slip</button>
         </div>
 
         <div id="resultMissingNote" class="notice-box" hidden>
@@ -256,7 +256,7 @@
       </section>
 
       <!-- STAGE 2: Drop / Add Appeal Form -->
-      <section id="appealPanel" class="panel no-print" aria-labelledby="appealHeading" hidden>
+      <section id="appealPanel" class="panel" aria-labelledby="appealHeading" hidden>
         <div class="panel__head">
           <h2 id="appealHeading">Request a change</h2>
           <span id="appealStatusBadge" class="pill" hidden></span>
@@ -326,6 +326,15 @@
             <textarea id="appealNoteInput" class="textarea" maxlength="300" rows="2" placeholder="Short note"></textarea>
           </div>
 
+          <!-- Required Parent / Guardian Discussion & Agreement Confirmation -->
+          <div id="s2ConsentBox" class="consent-box">
+            <label class="consent-box__label" for="s2ParentDiscussedCheck">
+              <input id="s2ParentDiscussedCheck" class="consent-box__input" name="parent_discussed_s2" type="checkbox" aria-required="true" aria-describedby="s2ConsentError">
+              <span>I have discussed this appeal with my parent or guardian, and we agree on this request.</span>
+            </label>
+            <p id="s2ConsentError" class="consent-box__error" role="alert" aria-live="assertive" hidden></p>
+          </div>
+
           <div class="panel__footer">
             <span id="appealValidationHint" class="field__helper"></span>
             <div class="panel__footer-actions">
@@ -336,25 +345,23 @@
       </section>
 
       <!-- Read-Only Stage 1 Choices (shown in later stages or when closed if submitted) -->
-      <details id="readonlyS1Disclosure" class="disclosure no-print" hidden>
+      <details id="readonlyS1Disclosure" class="disclosure" hidden>
         <summary>My Stage 1 choices</summary>
         <div class="disclosure__body">
           <div class="readonly-head">
             <span id="readonlyS1Timestamp" class="mono-meta"></span>
-            <button id="btnPrintReadonlySlip" type="button" class="btn btn--sm">Print parent slip</button>
           </div>
           <div id="readonlyS1Meta" class="tag-row"></div>
           <ol id="readonlyS1List" class="readonly-ranks"></ol>
         </div>
       </details>
-
-      <!-- PRINT-ONLY: Parent Sign-Off Choice Slip / Result Slip -->
-      <section id="printSlip" class="print-slip" aria-hidden="true"></section>
     </div>
   </main>
 
-  <footer class="portal-footer no-print">
+  <footer class="portal-footer">
     <div class="portal-container portal-footer__inner">
+      <span>Wah Yan College, Hong Kong</span>
+      <span class="portal-footer__sep" aria-hidden="true"></span>
       <span>Sign out on shared devices.</span>
     </div>
   </footer>

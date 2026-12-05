@@ -29,7 +29,7 @@ Before creating a Firebase project, you can test every student stage on your Mac
 1. Start Subject Allocator (double-click **`Start Subject Allocator.command`** on macOS, **`Start Subject Allocator.bat`** on Windows, or run `python3 app.py --port 8765`).
 2. Click the **`Student Portal · Firebase Sync`** tab in the top navigation bar (target defaults to **Local simulator**).
 3. Click **`Open Local Student Portal Preview`** (`/student`) to test:
-   - `Stage 1 Open`: rank subjects with Up/Down arrows or auto-swapping dropdowns, print the parent signature slip (`Cmd+P`).
+   - `Stage 1 Open`: rank subjects with Up/Down arrows or auto-swapping dropdowns, confirm parent/guardian discussion and agreement, and save choices.
    - `Round 1 Published`: inspect individual `X1 / X2 / X3` timetable tiles.
    - `Stage 2 Appeals Open`: submit, edit, or withdraw a Drop/Add appeal.
    - `Final Published`: inspect updated blocks and sanitized appeal outcomes.

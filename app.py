@@ -1606,6 +1606,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                         "mathModule": math_cycle[idx % len(math_cycle)],
                         "external3rd": ext3,
                         "external4th": ext4,
+                        "parentDiscussed": True,
                     },
                 )
             self._send_json(fetch_submission_status(store))
@@ -1651,6 +1652,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                             "dropSubject2": ap.get("drop_subject_2"),
                             "addSubject2": ap.get("add_subject_2"),
                             "note": ap.get("note") or "",
+                            "parentDiscussed": True,
                         },
                     )
                     created += 1

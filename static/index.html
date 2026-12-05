@@ -3,25 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Subject Allocator</title>
-  <meta name="description" content="School subject allocation, block timetabling, and appeals workbench.">
+  <title>Subject Allocator | Wah Yan College, Hong Kong</title>
+  <meta name="description" content="Wah Yan College, Hong Kong elective subject allocation, block timetabling, and appeals workbench.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Instrument+Sans:wght@400;500&family=Schibsted+Grotesk:wght@700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600&family=Spectral:wght@600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="css/app.css">
 </head>
 <body>
   <header class="app-header">
     <div class="container app-header__inner">
       <a class="brand" href="/" aria-label="Subject Allocator home">
-        <span class="brand__mark" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="3" y="3" width="6" height="6" rx="1.5"></rect>
-            <rect x="11" y="3" width="6" height="6" rx="1.5"></rect>
-            <rect x="3" y="11" width="6" height="6" rx="1.5"></rect>
-            <rect x="11" y="11" width="6" height="6" rx="1.5"></rect>
-          </svg>
-        </span>
+        <span class="brand__school">Wah Yan College, Hong Kong</span>
         <span class="brand__title">Subject Allocator</span>
       </a>
       <nav class="stage-switcher" aria-label="Workflow stage">
@@ -480,7 +473,7 @@
           <div>
             <div class="results-heading-row">
               <h2 id="resultsHeading">Results</h2>
-              <span id="resultsStaleTag" class="tag tag--backup" title="Allocation inputs changed — run allocation again" hidden>Outdated</span>
+              <span id="resultsStaleTag" class="tag tag--backup" title="Allocation inputs changed: run allocation again" hidden>Outdated</span>
             </div>
             <p id="optimalityNote" class="optimality-note"></p>
           </div>
@@ -568,7 +561,7 @@
                   <tr>
                     <th scope="col">Class</th>
                     <th scope="col" class="num">#</th>
-                    <th scope="col">ID</th>
+                    <th scope="col" class="num">ID</th>
                     <th scope="col">Student</th>
                     <th scope="col">Desired</th>
                     <th scope="col">Block</th>
@@ -589,7 +582,7 @@
                   <tr>
                     <th scope="col">Class</th>
                     <th scope="col" class="num">#</th>
-                    <th scope="col">ID</th>
+                    <th scope="col" class="num">ID</th>
                     <th scope="col">Name</th>
                     <th scope="col">姓名</th>
                     <th scope="col">Reason</th>
@@ -665,7 +658,7 @@
                   <th scope="col">Subject</th>
                   <th scope="col">Class</th>
                   <th scope="col" class="num">#</th>
-                  <th scope="col">ID</th>
+                  <th scope="col" class="num">ID</th>
                   <th scope="col">Name</th>
                   <th scope="col">姓名</th>
                   <th scope="col">Choice</th>
@@ -945,7 +938,7 @@
                   <tr>
                     <th scope="col">Student</th>
                     <th scope="col">Round 1</th>
-                    <th scope="col">Drop &rarr; Add</th>
+                    <th scope="col">Drop / Add</th>
                     <th scope="col" class="num">Merit / cut-off</th>
                     <th scope="col">Override</th>
                     <th scope="col">Note</th>
@@ -1038,7 +1031,7 @@
                 <tr>
                   <th scope="col">Student</th>
                   <th scope="col">Round 1</th>
-                  <th scope="col">Drop &rarr; Add</th>
+                  <th scope="col">Drop / Add</th>
                   <th scope="col" class="num">Merit / cut-off</th>
                   <th scope="col">Status</th>
                   <th scope="col">Final</th>
@@ -1248,7 +1241,7 @@
         <div class="portal-settings-row">
           <div class="field portal-field--grow">
             <label class="field__label" for="portalAnnouncementInput">Banner notice (optional)</label>
-            <input id="portalAnnouncementInput" class="input" type="text" maxlength="600" placeholder="e.g. Return signed parent slip by Friday">
+            <input id="portalAnnouncementInput" class="input" type="text" maxlength="600" placeholder="e.g. Submit choices before Friday 5:00 pm">
           </div>
           <label class="portal-check">
             <input id="portalAskMathCheck" type="checkbox" checked>
@@ -1287,7 +1280,9 @@
         <!-- Per-Class Progress + Missing Students -->
         <div class="portal-progress-grid">
           <div class="setup-column">
-            <h3>By class</h3>
+            <div class="s2-builder-head">
+              <h3>By class</h3>
+            </div>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
@@ -1309,7 +1304,10 @@
 
           <div class="setup-column">
             <div class="s2-builder-head">
-              <h3>Missing students</h3>
+              <div class="portal-progress-grid__title">
+                <h3>Missing students</h3>
+                <span id="portalMissingCountTag" class="tag" hidden>0</span>
+              </div>
               <button id="btnPortalCopyMissingEmails" type="button" class="btn btn--sm" disabled>Copy emails</button>
             </div>
             <div class="table-wrap portal-missing-wrap">
@@ -1318,7 +1316,7 @@
                   <tr>
                     <th scope="col">Class</th>
                     <th scope="col" class="num">#</th>
-                    <th scope="col">ID</th>
+                    <th scope="col" class="num">ID</th>
                     <th scope="col">Name</th>
                     <th scope="col">Email</th>
                   </tr>
@@ -1430,7 +1428,7 @@
           <div class="bridge-item" title="Loads choices into Stage 1 and saves a local CSV backup in portal_backups/">
             <h3>1. Pull choices</h3>
             <span id="bridgeS1Meta" class="field__helper">Saves local CSV backup</span>
-            <button id="btnPortalPullStage1" type="button" class="btn btn--primary">Pull to Stage 1</button>
+            <button id="btnPortalPullStage1" type="button" class="btn">Pull to Stage 1</button>
           </div>
 
           <div class="bridge-item" title="Publishes individual block assignments only; marks and ranks stay local">
@@ -1443,13 +1441,13 @@
               <input id="portalFlipRound1Check" type="checkbox" checked>
               <span>Set stage to Round 1</span>
             </label>
-            <button id="btnPortalPublishRound1" type="button" class="btn btn--primary">Publish Round 1</button>
+            <button id="btnPortalPublishRound1" type="button" class="btn">Publish Round 1</button>
           </div>
 
           <div class="bridge-item" title="Validates student appeals against your Round 1 baseline (all set to Auto)">
             <h3>3. Pull appeals</h3>
             <span id="bridgeS2PullMeta" class="field__helper">Needs Round 1 baseline</span>
-            <button id="btnPortalPullStage2" type="button" class="btn btn--primary">Pull to Stage 2</button>
+            <button id="btnPortalPullStage2" type="button" class="btn">Pull to Stage 2</button>
           </div>
 
           <div class="bridge-item" title="Publishes final block assignments and student-safe appeal outcomes">
@@ -1459,7 +1457,7 @@
               <input id="portalFlipFinalCheck" type="checkbox" checked>
               <span>Set stage to Final</span>
             </label>
-            <button id="btnPortalPublishFinal" type="button" class="btn btn--primary">Publish final</button>
+            <button id="btnPortalPublishFinal" type="button" class="btn">Publish final</button>
           </div>
         </div>
       </section>

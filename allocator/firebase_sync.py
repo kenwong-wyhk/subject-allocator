@@ -99,6 +99,7 @@ ALLOWED_SUBMISSION_KEYS = frozenset(
         "external3rd",
         "external4th",
         "inSchoolBlocks",
+        "parentDiscussed",
         "submittedAt",
         "updatedAt",
         "clientNote",
@@ -114,6 +115,7 @@ ALLOWED_APPEAL_KEYS = frozenset(
         "dropSubject2",
         "addSubject2",
         "note",
+        "parentDiscussed",
         "submittedAt",
         "updatedAt",
     }
@@ -1450,9 +1452,15 @@ class LocalPortalStore:
         if ext3 and ext4 and ext3.lower() == ext4.lower():
             raise ValueError(f"Cannot select '{ext3}' as both External 3rd and External 4th elective.")
 
+        has_parent_flag = "parentDiscussed" in payload
+        if has_parent_flag and payload.get("parentDiscussed") is not True:
+            raise ValueError(
+                "Confirm that you have discussed your choices with your parent or guardian before submitting."
+            )
+
         now = utc_now_iso()
         existing = self.get_doc(f"submissions/{stu['studentId']}")
-        doc = {
+        doc: dict[str, Any] = {
             "studentId": stu["studentId"],
             "email": stu["email"],
             "ranks": int_ranks,
@@ -1463,6 +1471,10 @@ class LocalPortalStore:
             "submittedAt": existing["submittedAt"] if existing and existing.get("submittedAt") else now,
             "updatedAt": now,
         }
+        if has_parent_flag:
+            doc["parentDiscussed"] = True
+        elif existing and isinstance(existing.get("parentDiscussed"), bool):
+            doc["parentDiscussed"] = existing["parentDiscussed"]
         self.patch_doc(f"submissions/{stu['studentId']}", doc)
 
         base_blocks_raw = pub.get("inSchoolBlocks") or pub.get("blockCount") or 3
@@ -1535,9 +1547,15 @@ class LocalPortalStore:
         if len(note) > 300:
             raise ValueError("Reason note must be 300 characters or fewer.")
 
+        has_parent_flag = "parentDiscussed" in payload
+        if has_parent_flag and payload.get("parentDiscussed") is not True:
+            raise ValueError(
+                "Confirm that you have discussed this appeal with your parent or guardian before submitting."
+            )
+
         now = utc_now_iso()
         existing = self.get_doc(f"appeals/{stu['studentId']}")
-        doc = {
+        doc: dict[str, Any] = {
             "studentId": stu["studentId"],
             "email": stu["email"],
             "dropSubject": drop_s,
@@ -1549,6 +1567,10 @@ class LocalPortalStore:
             "submittedAt": existing["submittedAt"] if existing and existing.get("submittedAt") else now,
             "updatedAt": now,
         }
+        if has_parent_flag:
+            doc["parentDiscussed"] = True
+        elif existing and isinstance(existing.get("parentDiscussed"), bool):
+            doc["parentDiscussed"] = existing["parentDiscussed"]
         self.patch_doc(f"appeals/{stu['studentId']}", doc)
         self.create_doc(
             "auditLogs",

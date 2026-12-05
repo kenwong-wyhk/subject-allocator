@@ -145,11 +145,13 @@ service cloud.firestore {
           'external3rd',
           'external4th',
           'inSchoolBlocks',
+          'parentDiscussed',
           'submittedAt',
           'updatedAt',
           'clientNote'
         ])
-        && d.keys().hasAll(['studentId', 'email', 'ranks', 'submittedAt'])
+        && d.keys().hasAll(['studentId', 'email', 'ranks', 'parentDiscussed', 'submittedAt'])
+        && d.parentDiscussed == true
         && d.studentId is string
         && d.studentId == studentId
         && d.studentId.size() > 0
@@ -186,11 +188,13 @@ service cloud.firestore {
           'external3rd',
           'external4th',
           'inSchoolBlocks',
+          'parentDiscussed',
           'submittedAt',
           'updatedAt',
           'clientNote'
         ])
         && d.keys().hasAll(['studentId', 'email', 'ranks', 'submittedAt'])
+        && (!('parentDiscussed' in d) || d.parentDiscussed is bool)
         && d.studentId is string
         && d.studentId == studentId
         && d.studentId.size() > 0
@@ -230,11 +234,13 @@ service cloud.firestore {
           'dropSubject2',
           'addSubject2',
           'note',
+          'parentDiscussed',
           'submittedAt',
           'updatedAt'
         ])
         && !('override' in d)
-        && d.keys().hasAll(['studentId', 'email', 'dropSubject', 'addSubject', 'submittedAt'])
+        && d.keys().hasAll(['studentId', 'email', 'dropSubject', 'addSubject', 'parentDiscussed', 'submittedAt'])
+        && d.parentDiscussed == true
         && d.studentId is string
         && d.studentId == studentId
         && d.studentId.size() <= 32
