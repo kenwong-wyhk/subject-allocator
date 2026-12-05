@@ -29,11 +29,19 @@ from typing import Any
 
 from .parsers import (
     ADD_EXTERNAL_3RD,
+    DEFAULT_MATH_MODULE_CAP,
     DROP_NONE,
+    VALID_MATH_APPEALS,
+    format_math_appeal_display,
+    normalize_assigned_math_module,
+    normalize_math_appeal,
+    normalize_math_module_cap,
+    normalize_math_module_choice,
     parse_student_choices,
     rank_ordinal,
     student_required_electives,
     suggest_subject_config,
+    summarize_math_demand,
     validate_appeals,
 )
 
@@ -58,7 +66,7 @@ STAGE_LABELS = {
 
 DEFAULT_EXTERNAL_3RD_OPTIONS = ["Music", "ERS", "PE"]
 DEFAULT_EXTERNAL_4TH_OPTIONS = ["VA", "Music", "ERS", "PE"]
-VALID_MATH_MODULES = ("", "Neither", "M1", "M2", "Prefer M1", "Prefer M2")
+VALID_MATH_MODULES = ("", "M1", "M2", "M1>M2", "M2>M1", "Neither", "Prefer M1", "Prefer M2")
 
 # Strictly whitelisted outbound Firestore document schemas
 ALLOWED_PUBLIC_CONFIG_KEYS = frozenset(
@@ -68,6 +76,8 @@ ALLOWED_PUBLIC_CONFIG_KEYS = frozenset(
         "external3rdOptions",
         "external4thOptions",
         "askMathModule",
+        "m1Cap",
+        "m2Cap",
         "stage",
         "stage1Deadline",
         "stage2Deadline",
@@ -82,8 +92,10 @@ ALLOWED_RESULT_KEYS = frozenset(
         "round1Assignments",
         "round1FreeBlock",
         "round1ExternalLabel",
+        "round1MathModule",
         "finalAssignments",
         "finalFreeBlock",
+        "finalMathModule",
         "appealStatus",
         "appealExplanation",
         "publishedAt",
@@ -114,6 +126,7 @@ ALLOWED_APPEAL_KEYS = frozenset(
         "backupAdd",
         "dropSubject2",
         "addSubject2",
+        "mathAppeal",
         "note",
         "parentDiscussed",
         "submittedAt",
@@ -193,6 +206,26 @@ FORBIDDEN_SENSITIVE_KEYS = frozenset(
         "all_ranks",
         "swap_chains",
         "rosters",
+        "math_order_rank",
+        "mathorderrank",
+        "math_raw_score",
+        "mathrawscore",
+        "math_order_ranks",
+        "mathorderranks",
+        "math_order_raw",
+        "mathorderraw",
+        "m1_cutoff_rank",
+        "m1cutoffrank",
+        "m1_cutoff_raw",
+        "m1cutoffraw",
+        "m2_cutoff_rank",
+        "m2cutoffrank",
+        "m2_cutoff_raw",
+        "m2cutoffraw",
+        "math_envy_count",
+        "mathenvycount",
+        "math_appellant_envy_count",
+        "math_rosters",
     }
 )
 
@@ -614,6 +647,10 @@ def sanitize_public_config_doc(config: dict[str, Any]) -> dict[str, Any]:
         if "askMathModule" in config
         else config.get("ask_math_module", True)
     )
+    raw_m1_cap = config.get("m1Cap") if "m1Cap" in config else config.get("m1_cap")
+    raw_m2_cap = config.get("m2Cap") if "m2Cap" in config else config.get("m2_cap")
+    m1_cap = normalize_math_module_cap(raw_m1_cap, default=DEFAULT_MATH_MODULE_CAP)
+    m2_cap = normalize_math_module_cap(raw_m2_cap, default=DEFAULT_MATH_MODULE_CAP)
     announcement = str(config.get("announcement") or "").strip()[:600]
 
     doc = {
@@ -622,6 +659,8 @@ def sanitize_public_config_doc(config: dict[str, Any]) -> dict[str, Any]:
         "external3rdOptions": ext3_opts,
         "external4thOptions": ext4_opts,
         "askMathModule": ask_math,
+        "m1Cap": m1_cap,
+        "m2Cap": m2_cap,
         "stage": stage,
         "stage1Deadline": s1_ts,
         "stage2Deadline": s2_ts,
@@ -748,6 +787,40 @@ def sanitize_appeal_explanation(audit_items: list[dict[str, Any]] | None) -> tup
         if granted_subj == ADD_EXTERNAL_3RD:
             granted_subj = "External 3rd (Free block)"
 
+        is_math_item = str(item.get("appeal_kind") or "").strip().lower() == "math"
+        if is_math_item:
+            m_req_lbl = str(
+                item.get("math_appeal_display")
+                or format_math_appeal_display(str(item.get("math_appeal") or ""), str(item.get("math_from") or ""))
+                or f"{drop_disp} to {add_disp}"
+            ).strip()
+            m_from_lbl = str(item.get("math_from") or "").strip() or "Core Mathematics"
+            m_to_lbl = str(item.get("math_to") or "").strip() or "Core Mathematics"
+            if status_raw in ("granted", "granted_direct", "direct", "approved", "force_approved", "forced"):
+                statuses.append("Granted")
+                notes.append(f"Math module approved: {m_from_lbl} to {m_to_lbl}.")
+            elif status_raw in ("swapped", "granted_swap", "swap_chain"):
+                statuses.append("Swapped")
+                notes.append(f"Math module approved via coordinated swap: {m_from_lbl} to {m_to_lbl}.")
+            elif status_raw in ("backup_granted", "granted_backup", "backup"):
+                statuses.append("Backup Granted")
+                notes.append(
+                    f"Primary math request ({add_disp}) was unavailable; backup approved ({m_from_lbl} to {m_to_lbl})."
+                )
+            elif status_raw in ("declined", "rejected", "force_rejected", "unmet") or not item.get("granted"):
+                statuses.append("Declined")
+                override_raw = str(item.get("override") or "").strip().lower()
+                if status_raw == "force_rejected" or override_raw in ("force_reject", "force_rejected"):
+                    notes.append(f"Math module request ({m_req_lbl}) was not approved.")
+                else:
+                    notes.append(
+                        f"Math module request ({m_req_lbl}) could not be accommodated due to module capacity constraints."
+                    )
+            else:
+                statuses.append("Granted")
+                notes.append(f"Math module approved: {m_from_lbl} to {m_to_lbl}.")
+            continue
+
         if status_raw in ("granted", "granted_direct", "direct", "approved", "force_approved"):
             statuses.append("Granted")
             notes.append(f"Approved: {drop_disp} -> {granted_subj}.")
@@ -849,13 +922,30 @@ def sanitize_result_doc(
         if not r1_ext_label and student_result.get("external_3rd"):
             r1_ext_label = ", ".join(f"{x} (3rd)" for x in student_result["external_3rd"])[:80]
 
+        r1_math_raw = (
+            student_result.get("round1MathModule")
+            if "round1MathModule" in student_result
+            else (
+                student_result.get("assigned_math_module")
+                if "assigned_math_module" in student_result
+                else (
+                    student_result.get("mathModule")
+                    if "mathModule" in student_result
+                    else student_result.get("math_module")
+                )
+            )
+        )
+        r1_math_mod = normalize_assigned_math_module(r1_math_raw)
+
         doc = {
             "studentId": sid,
             "round1Assignments": r1_list,
             "round1FreeBlock": r1_free,
             "round1ExternalLabel": r1_ext_label,
+            "round1MathModule": r1_math_mod,
             "finalAssignments": None,
             "finalFreeBlock": None,
+            "finalMathModule": None,
             "appealStatus": "",
             "appealExplanation": "",
             "publishedAt": ts,
@@ -864,6 +954,7 @@ def sanitize_result_doc(
         # Preserve Round 1 assignments from round1_student, existing Firestore doc, or round1_slots_str
         raw_r1 = None
         r1_ext_label = ""
+        r1_math_mod = ""
         if round1_student is not None:
             raw_r1 = (
                 round1_student.get("round1_assignments")
@@ -871,13 +962,30 @@ def sanitize_result_doc(
                 or round1_student.get("assignments")
             )
             r1_ext_label = str(round1_student.get("external_elective") or "").strip()[:80]
+            r1_math_mod = normalize_assigned_math_module(
+                round1_student.get("assigned_math_module")
+                if "assigned_math_module" in round1_student
+                else (
+                    round1_student.get("round1MathModule")
+                    if "round1MathModule" in round1_student
+                    else round1_student.get("math_module")
+                )
+            )
         elif existing_result_doc and existing_result_doc.get("round1Assignments"):
             raw_r1 = existing_result_doc.get("round1Assignments")
             r1_ext_label = str(existing_result_doc.get("round1ExternalLabel") or "").strip()[:80]
+            r1_math_mod = normalize_assigned_math_module(existing_result_doc.get("round1MathModule"))
         elif student_result.get("round1_slots_str"):
             raw_r1 = _parse_slots_str_to_assignments(student_result["round1_slots_str"])
         elif student_result.get("round1Assignments") or student_result.get("round1_assignments"):
             raw_r1 = student_result.get("round1Assignments") or student_result.get("round1_assignments")
+
+        if not r1_math_mod and ("round1_math_module" in student_result or "round1MathModule" in student_result):
+            r1_math_mod = normalize_assigned_math_module(
+                student_result.get("round1MathModule")
+                if "round1MathModule" in student_result
+                else student_result.get("round1_math_module")
+            )
 
         r1_list, r1_free, r1_ext_inferred = _sanitize_assignment_list(raw_r1 or [])
         if not r1_ext_label:
@@ -891,6 +999,22 @@ def sanitize_result_doc(
             or []
         )
         final_list, final_free, _ = _sanitize_assignment_list(raw_final)
+        fin_math_raw = (
+            student_result.get("finalMathModule")
+            if "finalMathModule" in student_result
+            else (
+                student_result.get("assigned_math_module")
+                if "assigned_math_module" in student_result
+                else (
+                    student_result.get("mathModule")
+                    if "mathModule" in student_result
+                    else student_result.get("math_module")
+                )
+            )
+        )
+        fin_math_mod = normalize_assigned_math_module(fin_math_raw)
+        if not r1_math_mod and "round1_math_module" not in student_result and round1_student is None and existing_result_doc is None:
+            r1_math_mod = fin_math_mod
 
         if appeal_audit_items is not None:
             ap_status, ap_expl = sanitize_appeal_explanation(appeal_audit_items)
@@ -913,8 +1037,10 @@ def sanitize_result_doc(
             "round1Assignments": r1_list,
             "round1FreeBlock": r1_free,
             "round1ExternalLabel": r1_ext_label,
+            "round1MathModule": r1_math_mod,
             "finalAssignments": final_list,
             "finalFreeBlock": final_free,
+            "finalMathModule": fin_math_mod,
             "appealStatus": ap_status,
             "appealExplanation": ap_expl,
             "publishedAt": ts,
@@ -1440,7 +1566,21 @@ class LocalPortalStore:
         m = len(subjects)
         int_ranks = validate_choice_submission(payload, subjects)
 
-        math_mod = str(payload.get("mathModule") or "").strip()[:120]
+        raw_math_mod = str(payload.get("mathModule") or "").strip()[:120]
+        if raw_math_mod not in VALID_MATH_MODULES:
+            math_mod = normalize_math_module_choice(raw_math_mod)
+            if raw_math_mod and not math_mod and raw_math_mod.lower() not in ("none", "neither", "core", "core mathematics", "do not join"):
+                raise ValueError(f"Unsupported mathModule choice '{raw_math_mod}'.")
+        else:
+            math_mod = raw_math_mod
+        canon_math = normalize_math_module_choice(math_mod)
+        pub_m1_cap = normalize_math_module_cap(pub.get("m1Cap"), default=DEFAULT_MATH_MODULE_CAP)
+        pub_m2_cap = normalize_math_module_cap(pub.get("m2Cap"), default=DEFAULT_MATH_MODULE_CAP)
+        if pub.get("askMathModule") is not False:
+            if "M1" in canon_math and pub_m1_cap == 0:
+                raise ValueError("M1 is not currently offered (capacity is 0).")
+            if "M2" in canon_math and pub_m2_cap == 0:
+                raise ValueError("M2 is not currently offered (capacity is 0).")
         ext3 = str(payload.get("external3rd") or "").strip()[:120]
         ext4 = str(payload.get("external4th") or "").strip()[:120]
         note = str(payload.get("clientNote") or "").strip()[:120]
@@ -1523,27 +1663,56 @@ class LocalPortalStore:
         backup_s = str(payload.get("backupAdd") or "").strip()[:80] or None
         drop_2 = str(payload.get("dropSubject2") or "").strip()[:80] or None
         add_2 = str(payload.get("addSubject2") or "").strip()[:80] or None
+        raw_math_ap = str(payload.get("mathAppeal") or "").strip()[:40]
         note = str(payload.get("note") or "").strip()
 
-        if not drop_s or not add_s:
-            raise ValueError("Both Drop and Add subjects are required.")
-        if drop_s == add_s:
-            raise ValueError("Drop subject and Add subject must be different.")
-        if drop_s == DROP_NONE and add_s == ADD_EXTERNAL_3RD:
-            raise ValueError("Cannot drop a free block and add External 3rd (free block).")
-        if offered_set:
-            if add_s != ADD_EXTERNAL_3RD and add_s not in offered_set:
-                raise ValueError(f"Add subject '{add_s}' is not currently offered.")
-            if backup_s and backup_s not in offered_set:
-                raise ValueError(f"Backup Add subject '{backup_s}' is not currently offered.")
-            if add_2 and add_2 != ADD_EXTERNAL_3RD and add_2 not in offered_set:
-                raise ValueError(f"Second pair Add subject '{add_2}' is not currently offered.")
-        if backup_s and backup_s in (drop_s, add_s):
-            raise ValueError("Backup Add subject must differ from Drop and primary Add.")
-        if (drop_2 and not add_2) or (add_2 and not drop_2):
-            raise ValueError("Second appeal pair must specify both Drop and Add subjects.")
-        if drop_2 and add_2 and drop_2 == add_2:
-            raise ValueError("Second pair Drop and Add subjects must be different.")
+        has_elec = bool(drop_s or add_s)
+        if (drop_s and not add_s) or (add_s and not drop_s):
+            raise ValueError("Both Drop and Add subjects are required for an elective change.")
+
+        math_ap = ""
+        res_doc = self.get_doc(f"results/{stu['studentId']}")
+        r1_math = normalize_assigned_math_module(res_doc.get("round1MathModule") if res_doc else "")
+        if raw_math_ap:
+            if res_doc is not None and "round1MathModule" in res_doc:
+                math_ap, err_m = normalize_math_appeal(raw_math_ap, current_module=r1_math)
+                if err_m:
+                    raise ValueError(err_m)
+            else:
+                if raw_math_ap not in VALID_MATH_APPEALS:
+                    raise ValueError(f"Unsupported Math module appeal '{raw_math_ap}'.")
+                math_ap = raw_math_ap
+            pub_m1_cap = normalize_math_module_cap(pub.get("m1Cap"), default=DEFAULT_MATH_MODULE_CAP)
+            pub_m2_cap = normalize_math_module_cap(pub.get("m2Cap"), default=DEFAULT_MATH_MODULE_CAP)
+            if math_ap in ("add_m1", "add_m1_b2", "add_m2_b1", "switch_m2_m1") and pub_m1_cap == 0:
+                raise ValueError("M1 is closed (capacity is 0).")
+            if math_ap in ("add_m2", "add_m1_b2", "add_m2_b1", "switch_m1_m2") and pub_m2_cap == 0:
+                raise ValueError("M2 is closed (capacity is 0).")
+
+        if not has_elec and not math_ap:
+            raise ValueError("Select a Drop and Add subject pair or a Mathematics module appeal.")
+
+        if has_elec:
+            if drop_s == add_s:
+                raise ValueError("Drop subject and Add subject must be different.")
+            if drop_s == DROP_NONE and add_s == ADD_EXTERNAL_3RD:
+                raise ValueError("Cannot drop a free block and add External 3rd (free block).")
+            if offered_set:
+                if add_s != ADD_EXTERNAL_3RD and add_s not in offered_set:
+                    raise ValueError(f"Add subject '{add_s}' is not currently offered.")
+                if backup_s and backup_s not in offered_set:
+                    raise ValueError(f"Backup Add subject '{backup_s}' is not currently offered.")
+                if add_2 and add_2 != ADD_EXTERNAL_3RD and add_2 not in offered_set:
+                    raise ValueError(f"Second pair Add subject '{add_2}' is not currently offered.")
+            if backup_s and backup_s in (drop_s, add_s):
+                raise ValueError("Backup Add subject must differ from Drop and primary Add.")
+            if (drop_2 and not add_2) or (add_2 and not drop_2):
+                raise ValueError("Second appeal pair must specify both Drop and Add subjects.")
+            if drop_2 and add_2 and drop_2 == add_2:
+                raise ValueError("Second pair Drop and Add subjects must be different.")
+        else:
+            if backup_s or drop_2 or add_2:
+                raise ValueError("Backup Add and second pair require a primary Drop and Add subject pair.")
         if len(note) > 300:
             raise ValueError("Reason note must be 300 characters or fewer.")
 
@@ -1563,6 +1732,7 @@ class LocalPortalStore:
             "backupAdd": backup_s,
             "dropSubject2": drop_2,
             "addSubject2": add_2,
+            "mathAppeal": math_ap,
             "note": note,
             "submittedAt": existing["submittedAt"] if existing and existing.get("submittedAt") else now,
             "updatedAt": now,
@@ -1572,6 +1742,16 @@ class LocalPortalStore:
         elif existing and isinstance(existing.get("parentDiscussed"), bool):
             doc["parentDiscussed"] = existing["parentDiscussed"]
         self.patch_doc(f"appeals/{stu['studentId']}", doc)
+        sum_parts: list[str] = []
+        if has_elec:
+            e_part = f"{drop_s} -> {add_s}"
+            if backup_s:
+                e_part += f" (backup: {backup_s})"
+            if drop_2 and add_2:
+                e_part += f"; {drop_2} -> {add_2}"
+            sum_parts.append(e_part)
+        if math_ap:
+            sum_parts.append(f"Math: {format_math_appeal_display(math_ap, r1_math)}")
         self.create_doc(
             "auditLogs",
             {
@@ -1579,9 +1759,7 @@ class LocalPortalStore:
                 "email": stu["email"],
                 "action": "stage2_update" if existing else "stage2_submit",
                 "stage": "stage2_open",
-                "summary": f"{drop_s} -> {add_s}"
-                + (f" (backup: {backup_s})" if backup_s else "")
-                + (f"; {drop_2} -> {add_2}" if drop_2 and add_2 else ""),
+                "summary": " | ".join(sum_parts)[:400],
                 "createdAt": now,
             },
         )
@@ -2156,7 +2334,9 @@ def pull_stage1_submissions(
         sub = valid_subs.get(st["id_str"])
         if sub:
             st["email"] = str(sub.get("email") or st.get("email") or "")
-            st["math_module"] = str(sub.get("mathModule") or st.get("math_module") or "")
+            canon_mm = normalize_math_module_choice(sub.get("mathModule") or st.get("math_module") or "")
+            st["math_module"] = canon_mm
+            st["math_module_choice"] = canon_mm
             st["submitted_at"] = str(sub.get("updatedAt") or sub.get("submittedAt") or "")
             # Also handle edge case where student chose an in-school subject (e.g. VA) as external 3rd/4th
             ext4 = str(sub.get("external4th") or "").strip()
@@ -2169,6 +2349,12 @@ def pull_stage1_submissions(
             if ext3 and ext3.lower() != "none" and ext3.lower() not in existing_ext3_low:
                 st["external_3rd"] = [*st.get("external_3rd", []), ext3]
                 ext_patched = True
+
+    cohort["math_demand"] = summarize_math_demand(
+        [st for st in cohort["students"] if not st.get("excluded")] or cohort["students"],
+        m1_cap=normalize_math_module_cap(pub_cfg.get("m1Cap"), default=DEFAULT_MATH_MODULE_CAP),
+        m2_cap=normalize_math_module_cap(pub_cfg.get("m2Cap"), default=DEFAULT_MATH_MODULE_CAP),
+    )
 
     if ext_patched:
         active_for_stats = [st for st in cohort["students"] if not st.get("excluded")] or cohort["students"]
@@ -2272,11 +2458,18 @@ def publish_round1_results(
             raise ValueError(f"Invalid flip_stage '{flip_stage}'.")
         existing_cfg = client.get_doc("config/public")
         scen_offered = normalize_offered_subjects(scenario.get("offered_subjects") or [])
+        scen_ms = scenario.get("math_summary") or {}
+        scen_m1_cap = scenario.get("m1_cap") if scenario.get("m1_cap") is not None else scen_ms.get("m1_cap")
+        scen_m2_cap = scenario.get("m2_cap") if scenario.get("m2_cap") is not None else scen_ms.get("m2_cap")
         if existing_cfg is not None:
             old_offered = normalize_offered_subjects(existing_cfg.get("offeredSubjects") or [])
             existing_cfg["stage"] = flip_stage
             if scen_offered:
                 existing_cfg["offeredSubjects"] = scen_offered
+            if scen_m1_cap is not None:
+                existing_cfg["m1Cap"] = normalize_math_module_cap(scen_m1_cap, default=DEFAULT_MATH_MODULE_CAP)
+            if scen_m2_cap is not None:
+                existing_cfg["m2Cap"] = normalize_math_module_cap(scen_m2_cap, default=DEFAULT_MATH_MODULE_CAP)
             client.patch_doc("config/public", sanitize_public_config_doc(existing_cfg))
             if (
                 isinstance(client, LocalPortalStore)
@@ -2286,14 +2479,17 @@ def publish_round1_results(
             ):
                 client.normalize_submissions_for_offered(old_offered, scen_offered)
         else:
+            new_cfg_pub: dict[str, Any] = {
+                "stage": flip_stage,
+                "offeredSubjects": scen_offered,
+            }
+            if scen_m1_cap is not None:
+                new_cfg_pub["m1Cap"] = normalize_math_module_cap(scen_m1_cap, default=DEFAULT_MATH_MODULE_CAP)
+            if scen_m2_cap is not None:
+                new_cfg_pub["m2Cap"] = normalize_math_module_cap(scen_m2_cap, default=DEFAULT_MATH_MODULE_CAP)
             client.patch_doc(
                 "config/public",
-                sanitize_public_config_doc(
-                    {
-                        "stage": flip_stage,
-                        "offeredSubjects": scen_offered,
-                    }
-                ),
+                sanitize_public_config_doc(new_cfg_pub),
             )
         stage_updated = flip_stage
 
@@ -2336,6 +2532,7 @@ def pull_stage2_appeals(
                 "backup_add": doc.get("backupAdd") or None,
                 "drop_subject_2": doc.get("dropSubject2") or None,
                 "add_subject_2": doc.get("addSubject2") or None,
+                "math_appeal": doc.get("mathAppeal") or "",
                 "override": "auto",  # Never trust student-side override field
                 "note": str(doc.get("note") or "")[:300],
             }

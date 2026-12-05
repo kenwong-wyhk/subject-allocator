@@ -1390,21 +1390,22 @@ function renderStage1Ranker({
   $("stage1Panel").classList.toggle("panel--locked", expired);
   initOrderedSubjectsFromState({ preserveInProgress, prevOffered, prevOrdered });
 
-  // Populate optional selectors (preserving exact payload values)
-  const askMath = cfg.askMathModule !== false;
+  // Populate optional selectors (filtering closed M1/M2 modules cleanly when cap == 0)
+  const m1CapCfg = getConfiguredMathCap(cfg, "m1Cap");
+  const m2CapCfg = getConfiguredMathCap(cfg, "m2Cap");
+  const askMath = cfg.askMathModule !== false && (m1CapCfg > 0 || m2CapCfg > 0);
   $("mathModuleField").hidden = !askMath;
-  const nextMath =
+  const rawNextMath =
     prevOptions && prevOptions.mathModule !== undefined
       ? prevOptions.mathModule
       : (state.submission && state.submission.mathModule) || "";
+  const nextMath = normalizeMathChoice(rawNextMath);
   const mathSel = $("mathModuleSelect");
-  if (nextMath && !Array.from(mathSel.options).some((o) => o.value === nextMath)) {
-    const opt = document.createElement("option");
-    opt.value = nextMath;
-    opt.textContent = nextMath;
-    mathSel.appendChild(opt);
-  }
-  mathSel.value = nextMath;
+  const mathOpts = buildStage1MathOptions(cfg);
+  mathSel.innerHTML = mathOpts
+    .map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`)
+    .join("");
+  mathSel.value = mathOpts.some((o) => o.value === nextMath) ? nextMath : "";
   mathSel.disabled = expired;
 
   const baseBlocks = getBaseInSchoolBlocks(cfg);
@@ -1724,7 +1725,10 @@ async function handleSubmitStage1() {
     return;
   }
   setConsentError("s1", "");
-  const mathModule = state.config.askMathModule === false ? "" : $("mathModuleSelect").value.trim();
+  const mathModule =
+    state.config.askMathModule === false || $("mathModuleField").hidden
+      ? ""
+      : normalizeMathChoice($("mathModuleSelect").value.trim());
 
   state.busy = true;
   const btn = $("btnSubmitStage1");
@@ -1802,6 +1806,92 @@ async function handleSubmitStage1() {
   }
 }
 
+function getConfiguredMathCap(cfg, key) {
+  if (!cfg || cfg[key] === undefined || cfg[key] === null || cfg[key] === "") return 36;
+  const n = Number(cfg[key]);
+  if (!Number.isFinite(n) || n < 0) return 36;
+  return Math.floor(n);
+}
+
+function normalizeMathChoice(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const compact = s.replace(/\s+/g, "").toUpperCase();
+  if (compact === "M1" || compact === "M2" || compact === "M1>M2" || compact === "M2>M1") return compact;
+  const low = s.toLowerCase();
+  if (low === "neither" || low === "none" || low === "core" || low === "core mathematics" || low === "compulsory only") return "";
+  if (low === "prefer m1") return "M1>M2";
+  if (low === "prefer m2") return "M2>M1";
+  return "";
+}
+
+function normalizeAssignedMathModule(raw) {
+  const compact = String(raw || "").trim().replace(/\s+/g, "").toUpperCase();
+  if (compact === "M1" || compact === "M2") return compact;
+  return "";
+}
+
+function formatMathChoiceLabel(choice) {
+  const c = normalizeMathChoice(choice);
+  if (c === "M1") return "M1 only";
+  if (c === "M2") return "M2 only";
+  if (c === "M1>M2") return "1st: M1, backup: M2";
+  if (c === "M2>M1") return "1st: M2, backup: M1";
+  return "Core Mathematics";
+}
+
+function formatMathModuleLabel(mod) {
+  const m = normalizeAssignedMathModule(mod);
+  return m || "Core Mathematics";
+}
+
+function formatMathAppealLabel(mathAppeal, r1Mod) {
+  const cur = normalizeAssignedMathModule(r1Mod);
+  if (mathAppeal === "add_m1") return "Add M1";
+  if (mathAppeal === "add_m2") return "Add M2";
+  if (mathAppeal === "add_m1_b2") return "Add M1 (backup: M2)";
+  if (mathAppeal === "add_m2_b1") return "Add M2 (backup: M1)";
+  if (mathAppeal === "drop") return cur ? `Drop ${cur}` : "Drop module";
+  if (mathAppeal === "switch_m1_m2") return "Switch M1 to M2";
+  if (mathAppeal === "switch_m2_m1") return "Switch M2 to M1";
+  return "";
+}
+
+function buildStage1MathOptions(cfg) {
+  const m1Open = getConfiguredMathCap(cfg, "m1Cap") > 0;
+  const m2Open = getConfiguredMathCap(cfg, "m2Cap") > 0;
+  const opts = [{ value: "", label: "Do not join (Core Mathematics only)" }];
+  if (m1Open) opts.push({ value: "M1", label: "M1 only" });
+  if (m2Open) opts.push({ value: "M2", label: "M2 only" });
+  if (m1Open && m2Open) {
+    opts.push({ value: "M1>M2", label: "1st: M1, backup: M2" });
+    opts.push({ value: "M2>M1", label: "1st: M2, backup: M1" });
+  }
+  return opts;
+}
+
+function buildStage2MathAppealOptions(cfg, r1Mod) {
+  const cur = normalizeAssignedMathModule(r1Mod);
+  const m1Open = getConfiguredMathCap(cfg, "m1Cap") > 0;
+  const m2Open = getConfiguredMathCap(cfg, "m2Cap") > 0;
+  const opts = [{ value: "", label: "No change" }];
+  if (cur === "M1") {
+    if (m2Open) opts.push({ value: "switch_m1_m2", label: "Switch M1 to M2" });
+    opts.push({ value: "drop", label: "Drop M1" });
+  } else if (cur === "M2") {
+    if (m1Open) opts.push({ value: "switch_m2_m1", label: "Switch M2 to M1" });
+    opts.push({ value: "drop", label: "Drop M2" });
+  } else {
+    if (m1Open) opts.push({ value: "add_m1", label: "Add M1" });
+    if (m2Open) opts.push({ value: "add_m2", label: "Add M2" });
+    if (m1Open && m2Open) {
+      opts.push({ value: "add_m1_b2", label: "Add M1 (backup: M2)" });
+      opts.push({ value: "add_m2_b1", label: "Add M2 (backup: M1)" });
+    }
+  }
+  return opts;
+}
+
 // ---------------------------------------------------------------------------
 // Results & Timetable Display (Round 1 & Final)
 // ---------------------------------------------------------------------------
@@ -1813,10 +1903,9 @@ function isExternalSlot(slot) {
   return low.startsWith("free") || low === "external" || low.includes("(external)");
 }
 
-function renderSlotTiles(containerEl, assignments, compareMap = null) {
+function renderSlotTiles(containerEl, assignments, compareMap = null, mathTile = null) {
   const list = Array.isArray(assignments) ? assignments : [];
-  containerEl.innerHTML = list
-    .map((slot) => {
+  const cards = list.map((slot) => {
       const blk = slot.block || "";
       const subj = slot.subject || "";
       const isExt = isExternalSlot(slot);
@@ -1847,8 +1936,31 @@ function renderSlotTiles(containerEl, assignments, compareMap = null) {
           ${changedNote ? `<div class="slot-tile__note">${escapeHtml(changedNote)}</div>` : ""}
         </div>
       `;
-    })
-    .join("");
+    });
+  if (mathTile && mathTile.show) {
+    const curLabel = formatMathModuleLabel(mathTile.module);
+    const prevLabel = mathTile.compareModule !== undefined ? formatMathModuleLabel(mathTile.compareModule) : curLabel;
+    const isChanged = mathTile.compareModule !== undefined && prevLabel !== curLabel;
+    const isCore = !normalizeAssignedMathModule(mathTile.module);
+    const cls = [
+      "slot-tile",
+      isCore ? "slot-tile--free" : "",
+      isChanged ? "slot-tile--changed" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    cards.push(`
+      <div class="${cls}">
+        <div class="slot-tile__block">
+          <span>Mathematics module</span>
+          ${isChanged ? `<span class="pill pill--accent">Updated</span>` : ""}
+        </div>
+        <div class="slot-tile__subject">${escapeHtml(curLabel)}</div>
+        ${isChanged ? `<div class="slot-tile__note">Was ${escapeHtml(prevLabel)}</div>` : ""}
+      </div>
+    `);
+  }
+  containerEl.innerHTML = cards.join("");
 }
 
 function renderResultsPanel(stage) {
@@ -1873,10 +1985,25 @@ function renderResultsPanel(stage) {
 
   const r1List = Array.isArray(res.round1Assignments) ? res.round1Assignments : [];
   const finalList = Array.isArray(res.finalAssignments) ? res.finalAssignments : null;
+  const cfg = state.config || {};
+  const r1MathMod = normalizeAssignedMathModule(res.round1MathModule);
+  const finMathMod = normalizeAssignedMathModule(
+    res.finalMathModule !== undefined && res.finalMathModule !== null ? res.finalMathModule : res.round1MathModule
+  );
+  const showMathTile =
+    cfg.askMathModule !== false ||
+    Boolean(r1MathMod) ||
+    Boolean(finMathMod) ||
+    "round1MathModule" in res ||
+    "finalMathModule" in res;
 
   if (isFinal && finalList && finalList.length > 0) {
     const r1Map = new Map(r1List.map((a) => [a.block, a.subject]));
-    renderSlotTiles($("finalSlotsGrid"), finalList, r1Map);
+    renderSlotTiles($("finalSlotsGrid"), finalList, r1Map, {
+      show: showMathTile,
+      module: finMathMod,
+      compareModule: r1MathMod,
+    });
     $("finalSlotsWrap").hidden = false;
 
     const status = String(res.appealStatus || "").trim();
@@ -1898,14 +2025,18 @@ function renderResultsPanel(stage) {
       $("finalOutcomeBanner").hidden = true;
     }
 
-    const hasAnyDiff = r1List.some((a) => {
+    const hasSlotDiff = r1List.some((a) => {
       const fSlot = finalList.find((f) => f.block === a.block);
       return fSlot && fSlot.subject !== a.subject;
     });
-    if (r1List.length > 0 && hasAnyDiff) {
+    const hasMathDiff = showMathTile && r1MathMod !== finMathMod;
+    if (r1List.length > 0 && (hasSlotDiff || hasMathDiff)) {
       $("round1SlotsHeading").textContent = "Round 1";
       $("round1SlotsHeading").hidden = false;
-      renderSlotTiles($("round1SlotsGrid"), r1List);
+      renderSlotTiles($("round1SlotsGrid"), r1List, null, {
+        show: showMathTile,
+        module: r1MathMod,
+      });
       $("round1SlotsWrap").hidden = false;
     } else {
       $("round1SlotsWrap").hidden = true;
@@ -1914,7 +2045,10 @@ function renderResultsPanel(stage) {
     $("finalOutcomeBanner").hidden = true;
     $("finalSlotsWrap").hidden = true;
     $("round1SlotsHeading").hidden = true;
-    renderSlotTiles($("round1SlotsGrid"), r1List);
+    renderSlotTiles($("round1SlotsGrid"), r1List, null, {
+      show: showMathTile,
+      module: r1MathMod,
+    });
     $("round1SlotsWrap").hidden = r1List.length === 0;
   }
 
@@ -1963,7 +2097,7 @@ function renderAppealPanel() {
   $("withdrawConfirmBox").hidden = true;
 
   // Populate Drop dropdown strictly from actual Round 1 subjects (+ None if free block)
-  const dropOpts = [`<option value="">Choose subject</option>`];
+  const dropOpts = [`<option value="">No elective change</option>`];
   held.forEach((s) => {
     dropOpts.push(`<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`);
   });
@@ -1973,7 +2107,7 @@ function renderAppealPanel() {
   $("appealDropSelect").innerHTML = dropOpts.join("");
 
   // Populate Add dropdown from other offered subjects (+ External 3rd if full load)
-  const addOpts = [`<option value="">Choose subject</option>`];
+  const addOpts = [`<option value="">No elective change</option>`];
   otherOffered.forEach((s) => {
     addOpts.push(`<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`);
   });
@@ -2002,6 +2136,19 @@ function renderAppealPanel() {
   });
   $("appealAdd2Select").innerHTML = add2Opts.join("");
 
+  // Mathematics module appeal selector tailored to Round 1 assigned module & module caps
+  const r1MathMod = normalizeAssignedMathModule(state.result && state.result.round1MathModule);
+  const mathAppealOpts = buildStage2MathAppealOptions(cfg, r1MathMod);
+  const showMathAppeal = cfg.askMathModule !== false && mathAppealOpts.length > 1;
+  const appealMathField = $("appealMathField");
+  const appealMathSel = $("appealMathSelect");
+  if (appealMathField) appealMathField.hidden = !showMathAppeal;
+  if (appealMathSel) {
+    appealMathSel.innerHTML = mathAppealOpts
+      .map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`)
+      .join("");
+  }
+
   const ap = state.appeal;
   const badge = $("appealStatusBadge");
   if (ap) {
@@ -2016,13 +2163,21 @@ function renderAppealPanel() {
     setIfValidOption("appealBackupSelect", ap.backupAdd);
     setIfValidOption("appealDrop2Select", ap.dropSubject2);
     setIfValidOption("appealAdd2Select", ap.addSubject2);
+    setIfValidOption("appealMathSelect", ap.mathAppeal);
     $("appealNoteInput").value = ap.note || "";
     $("appealPair2Disclosure").open = Boolean(ap.dropSubject2 && ap.addSubject2);
 
-    const pair1 = `${formatAppealToken(ap.dropSubject)} to ${formatAppealToken(ap.addSubject)}`;
-    const bak = ap.backupAdd ? ` (backup: ${ap.backupAdd})` : "";
-    const pair2 = ap.dropSubject2 && ap.addSubject2 ? `; ${ap.dropSubject2} to ${ap.addSubject2}` : "";
-    $("appealReceiptSummary").textContent = `${pair1}${bak}${pair2}`;
+    const receiptParts = [];
+    if (ap.dropSubject && ap.addSubject) {
+      const pair1 = `${formatAppealToken(ap.dropSubject)} to ${formatAppealToken(ap.addSubject)}`;
+      const bak = ap.backupAdd ? ` (backup: ${ap.backupAdd})` : "";
+      const pair2 = ap.dropSubject2 && ap.addSubject2 ? `; ${ap.dropSubject2} to ${ap.addSubject2}` : "";
+      receiptParts.push(`${pair1}${bak}${pair2}`);
+    }
+    if (ap.mathAppeal) {
+      receiptParts.push(`Math: ${formatMathAppealLabel(ap.mathAppeal, r1MathMod)}`);
+    }
+    $("appealReceiptSummary").textContent = receiptParts.join("; ");
     const ts = ap.updatedAt || ap.submittedAt;
     $("appealReceiptMeta").textContent = ts ? `Saved ${formatTimeShort(ts)}` : "";
     $("appealReceiptMeta").title = ts ? formatDateTime(ts) : "";
@@ -2031,6 +2186,7 @@ function renderAppealPanel() {
     badge.hidden = true;
     $("btnSubmitAppeal").textContent = "Update appeal";
   } else {
+    if (appealMathSel) appealMathSel.value = "";
     $("appealNoteInput").value = "";
     $("appealPair2Disclosure").open = false;
     $("appealReceiptBanner").hidden = true;
@@ -2053,11 +2209,13 @@ function renderAppealPanel() {
     "appealBackupSelect",
     "appealDrop2Select",
     "appealAdd2Select",
+    "appealMathSelect",
     "appealNoteInput",
     "btnSubmitAppeal",
     "btnWithdrawAppeal",
   ].forEach((id) => {
-    $(id).disabled = locked;
+    const el = $(id);
+    if (el) el.disabled = locked;
   });
 
   if (noResult) {
@@ -2083,52 +2241,66 @@ async function handleSubmitAppeal(event) {
   const backupAdd = $("appealBackupSelect").value.trim() || null;
   const dropSubject2 = $("appealDrop2Select").value.trim() || null;
   const addSubject2 = $("appealAdd2Select").value.trim() || null;
+  const mathAppeal =
+    $("appealMathField") && !$("appealMathField").hidden && $("appealMathSelect")
+      ? $("appealMathSelect").value.trim()
+      : "";
   const note = $("appealNoteInput").value.trim();
+  const hasElective = Boolean(dropSubject || addSubject);
 
-  if (!dropSubject || !addSubject) {
-    showAlert("Incomplete appeal", "Please select both a Drop subject and an Add subject.");
+  if ((dropSubject && !addSubject) || (!dropSubject && addSubject)) {
+    showAlert("Incomplete appeal", "Select both a Drop subject and an Add subject, or leave both as no elective change.");
     return;
   }
-  if (dropSubject === addSubject) {
-    showAlert("Invalid request", "Drop subject and Add subject must be different.");
+  if (!hasElective && !mathAppeal) {
+    showAlert("Incomplete appeal", "Select an elective Drop and Add pair or a Mathematics module change.");
     return;
   }
-  if (dropSubject === DROP_NONE && addSubject === ADD_EXTERNAL_3RD) {
-    showAlert("Invalid request", "Select an actual in-school subject to add when dropping a free block.");
+  if (hasElective) {
+    if (dropSubject === addSubject) {
+      showAlert("Invalid request", "Drop subject and Add subject must be different.");
+      return;
+    }
+    if (dropSubject === DROP_NONE && addSubject === ADD_EXTERNAL_3RD) {
+      showAlert("Invalid request", "Select an actual in-school subject to add when dropping a free block.");
+      return;
+    }
+    if (backupAdd && (backupAdd === dropSubject || backupAdd === addSubject)) {
+      showAlert("Invalid backup", "Backup Add must be different from your Drop and primary Add subjects.");
+      return;
+    }
+    if ((dropSubject2 && !addSubject2) || (!dropSubject2 && addSubject2)) {
+      showAlert("Incomplete 2nd pair", "Select both a 2nd Drop subject and a 2nd Add subject, or leave both blank.");
+      return;
+    }
+    if (dropSubject2 && addSubject2) {
+      if (dropSubject2 === addSubject2) {
+        showAlert("Invalid 2nd pair", "Your 2nd Drop and 2nd Add subjects must be different.");
+        return;
+      }
+      if (dropSubject2 === dropSubject || addSubject2 === addSubject) {
+        showAlert("Duplicate pair", "Your 2nd Drop/Add pair cannot reuse the same Drop or Add subject as your 1st pair.");
+        return;
+      }
+    }
+    const offeredSet = new Set(normalizeOfferedSubjects(state.config && state.config.offeredSubjects));
+    if (offeredSet.size > 0) {
+      if (addSubject !== ADD_EXTERNAL_3RD && !offeredSet.has(addSubject)) {
+        showAlert("Subject unavailable", `${addSubject} is not currently offered.`);
+        return;
+      }
+      if (backupAdd && !offeredSet.has(backupAdd)) {
+        showAlert("Subject unavailable", `${backupAdd} is not currently offered.`);
+        return;
+      }
+      if (addSubject2 && addSubject2 !== ADD_EXTERNAL_3RD && !offeredSet.has(addSubject2)) {
+        showAlert("Subject unavailable", `${addSubject2} is not currently offered.`);
+        return;
+      }
+    }
+  } else if (backupAdd || dropSubject2 || addSubject2) {
+    showAlert("Incomplete appeal", "Backup Add and 2nd change require a primary Drop and Add pair.");
     return;
-  }
-  if (backupAdd && (backupAdd === dropSubject || backupAdd === addSubject)) {
-    showAlert("Invalid backup", "Backup Add must be different from your Drop and primary Add subjects.");
-    return;
-  }
-  if ((dropSubject2 && !addSubject2) || (!dropSubject2 && addSubject2)) {
-    showAlert("Incomplete 2nd pair", "Select both a 2nd Drop subject and a 2nd Add subject, or leave both blank.");
-    return;
-  }
-  if (dropSubject2 && addSubject2) {
-    if (dropSubject2 === addSubject2) {
-      showAlert("Invalid 2nd pair", "Your 2nd Drop and 2nd Add subjects must be different.");
-      return;
-    }
-    if (dropSubject2 === dropSubject || addSubject2 === addSubject) {
-      showAlert("Duplicate pair", "Your 2nd Drop/Add pair cannot reuse the same Drop or Add subject as your 1st pair.");
-      return;
-    }
-  }
-  const offeredSet = new Set(normalizeOfferedSubjects(state.config && state.config.offeredSubjects));
-  if (offeredSet.size > 0) {
-    if (addSubject !== ADD_EXTERNAL_3RD && !offeredSet.has(addSubject)) {
-      showAlert("Subject unavailable", `${addSubject} is not currently offered.`);
-      return;
-    }
-    if (backupAdd && !offeredSet.has(backupAdd)) {
-      showAlert("Subject unavailable", `${backupAdd} is not currently offered.`);
-      return;
-    }
-    if (addSubject2 && addSubject2 !== ADD_EXTERNAL_3RD && !offeredSet.has(addSubject2)) {
-      showAlert("Subject unavailable", `${addSubject2} is not currently offered.`);
-      return;
-    }
   }
   if (note.length > 300) {
     showAlert("Reason too long", "Reason must be 300 characters or fewer.");
@@ -2152,6 +2324,7 @@ async function handleSubmitAppeal(event) {
 
   try {
     const isUpdate = Boolean(state.appeal);
+    const r1MathMod = normalizeAssignedMathModule(state.result && state.result.round1MathModule);
     if (state.mode === "local") {
       const resp = await apiJson("/api/student-portal/submit-appeal", {
         method: "POST",
@@ -2163,6 +2336,7 @@ async function handleSubmitAppeal(event) {
           backupAdd,
           dropSubject2,
           addSubject2,
+          mathAppeal,
           note,
           parentDiscussed: true,
         }),
@@ -2184,6 +2358,7 @@ async function handleSubmitAppeal(event) {
         backupAdd,
         dropSubject2,
         addSubject2,
+        mathAppeal,
         note,
         parentDiscussed: true,
         submittedAt: isUpdate && state.appealRawSubmittedAt ? state.appealRawSubmittedAt : serverTimestamp(),
@@ -2191,10 +2366,18 @@ async function handleSubmitAppeal(event) {
       };
       await setDoc(doc(db, "appeals", sid), payload);
 
-      const summary =
-        `${dropSubject} -> ${addSubject}` +
-        (backupAdd ? ` (backup: ${backupAdd})` : "") +
-        (dropSubject2 && addSubject2 ? `; ${dropSubject2} -> ${addSubject2}` : "");
+      const summaryParts = [];
+      if (hasElective) {
+        summaryParts.push(
+          `${dropSubject} to ${addSubject}` +
+            (backupAdd ? ` (backup: ${backupAdd})` : "") +
+            (dropSubject2 && addSubject2 ? `; ${dropSubject2} to ${addSubject2}` : "")
+        );
+      }
+      if (mathAppeal) {
+        summaryParts.push(`Math: ${formatMathAppealLabel(mathAppeal, r1MathMod)}`);
+      }
+      const summary = summaryParts.join(" | ");
       await addDoc(collection(db, "auditLogs"), {
         studentId: sid,
         email,
@@ -2281,7 +2464,8 @@ function renderReadonlyStage1Receipt(stage) {
   const info = describePrimaryHighlight(ext3, state.config, decoded.length, ext4);
 
   const tags = [`<span class="pill pill--accent">${escapeHtml(info.pillLabel)}</span>`];
-  if (sub.mathModule) tags.push(`<span class="pill">Math: ${escapeHtml(sub.mathModule)}</span>`);
+  const normMathSub = normalizeMathChoice(sub.mathModule);
+  if (normMathSub) tags.push(`<span class="pill">Math: ${escapeHtml(formatMathChoiceLabel(normMathSub))}</span>`);
   if (ext3) tags.push(`<span class="pill pill--accent">External 3rd: ${escapeHtml(ext3)}</span>`);
   if (ext4) tags.push(`<span class="pill">External 4th: ${escapeHtml(ext4)}</span>`);
   if (sub.parentDiscussed === true) tags.push(`<span class="pill pill--success">Parent agreed</span>`);

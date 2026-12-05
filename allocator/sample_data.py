@@ -73,14 +73,15 @@ def _pick_archetype(rng: random.Random) -> list[float]:
 def generate_sample_csvs(seed: int = 2627, students_per_class: int = 30) -> tuple[bytes, bytes]:
     """Return (choices_csv_bytes, marks_order_csv_bytes) for a synthetic demo cohort."""
     rng = random.Random(seed)
+    math_rng = random.Random(seed ^ 0x4D3132)
 
     choices_buf = io.StringIO()
     cw = csv.writer(choices_buf)
-    cw.writerow(["Class", "#", "ID", "Name", "姓名", *SAMPLE_SUBJECTS, *SAMPLE_EXTERNAL_SUBJECTS])
+    cw.writerow(["Class", "#", "ID", "Name", "姓名", *SAMPLE_SUBJECTS, *SAMPLE_EXTERNAL_SUBJECTS, "Math Module"])
 
     order_buf = io.StringIO()
     ow = csv.writer(order_buf)
-    ow.writerow(["Class", "#", "ID", "Overall", *SAMPLE_SUBJECTS])
+    ow.writerow(["Class", "#", "ID", "Overall", "Math", *SAMPLE_SUBJECTS])
 
     stu_counter = 1
     for c_idx, cls_name in enumerate(SAMPLE_CLASSES):
@@ -114,7 +115,45 @@ def generate_sample_csvs(seed: int = 2627, students_per_class: int = 30) -> tupl
             elif rem == 35:
                 ext_cells[2] = "Yes, PE as a 4th elective"
 
-            cw.writerow([cls_name, num, stu_id, eng_name, chi_name, *[rank_ordinal(r) for r in ranks], *ext_cells])
+            # Realistic M1/M2 preferences correlated with Physics/Econ/ICT affinity
+            # (~42 M2 1st-choice incl. backups so M2 oversubscribes 36 cap & spills into M1!)
+            phy_top = ranks[0] <= 3
+            econ_top = ranks[3] <= 3
+            ict_top = ranks[8] <= 3
+            u_m = math_rng.random()
+            if phy_top:
+                if u_m < 0.34:
+                    math_choice = "M2"
+                elif u_m < 0.62:
+                    math_choice = "M2>M1"
+                elif u_m < 0.76:
+                    math_choice = "M1>M2"
+                elif u_m < 0.88:
+                    math_choice = "M1"
+                else:
+                    math_choice = ""
+            elif econ_top or ict_top:
+                if u_m < 0.24:
+                    math_choice = "M1"
+                elif u_m < 0.38:
+                    math_choice = "M1>M2"
+                elif u_m < 0.50:
+                    math_choice = "M2>M1"
+                elif u_m < 0.60:
+                    math_choice = "M2"
+                else:
+                    math_choice = ""
+            else:
+                if u_m < 0.14:
+                    math_choice = "M1"
+                elif u_m < 0.20:
+                    math_choice = "M1>M2"
+                elif u_m < 0.25:
+                    math_choice = "M2>M1"
+                else:
+                    math_choice = ""
+
+            cw.writerow([cls_name, num, stu_id, eng_name, chi_name, *[rank_ordinal(r) for r in ranks], *ext_cells, math_choice])
 
             # Synthetic marks (45..98) correlated slightly with preference affinity
             base_ability = rng.gauss(72.0, 10.5)
@@ -124,7 +163,9 @@ def generate_sample_csvs(seed: int = 2627, students_per_class: int = 30) -> tupl
                 mark = min(99.0, max(35.0, round(base_ability + affinity_bonus + rng.gauss(0.0, 6.5), 1)))
                 subj_marks.append(mark)
             overall = round(sum(subj_marks) / len(subj_marks), 1)
-            ow.writerow([cls_name, num, stu_id, overall, *subj_marks])
+            math_bonus = 6.0 if math_choice.startswith("M2") else (3.0 if math_choice.startswith("M1") else -2.0)
+            math_mark = min(99.5, max(32.0, round(base_ability + math_bonus + math_rng.gauss(0.0, 7.5), 1)))
+            ow.writerow([cls_name, num, stu_id, overall, math_mark, *subj_marks])
 
             stu_counter += 1
 
@@ -293,6 +334,64 @@ def generate_sample_appeals_for_baseline(baseline: dict[str, Any]) -> list[dict[
                 ADD_EXTERNAL_3RD,
                 note="Enrolled in external DSE elective (frees 1 in-school seat)",
             )
+
+    # 6. Realistic Mathematics Extended Part (M1 / M2) sample appeals when cohort has M1/M2 data
+    def _r1_math(st: dict[str, Any]) -> str:
+        val = st.get("assigned_math_module") if "assigned_math_module" in st else st.get("math_module")
+        return val if val in ("M1", "M2") else ""
+
+    m1_holders = [st for st in students if st["id_str"] not in used_ids and _r1_math(st) == "M1"]
+    m2_holders = [st for st in students if st["id_str"] not in used_ids and _r1_math(st) == "M2"]
+    core_holders = [st for st in students if st["id_str"] not in used_ids and _r1_math(st) == ""]
+    if m1_holders and m2_holders:
+        sw_a = m1_holders[0]
+        sw_b = m2_holders[0]
+        used_ids.add(sw_a["id_str"])
+        used_ids.add(sw_b["id_str"])
+        raw_appeals.append({
+            "appeal_id": f"AP-{len(raw_appeals) + 1:03d}",
+            "student_id": sw_a["id_str"],
+            "drop_subject": "",
+            "add_subject": "",
+            "math_appeal": "switch_m1_m2",
+            "override": "auto",
+            "note": "Requesting switch from M1 to M2",
+        })
+        raw_appeals.append({
+            "appeal_id": f"AP-{len(raw_appeals) + 1:03d}",
+            "student_id": sw_b["id_str"],
+            "drop_subject": "",
+            "add_subject": "",
+            "math_appeal": "switch_m2_m1",
+            "override": "auto",
+            "note": "Requesting switch from M2 to M1",
+        })
+    if len(m2_holders) >= 2 and core_holders:
+        drop_m = m2_holders[1]
+        add_m = next(
+            (st for st in core_holders if str(st.get("math_module_choice") or "").startswith("M2")),
+            core_holders[0],
+        )
+        used_ids.add(drop_m["id_str"])
+        used_ids.add(add_m["id_str"])
+        raw_appeals.append({
+            "appeal_id": f"AP-{len(raw_appeals) + 1:03d}",
+            "student_id": drop_m["id_str"],
+            "drop_subject": "",
+            "add_subject": "",
+            "math_appeal": "drop",
+            "override": "auto",
+            "note": "Dropping M2 to focus on Core Mathematics",
+        })
+        raw_appeals.append({
+            "appeal_id": f"AP-{len(raw_appeals) + 1:03d}",
+            "student_id": add_m["id_str"],
+            "drop_subject": "",
+            "add_subject": "",
+            "math_appeal": "add_m2_b1",
+            "override": "auto",
+            "note": "Applying for M2 (backup M1) based on Math result",
+        })
 
     validated = validate_appeals(raw_appeals, baseline)
     return validated["appeals"]

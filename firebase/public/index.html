@@ -176,12 +176,11 @@
           <div id="mathModuleField" class="option-block">
             <label class="field__label" for="mathModuleSelect">Mathematics module</label>
             <select id="mathModuleSelect" class="select">
-              <option value="">Not specified</option>
-              <option value="Neither">Compulsory only</option>
-              <option value="M1">M1 (Calculus &amp; Statistics)</option>
-              <option value="M2">M2 (Algebra &amp; Calculus)</option>
-              <option value="Prefer M1">Prefer M1</option>
-              <option value="Prefer M2">Prefer M2</option>
+              <option value="">Do not join (Core Mathematics only)</option>
+              <option value="M1">M1 only</option>
+              <option value="M2">M2 only</option>
+              <option value="M1>M2">1st: M1, backup: M2</option>
+              <option value="M2>M1">1st: M2, backup: M1</option>
             </select>
           </div>
 
@@ -286,11 +285,11 @@
           <div class="appeal-grid">
             <div class="field">
               <label class="field__label" for="appealDropSelect">Drop</label>
-              <select id="appealDropSelect" class="select" required></select>
+              <select id="appealDropSelect" class="select"></select>
             </div>
             <div class="field">
               <label class="field__label" for="appealAddSelect">Add</label>
-              <select id="appealAddSelect" class="select" required></select>
+              <select id="appealAddSelect" class="select"></select>
             </div>
             <div class="field">
               <label class="field__label" for="appealBackupSelect">Backup (optional)</label>
@@ -298,6 +297,13 @@
                 <option value="">None</option>
               </select>
             </div>
+          </div>
+
+          <div id="appealMathField" class="field">
+            <label class="field__label" for="appealMathSelect">Mathematics module</label>
+            <select id="appealMathSelect" class="select">
+              <option value="">No change</option>
+            </select>
           </div>
 
           <details id="appealPair2Disclosure" class="disclosure">

@@ -188,13 +188,35 @@ def _format_order_val(merit_rank: int | None, merit_raw: Any, value_type: str | 
     return f"#{merit_rank}"
 
 
+def _format_math_status(hit: str | None) -> str:
+    h = str(hit or "").strip().lower()
+    if h == "1st":
+        return "1st"
+    if h == "2nd":
+        return "2nd"
+    if h == "unsuccessful":
+        return "Unsuccessful"
+    if h == "added":
+        return "Added"
+    if h == "dropped":
+        return "Dropped"
+    return ""
+
+
 def _student_table_rows(scenario: dict[str, Any], subjects: list[str]) -> tuple[list[str], list[list[Any]]]:
     block_names = scenario["block_names"]
     k = scenario["n_blocks"]
     merit_active = bool(scenario.get("merit_active"))
     val_type = scenario.get("merit_value_type")
     exp_subjects = scenario.get("offered_subjects") or subjects
-    has_math_module = any(str(st.get("math_module") or "").strip() for st in scenario["students"])
+    students_list = scenario["students"]
+    has_math_module = any(
+        str(st.get("math_module_choice") or st.get("assigned_math_module") or st.get("math_module") or "").strip()
+        for st in students_list
+    )
+    ms = scenario.get("math_summary") or {}
+    math_val_type = ms.get("math_value_type") or val_type
+    has_math_order_col = has_math_module and any(st.get("math_order_rank") is not None for st in students_list)
 
     header: list[str] = ["Class", "#", "ID", "Name", "姓名"]
     for bn in block_names:
@@ -203,13 +225,15 @@ def _student_table_rows(scenario: dict[str, Any], subjects: list[str]) -> tuple[
             header.append(f"{bn}_Order")
     header.append("External_Elective")
     if has_math_module:
-        header.append("Math_Module")
+        header.extend(["Math_Choice", "Math_Module", "Math_Status"])
+        if has_math_order_col:
+            header.append("Math_Order")
     header.extend(
         ["Assigned_Ranks", f"Top{k}_Hits", "Miss_Count", "Max_Miss_Depth", "Rank_Sum", *exp_subjects]
     )
 
     rows: list[list[Any]] = []
-    for st in scenario["students"]:
+    for st in students_list:
         r: list[Any] = [st["class"], st["num"], st["id"], st["name"], st["chi_name"]]
         for asgn in st["assignments"]:
             r.extend([asgn["subject"], asgn["rank_ordinal"]])
@@ -217,7 +241,13 @@ def _student_table_rows(scenario: dict[str, Any], subjects: list[str]) -> tuple[
                 r.append(_format_order_val(asgn.get("merit_rank"), asgn.get("merit_raw"), val_type))
         r.append(st.get("external_elective", ""))
         if has_math_module:
-            r.append(str(st.get("math_module") or "").strip())
+            assigned_mm = str(
+                st.get("assigned_math_module") if "assigned_math_module" in st else (st.get("math_module") or "")
+            ).strip()
+            choice_mm = str(st.get("math_module_choice") or "").strip()
+            r.extend([choice_mm, assigned_mm, _format_math_status(st.get("math_choice_hit"))])
+            if has_math_order_col:
+                r.append(_format_order_val(st.get("math_order_rank"), st.get("math_raw_score"), math_val_type))
         r.extend(
             [
                 st["assigned_ranks_str"],
@@ -235,6 +265,9 @@ def _student_table_rows(scenario: dict[str, Any], subjects: list[str]) -> tuple[
 def _roster_table_rows(scenario: dict[str, Any]) -> tuple[list[str], list[list[Any]]]:
     merit_active = bool(scenario.get("merit_active"))
     val_type = scenario.get("merit_value_type")
+    ms = scenario.get("math_summary") or {}
+    math_val_type = ms.get("math_value_type") or val_type
+    has_math_ord = bool(ms.get("has_math_order"))
     header = ["Block", "Subject", "Class_Size", "Cap", "Class", "#", "ID", "Name", "姓名", "Preference_Rank", "Allocation_Order"]
     rows: list[list[Any]] = []
     for r in scenario["rosters"]:
@@ -254,6 +287,29 @@ def _roster_table_rows(scenario: dict[str, Any]) -> tuple[list[str], list[list[A
                 order_str,
             ]
         )
+    math_rosters = scenario.get("math_rosters") or {}
+    for mod in ("M1", "M2"):
+        for r in math_rosters.get(mod) or []:
+            ord_str = (
+                _format_order_val(r.get("math_order_rank"), r.get("math_raw_score"), math_val_type)
+                if has_math_ord
+                else ""
+            )
+            rows.append(
+                [
+                    "Ext Math",
+                    mod,
+                    r["class_size"],
+                    r["cap"],
+                    r["class"],
+                    r["num"],
+                    r["id"],
+                    r["name"],
+                    r["chi_name"],
+                    r.get("math_choice_hit") or r.get("preference_rank_ordinal") or "",
+                    ord_str,
+                ]
+            )
     return header, rows
 
 
@@ -457,6 +513,51 @@ def _build_summary_rows(
                 ]
             )
 
+    ms = scenario.get("math_summary")
+    if isinstance(ms, dict):
+        m_val_type = ms.get("math_value_type") or val_type
+        m_has_ord = bool(ms.get("has_math_order"))
+        rows.append([])
+        bold_rows.add(len(rows) + 1)
+        rows.append([
+            f"Extended Mathematics (M1 / M2) — Outside Elective Blocks ({ms.get('priority_source', 'Preferences only')})"
+        ])
+        header_rows.add(len(rows) + 1)
+        rows.append([
+            "Module", "Enrolled", "Cap", "Vacancies", "1st Demand", "Backup Demand",
+            "Utilization", "Cut-off Order",
+        ])
+        for mod, mk in (("M1", "m1"), ("M2", "m2")):
+            cap_v = int(ms.get(f"{mk}_cap", 36))
+            enr_v = int(ms.get(f"{mk}_enrolled", 0))
+            vac_v = max(0, cap_v - enr_v)
+            util_s = "Closed" if cap_v == 0 else f"{round(100.0 * enr_v / cap_v, 1)}%"
+            cut_s = (
+                _format_order_val(ms.get(f"{mk}_cutoff_rank"), ms.get(f"{mk}_cutoff_raw"), m_val_type)
+                if m_has_ord
+                else ""
+            )
+            rows.append([
+                mod,
+                enr_v,
+                cap_v,
+                vac_v,
+                int(ms.get(f"{mk}_1st_demand", 0)),
+                int(ms.get(f"{mk}_backup_demand", 0)),
+                util_s,
+                cut_s,
+            ])
+        rows.append([
+            "Outcomes",
+            f"1st: {ms.get('first_choice_hits', 0)}",
+            f"Backup: {ms.get('backup_hits', 0)}",
+            f"Unsuccessful: {ms.get('unsuccessful_count', 0)}",
+            f"Core only: {ms.get('core_only_count', 0)}",
+            f"Applicants: {ms.get('total_applicants', 0)}",
+            f"Envy: {ms.get('math_envy_count', 0)}",
+            ms.get("priority_source", "Preferences only"),
+        ])
+
     if scenario.get("tail_cases"):
         rows.append([])
         bold_rows.add(len(rows) + 1)
@@ -623,6 +724,10 @@ def build_xlsx_bytes(
     for bn in scenario["block_names"]:
         blk_rows = [ros_header] + [r for r in ros_body if r[0] == bn]
         sheets.append((sanitize_sheet_name(f"{bn} Rosters", used_names), build_worksheet_xml(blk_rows, {1})))
+
+    math_ros_rows = [r for r in ros_body if r[0] == "Ext Math"]
+    if math_ros_rows:
+        sheets.append((sanitize_sheet_name("M1-M2 Rosters", used_names), build_worksheet_xml([ros_header] + math_ros_rows, {1})))
 
     excl_students = scenario.get("excluded_students") or []
     if excl_students:
@@ -858,6 +963,7 @@ def _stage2_audit_table_rows(result: dict[str, Any]) -> tuple[list[str], list[li
     header = [
         "Appeal_ID",
         "Pair",
+        "Appeal_Type",
         "Class",
         "#",
         "ID",
@@ -882,10 +988,12 @@ def _stage2_audit_table_rows(result: dict[str, Any]) -> tuple[list[str], list[li
     for item in result.get("appeal_audit") or []:
         met = item.get("met_r1_cutoff")
         met_str = "Yes" if met is True else ("No" if met is False else "")
+        ap_type = "Math Module" if item.get("appeal_kind") == "math" else "Elective"
         rows.append(
             [
                 item.get("appeal_id", ""),
                 item.get("pair_index", 1),
+                ap_type,
                 item.get("class", ""),
                 item.get("num", ""),
                 item.get("student_id", ""),
@@ -991,7 +1099,19 @@ def _stage2_students_table_rows(result: dict[str, Any]) -> tuple[list[str], list
     has_prefs = bool(result.get("has_preference_ranks"))
     subjects = result.get("subjects") or []
     s2_students = result.get("students") or []
-    has_math_module = any(str(st.get("math_module") or "").strip() for st in s2_students)
+    has_math_module = any(
+        str(
+            st.get("math_module_choice")
+            or st.get("assigned_math_module")
+            or st.get("round1_math_module")
+            or st.get("math_module")
+            or ""
+        ).strip()
+        for st in s2_students
+    )
+    ms = result.get("math_summary") or {}
+    math_val_type = ms.get("math_value_type") or val_type
+    has_math_order_col = has_math_module and any(st.get("math_order_rank") is not None for st in s2_students)
 
     header: list[str] = ["Class", "#", "ID", "Name", "姓名"]
     for bn in block_names:
@@ -1000,7 +1120,9 @@ def _stage2_students_table_rows(result: dict[str, Any]) -> tuple[list[str], list
             header.append(f"{bn}_Order")
     header.append("External_Elective")
     if has_math_module:
-        header.append("Math_Module")
+        header.extend(["Math_Choice", "Math_Module", "Math_Status"])
+        if has_math_order_col:
+            header.append("Math_Order")
     header.extend(["Change_Status", "Assigned_Ranks", f"Top{k}_Hits", "Rank_Sum"])
     if has_prefs:
         header.extend(subjects)
@@ -1014,7 +1136,13 @@ def _stage2_students_table_rows(result: dict[str, Any]) -> tuple[list[str], list
                 r.append(_format_order_val(asgn.get("merit_rank"), asgn.get("merit_raw"), val_type))
         r.append(st.get("external_elective", ""))
         if has_math_module:
-            r.append(str(st.get("math_module") or "").strip())
+            assigned_mm = str(
+                st.get("assigned_math_module") if "assigned_math_module" in st else (st.get("math_module") or "")
+            ).strip()
+            choice_mm = str(st.get("math_module_choice") or "").strip()
+            r.extend([choice_mm, assigned_mm, _format_math_status(st.get("math_choice_hit"))])
+            if has_math_order_col:
+                r.append(_format_order_val(st.get("math_order_rank"), st.get("math_raw_score"), math_val_type))
         r.extend(
             [
                 st.get("change_status", "Unchanged"),
@@ -1065,6 +1193,33 @@ def _stage2_rosters_table_rows(result: dict[str, Any]) -> tuple[list[str], list[
                 r.get("change_status", "Unchanged"),
             ]
         )
+    ms = result.get("math_summary") or {}
+    m_has_ord = bool(ms.get("has_math_order"))
+    m_val_type = ms.get("math_value_type") or val_type
+    math_rosters = result.get("math_rosters") or {}
+    for mod in ("M1", "M2"):
+        for r in math_rosters.get(mod) or []:
+            ord_str = (
+                _format_order_val(r.get("math_order_rank"), r.get("math_raw_score"), m_val_type)
+                if m_has_ord
+                else ""
+            )
+            rows.append(
+                [
+                    "Ext Math",
+                    mod,
+                    r["class_size"],
+                    r["cap"],
+                    r["class"],
+                    r["num"],
+                    r["id"],
+                    r["name"],
+                    r["chi_name"],
+                    r.get("math_choice_hit") or r.get("preference_rank_ordinal") or "",
+                    ord_str,
+                    r.get("change_status", "Unchanged"),
+                ]
+            )
     return header, rows
 
 
@@ -1156,6 +1311,42 @@ def _build_stage2_summary_rows(result: dict[str, Any]) -> tuple[list[list[Any]],
     header_rows.add(len(rows) + 1)
     rows.append(enr_header)
     rows.extend(enr_rows)
+
+    s2_ms = result.get("math_summary")
+    if isinstance(s2_ms, dict):
+        m_val_type = s2_ms.get("math_value_type") or result.get("merit_value_type")
+        m_has_ord = bool(s2_ms.get("has_math_order"))
+        rows.append([])
+        bold_rows.add(len(rows) + 1)
+        rows.append([
+            f"Extended Mathematics (M1 / M2) Final Enrollment ({s2_ms.get('priority_source', 'Preferences only')})"
+        ])
+        header_rows.add(len(rows) + 1)
+        rows.append([
+            "Module", "Round1_Enrolled", "Final_Enrolled", "Delta", "Cap",
+            "Vacancies", "Utilization", "R1_Cutoff", "Final_Cutoff",
+        ])
+        for mod, mk in (("M1", "m1"), ("M2", "m2")):
+            cap_v = int(s2_ms.get(f"{mk}_cap", 36))
+            r1_e = int(s2_ms.get(f"r1_{mk}_enrolled", 0))
+            fin_e = int(s2_ms.get(f"{mk}_enrolled", 0))
+            d_v = fin_e - r1_e
+            d_s = f"+{d_v}" if d_v > 0 else str(d_v)
+            util_s = "Closed" if cap_v == 0 else f"{round(100.0 * fin_e / cap_v, 1)}%"
+            r1_cs = _format_order_val(s2_ms.get(f"r1_{mk}_cutoff_rank"), s2_ms.get(f"r1_{mk}_cutoff_raw"), m_val_type) if m_has_ord else ""
+            fn_cs = _format_order_val(s2_ms.get(f"{mk}_cutoff_rank"), s2_ms.get(f"{mk}_cutoff_raw"), m_val_type) if m_has_ord else ""
+            rows.append([mod, r1_e, fin_e, d_s, cap_v, max(0, cap_v - fin_e), util_s, r1_cs, fn_cs])
+        rows.append([
+            "Math Appeals",
+            f"Total: {s2_ms.get('appeals_total', 0)}",
+            f"Granted: {s2_ms.get('appeals_granted', 0)}",
+            f"Primary: {s2_ms.get('appeals_granted_primary', 0)}",
+            f"Backup: {s2_ms.get('appeals_granted_backup', 0)}",
+            f"Declined: {s2_ms.get('appeals_declined', 0)}",
+            f"Swaps: {s2_ms.get('swap_chains', 0)}",
+            f"Envy: {s2_ms.get('math_appellant_envy_count', 0)}",
+            "",
+        ])
 
     if result.get("swap_chains"):
         rows.append([])

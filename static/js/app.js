@@ -40,6 +40,8 @@ const state = {
   customWeightsCustomized: false,        // Included automatically in Compare all when true
   customWeightsShiftExt3: true,          // Map External-3rd 3rd+ choices to 4th+ backup weights
   subjectsConfig: [],
+  m1Cap: 36,
+  m2Cap: 36,
   results: null,          // Response from /api/solve
   resultsStale: false,
   activeScenarioSlug: null,
@@ -51,6 +53,8 @@ const state = {
     orderRawFile: null,
     orderFormulaDraft: createEmptyFormulaDraft(),
     capsOverride: {},
+    m1Cap: 36,
+    m2Cap: 36,
     blockSwapMode: "allow_block_swaps", // "allow_block_swaps" | "strict_lock"
     appealPriorityMode: "max_appeals",  // "max_appeals" | "merit_priority"
     appeals: [],
@@ -710,6 +714,69 @@ function populateChoicesPreviewClasses() {
   sel.value = prev === "all" || seen.has(prev) ? prev : "all";
 }
 
+const DEFAULT_MATH_CAP = 36;
+
+function parseMathCapInput(raw, fallback = DEFAULT_MATH_CAP) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
+  const n = parseInt(String(raw), 10);
+  if (Number.isNaN(n) || n < 0) return fallback;
+  return Math.min(500, n);
+}
+
+function normalizeMathChoiceClient(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const c = s.replace(/\s+/g, "").toUpperCase();
+  if (c === "M1" || c === "M2" || c === "M1>M2" || c === "M2>M1") return c;
+  const low = s.toLowerCase();
+  if (low === "prefer m1") return "M1>M2";
+  if (low === "prefer m2") return "M2>M1";
+  return "";
+}
+
+function formatMathChoiceShort(raw) {
+  const c = normalizeMathChoiceClient(raw);
+  if (c === "M1") return "M1 only";
+  if (c === "M2") return "M2 only";
+  if (c === "M1>M2") return "M1 (bak M2)";
+  if (c === "M2>M1") return "M2 (bak M1)";
+  return "";
+}
+
+function formatMathAppealText(mathAppeal, r1Mod) {
+  const cur = r1Mod === "M1" || r1Mod === "M2" ? r1Mod : "";
+  if (mathAppeal === "add_m1") return "Add M1";
+  if (mathAppeal === "add_m2") return "Add M2";
+  if (mathAppeal === "add_m1_b2") return "Add M1 (backup M2)";
+  if (mathAppeal === "add_m2_b1") return "Add M2 (backup M1)";
+  if (mathAppeal === "drop") return cur ? `Drop ${cur}` : "Drop module";
+  if (mathAppeal === "switch_m1_m2") return "Switch M1 to M2";
+  if (mathAppeal === "switch_m2_m1") return "Switch M2 to M1";
+  return "";
+}
+
+function buildS2MathAppealOptionsHtml(r1Mod, m1Cap, m2Cap) {
+  const cur = r1Mod === "M1" || r1Mod === "M2" ? r1Mod : "";
+  const m1Open = Number(m1Cap) > 0;
+  const m2Open = Number(m2Cap) > 0;
+  const opts = [`<option value="">No change</option>`];
+  if (cur === "M1") {
+    if (m2Open) opts.push(`<option value="switch_m1_m2">Switch M1 to M2</option>`);
+    opts.push(`<option value="drop">Drop M1</option>`);
+  } else if (cur === "M2") {
+    if (m1Open) opts.push(`<option value="switch_m2_m1">Switch M2 to M1</option>`);
+    opts.push(`<option value="drop">Drop M2</option>`);
+  } else {
+    if (m1Open) opts.push(`<option value="add_m1">Add M1</option>`);
+    if (m2Open) opts.push(`<option value="add_m2">Add M2</option>`);
+    if (m1Open && m2Open) {
+      opts.push(`<option value="add_m1_b2">Add M1 (backup M2)</option>`);
+      opts.push(`<option value="add_m2_b1">Add M2 (backup M1)</option>`);
+    }
+  }
+  return opts.join("");
+}
+
 function renderChoicesPreview() {
   const disc = $("choicesPreviewDisclosure");
   if (!disc) return;
@@ -780,10 +847,41 @@ function renderChoicesPreview() {
       filtered.length === rows.length ? `${rows.length} students` : `${filtered.length} of ${rows.length}`;
   }
 
+  const mathMetaEl = $("choicesPreviewMathMeta");
+  if (mathMetaEl) {
+    let m1First = 0;
+    let m2First = 0;
+    let m1Bak = 0;
+    let m2Bak = 0;
+    rows.forEach(({ st, isExcluded }) => {
+      if (isExcluded) return;
+      const mc = normalizeMathChoiceClient(st.math_module_choice || st.math_module);
+      if (mc === "M1") m1First += 1;
+      else if (mc === "M2") m2First += 1;
+      else if (mc === "M1>M2") {
+        m1First += 1;
+        m2Bak += 1;
+      } else if (mc === "M2>M1") {
+        m2First += 1;
+        m1Bak += 1;
+      }
+    });
+    if (m1First + m2First > 0) {
+      mathMetaEl.innerHTML = [
+        `<span class="tag">M1: ${m1First} 1st, ${m1Bak} backup</span>`,
+        `<span class="tag">M2: ${m2First} 1st, ${m2Bak} backup</span>`,
+      ].join("");
+      mathMetaEl.hidden = false;
+    } else {
+      mathMetaEl.innerHTML = "";
+      mathMetaEl.hidden = true;
+    }
+  }
+
   const tbody = $("choicesPreviewBody");
   if (!tbody) return;
   if (filtered.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="7" class="muted-cell">No matching students.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="muted-cell">No matching students.</td></tr>`;
     return;
   }
 
@@ -823,6 +921,10 @@ function renderChoicesPreview() {
         : isF4
           ? ` <span class="tag tag--accent">F4</span>`
           : "";
+      const mathShort = formatMathChoiceShort(st.math_module_choice || st.math_module);
+      const mathHtml = mathShort
+        ? `<span class="tag">${escapeHtml(mathShort)}</span>`
+        : `<span class="merit-note">—</span>`;
       return `
         <tr class="${isExcluded ? "is-row-excluded" : ""}">
           <td>${escapeHtml(cls)}</td>
@@ -832,6 +934,7 @@ function renderChoicesPreview() {
           <td>${primaryHtml}</td>
           <td class="choices-backups-cell">${backupsHtml}</td>
           <td>${extHtml}</td>
+          <td>${mathHtml}</td>
         </tr>
       `;
     })
@@ -1089,11 +1192,13 @@ function renderFormulaEditor({
       const isOff = offSubjects.has(subj);
       const isEdited = normalizeFormulaClient(curVal) !== normalizeFormulaClient(defVal);
       const isInvalid = Boolean(draft.errorSubject && draft.errorSubject === subj);
+      const ruleMeta = rules[idx] || {};
+      const dispSubj = ruleMeta.is_math_module ? "Math (M1/M2)" : subj;
       const offTag = isOff ? `<span class="tag tag--off">Off</span>` : "";
       return `
         <div class="formula-grid__row ${isOff ? "is-subject-off" : ""}" data-formula-subj="${escapeHtml(subj)}">
           <label class="formula-grid__subj" for="${inpId}">
-            <span class="formula-grid__subj-name" title="${escapeHtml(subj)}">${escapeHtml(subj)}</span>
+            <span class="formula-grid__subj-name" title="${escapeHtml(dispSubj)}">${escapeHtml(dispSubj)}</span>
             <span data-formula-off-slot="${escapeHtml(subj)}">${offTag}</span>
           </label>
           <input
@@ -1717,6 +1822,7 @@ function cancelF4Edit() {
   $("f4ChiNameInput").value = "";
   $("f4Ext3Input").value = "";
   $("f4Ext4Input").value = "";
+  if ($("f4MathModuleSelect")) $("f4MathModuleSelect").value = "";
   if (state.cohort) {
     renderF4RanksGrid(state.cohort.subjects.map((_, i) => i + 1));
   }
@@ -1744,6 +1850,9 @@ function handleSaveF4Repeater() {
   const ext4Raw = $("f4Ext4Input").value.trim();
   const ext3 = ext3Raw ? ext3Raw.split(/[,;]+/).map((x) => x.trim()).filter(Boolean) : [];
   const ext4 = ext4Raw ? ext4Raw.split(/[,;]+/).map((x) => x.trim()).filter(Boolean) : [];
+  const f4Math = $("f4MathModuleSelect")
+    ? normalizeMathChoiceClient($("f4MathModuleSelect").value)
+    : "";
 
   const activeEntries = [];
   const rawByIdx = new Map();
@@ -1785,6 +1894,8 @@ function handleSaveF4Repeater() {
     ranks,
     external_3rd: ext3,
     external_4th: ext4,
+    math_module: f4Math,
+    math_module_choice: f4Math,
     in_school_electives: null,
     excluded: false,
     priority_tier: 1,
@@ -1841,6 +1952,7 @@ function renderF4Table() {
         ...(rep.external_3rd || []).map((x) => `${x} (3rd)`),
         ...(rep.external_4th || []).map((x) => `${x} (4th)`),
       ].join(", ");
+      const f4MathShort = formatMathChoiceShort(rep.math_module_choice || rep.math_module);
       return `
         <tr>
           <td class="num"><span class="tag tag--accent">#${idx + 1}</span></td>
@@ -1850,6 +1962,7 @@ function renderF4Table() {
           </td>
           <td class="s2-slots-mono">${escapeHtml(top3)}</td>
           <td>${extParts ? `<span class="tag">${escapeHtml(extParts)}</span>` : "—"}</td>
+          <td>${f4MathShort ? `<span class="tag">${escapeHtml(f4MathShort)}</span>` : "—"}</td>
           <td>
             <div class="s2-actions-cell">
               <button type="button" class="btn btn--sm" data-edit-f4="${idx}">Edit</button>
@@ -1873,6 +1986,9 @@ function renderF4Table() {
       $("f4NameInput").value = rep.name;
       $("f4ChiNameInput").value = rep.chi_name || "";
       $("f4Ext3Input").value = (rep.external_3rd || []).join(", ");
+      if ($("f4MathModuleSelect")) {
+        $("f4MathModuleSelect").value = normalizeMathChoiceClient(rep.math_module_choice || rep.math_module);
+      }
       $("f4Ext4Input").value = (rep.external_4th || []).join(", ");
       renderF4RanksGrid(rep.ranks);
       $("btnAddF4Repeater").textContent = "Update F4 repeater";
@@ -2638,6 +2754,8 @@ async function handleRunOptimize() {
             }
           : {}),
         subjects_config: state.subjectsConfig,
+        m1_cap: parseMathCapInput($("m1CapInput") ? $("m1CapInput").value : state.m1Cap, DEFAULT_MATH_CAP),
+        m2_cap: parseMathCapInput($("m2CapInput") ? $("m2CapInput").value : state.m2Cap, DEFAULT_MATH_CAP),
         exhaustive,
         excluded_ids: part.excludedIds,
         excluded_reasons: part.excludedReasons,
@@ -2984,6 +3102,65 @@ function renderActiveScenarioViews(sc) {
     })
     .join("");
 
+  // 2b. Extended Mathematics (M1 / M2) summary panel (outside elective blocks)
+  const mathPanel = $("mathSummaryPanel");
+  const mathSum = sc.math_summary || null;
+  if (mathPanel && mathSum && (mathSum.has_math_data || mathSum.m1_cap !== DEFAULT_MATH_CAP || mathSum.m2_cap !== DEFAULT_MATH_CAP)) {
+    const mValType = mathSum.math_value_type || sc.merit_value_type;
+    const prioLbl = mathSum.priority_source || "Preferences only";
+    const metaTags = [
+      `<span class="tag ${mathSum.has_math_order ? "tag--accent" : ""}">${escapeHtml(prioLbl)}</span>`,
+      `<span class="tag">1st: ${mathSum.first_choice_hits || 0}</span>`,
+      `<span class="tag">Backup: ${mathSum.backup_hits || 0}</span>`,
+    ];
+    if ((mathSum.unsuccessful_count || 0) > 0) {
+      metaTags.push(`<span class="tag tag--error">Unsuccessful: ${mathSum.unsuccessful_count}</span>`);
+    }
+    if (mathSum.has_math_order) {
+      metaTags.push(`<span class="tag tag--success">Envy: ${mathSum.math_envy_count || 0}</span>`);
+    }
+    $("mathSummaryMeta").innerHTML = metaTags.join("");
+    const modRows = [
+      { mod: "M1", key: "m1" },
+      { mod: "M2", key: "m2" },
+    ];
+    $("mathSummaryBody").innerHTML = modRows
+      .map(({ mod, key }) => {
+        const capV = Number(mathSum[`${key}_cap`] ?? DEFAULT_MATH_CAP);
+        const enrV = Number(mathSum[`${key}_enrolled`] ?? 0);
+        const d1 = Number(mathSum[`${key}_1st_demand`] ?? 0);
+        const db = Number(mathSum[`${key}_backup_demand`] ?? 0);
+        const vac = Math.max(0, capV - enrV);
+        const statusHtml =
+          capV === 0
+            ? `<span class="tag tag--off">Closed</span>`
+            : enrV >= capV
+              ? `<span class="tag tag--accent">Full</span>`
+              : `<span class="tag">${vac} open</span>`;
+        const cutR = mathSum[`${key}_cutoff_rank`];
+        const cutW = mathSum[`${key}_cutoff_raw`];
+        const cutStr =
+          mathSum.has_math_order && cutR !== null && cutR !== undefined
+            ? formatOrderValue(cutR, cutW, mValType) || "—"
+            : "—";
+        return `
+          <tr>
+            <td class="subj-name">${mod}</td>
+            <td class="num">${enrV}</td>
+            <td class="num">${capV}</td>
+            <td class="num">${d1}</td>
+            <td class="num">${db}</td>
+            <td>${statusHtml}</td>
+            <td class="num">${escapeHtml(cutStr)}</td>
+          </tr>
+        `;
+      })
+      .join("");
+    mathPanel.hidden = false;
+  } else if (mathPanel) {
+    mathPanel.hidden = true;
+  }
+
   // 3. Per-subject cut-offs table
   const thCutoff = $("thCutoffDemand");
   thCutoff.textContent = sc.reduced_load_students > 0 ? "Primary demand" : `Top-${k} demand`;
@@ -3109,7 +3286,7 @@ function renderStudentsTable(sc) {
     if (rankFilter === "tail" && maxMissDepth < 2 && missCount < 2) return false;
     if (rankFilter === "ext" && !st.external_elective && stK >= k) return false;
     if (query) {
-      const hay = `${st.id_str} ${st.name} ${st.chi_name} ${st.class} ${st.external_elective || ""} ${st.math_module || ""}`.toLowerCase();
+      const hay = `${st.id_str} ${st.name} ${st.chi_name} ${st.class} ${st.external_elective || ""} ${st.math_module || ""} ${st.math_module_choice || ""} ${st.math_choice_hit || ""}`.toLowerCase();
       if (!hay.includes(query)) return false;
     }
     return true;
@@ -3128,7 +3305,9 @@ function renderStudentsTable(sc) {
   $("studentsFilterCount").textContent = `Showing ${filtered.length} of ${sc.n_students} students`;
 
   const primaryColLabel = sc.reduced_load_students > 0 ? "Primary" : `Top-${k}`;
-  const hasMath = sc.students.some((s) => Boolean(String(s.math_module || "").trim()));
+  const hasMath = sc.students.some((s) =>
+    Boolean(String(s.assigned_math_module || s.math_module || s.math_module_choice || "").trim())
+  );
   $("studentsTableHead").innerHTML = `
     <tr>
       <th scope="col">Class</th>
@@ -3179,9 +3358,31 @@ function renderStudentsTable(sc) {
       const extCell = st.external_elective
         ? `<span class="tag">${escapeHtml(st.external_elective)}</span>`
         : "";
-      const mathCell = hasMath
-        ? `<td>${st.math_module ? `<span class="tag">${escapeHtml(st.math_module)}</span>` : ""}</td>`
-        : "";
+      let mathCell = "";
+      if (hasMath) {
+        const assignedM = String(st.assigned_math_module ?? st.math_module ?? "").trim();
+        const choiceM = String(st.math_module_choice || "").trim();
+        const hitM = String(st.math_choice_hit || "").trim().toLowerCase();
+        const mOrdTxt =
+          st.math_order_rank !== null && st.math_order_rank !== undefined
+            ? formatOrderValue(
+                st.math_order_rank,
+                st.math_raw_score,
+                (sc.math_summary && sc.math_summary.math_value_type) || sc.merit_value_type
+              )
+            : "";
+        if (assignedM) {
+          const hitCls = hitM === "2nd" ? "rank-pill--miss" : "rank-pill--top";
+          const hitPill = hitM ? `<span class="rank-pill ${hitCls}">${escapeHtml(hitM)}</span>` : "";
+          const ordHtml = mOrdTxt ? `<span class="merit-note">${escapeHtml(mOrdTxt)}</span>` : "";
+          mathCell = `<td><span class="subj-cell"><span>${escapeHtml(assignedM)}</span>${hitPill}${ordHtml}</span></td>`;
+        } else if (hitM === "unsuccessful" && choiceM) {
+          const ordHtml = mOrdTxt ? `<span class="merit-note">${escapeHtml(mOrdTxt)}</span>` : "";
+          mathCell = `<td><span class="subj-cell"><span class="merit-note">Core</span><span class="rank-pill rank-pill--tail" title="Requested ${escapeHtml(choiceM)}">Missed ${escapeHtml(choiceM)}</span>${ordHtml}</span></td>`;
+        } else {
+          mathCell = `<td></td>`;
+        }
+      }
       const f4Badge = st.is_f4_repeater ? ` <span class="tag tag--accent">F4</span>` : "";
 
       return `
@@ -3202,17 +3403,28 @@ function renderStudentsTable(sc) {
     .join("");
 }
 
+function getCombinedScenarioRosters(sc) {
+  const base = Array.isArray(sc.rosters) ? sc.rosters : [];
+  const mr = sc.math_rosters || {};
+  const m1 = Array.isArray(mr.M1) ? mr.M1 : [];
+  const m2 = Array.isArray(mr.M2) ? mr.M2 : [];
+  return [...base, ...m1, ...m2];
+}
+
 function populateRosterFilters(sc) {
+  const combined = getCombinedScenarioRosters(sc);
+  const hasMathRoster = combined.some((r) => r.block === "Ext Math");
+  const blkOptions = [...sc.block_names, ...(hasMathRoster ? ["Ext Math"] : [])];
   const blkSel = $("rosterBlockSelect");
   const prevBlk = blkSel.value;
   blkSel.innerHTML =
     `<option value="all">All blocks</option>` +
-    sc.block_names.map((b) => `<option value="${escapeHtml(b)}">${escapeHtml(b)}</option>`).join("");
-  if (sc.block_names.includes(prevBlk)) blkSel.value = prevBlk;
+    blkOptions.map((b) => `<option value="${escapeHtml(b)}">${escapeHtml(b)}</option>`).join("");
+  if (blkOptions.includes(prevBlk)) blkSel.value = prevBlk;
 
   const subjSel = $("rosterSubjectSelect");
   const prevSubj = subjSel.value;
-  const subjs = Array.from(new Set(sc.rosters.map((r) => r.subject)));
+  const subjs = Array.from(new Set(combined.map((r) => r.subject)));
   subjSel.innerHTML =
     `<option value="all">All subjects</option>` +
     subjs.map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join("");
@@ -3224,8 +3436,9 @@ function renderRostersTable(sc) {
   const blkFilter = $("rosterBlockSelect").value;
   const subjFilter = $("rosterSubjectSelect").value;
   const k = sc.n_blocks;
+  const combined = getCombinedScenarioRosters(sc);
 
-  const filtered = sc.rosters.filter((r) => {
+  const filtered = combined.filter((r) => {
     if (blkFilter !== "all" && r.block !== blkFilter) return false;
     if (subjFilter !== "all" && r.subject !== subjFilter) return false;
     return true;
@@ -3233,18 +3446,29 @@ function renderRostersTable(sc) {
 
   $("rostersFilterCount").textContent = `Showing ${filtered.length} class enrollments`;
 
+  const mValType = (sc.math_summary && sc.math_summary.math_value_type) || sc.merit_value_type;
+  const mHasOrd = Boolean(sc.math_summary && sc.math_summary.has_math_order);
   $("rostersTableBody").innerHTML = filtered
     .map((r) => {
-      const rK = r.required_electives || k;
-      const pillCls =
-        r.preference_rank <= rK
-          ? "rank-pill--top"
-          : r.preference_rank === rK + 1
-            ? "rank-pill--miss"
-            : "rank-pill--tail";
-      const orderTxt = sc.merit_active
-        ? formatOrderValue(r.merit_rank, r.merit_raw, sc.merit_value_type) || ""
-        : "";
+      const isMathRow = r.block === "Ext Math";
+      let pillCls = "rank-pill--top";
+      let choiceLbl = r.preference_rank_ordinal || "";
+      if (isMathRow) {
+        const hit = String(r.math_choice_hit || r.preference_rank_ordinal || "").toLowerCase();
+        pillCls = hit === "2nd" ? "rank-pill--miss" : "rank-pill--top";
+        choiceLbl = r.math_choice_hit || choiceLbl;
+      } else {
+        const rK = r.required_electives || k;
+        pillCls =
+          r.preference_rank <= rK
+            ? "rank-pill--top"
+            : r.preference_rank === rK + 1
+              ? "rank-pill--miss"
+              : "rank-pill--tail";
+      }
+      const orderTxt = isMathRow
+        ? (mHasOrd ? formatOrderValue(r.math_order_rank ?? r.merit_rank, r.math_raw_score ?? r.merit_raw, mValType) || "" : "")
+        : (sc.merit_active ? formatOrderValue(r.merit_rank, r.merit_raw, sc.merit_value_type) || "" : "");
       return `
         <tr>
           <td>${escapeHtml(r.block)}</td>
@@ -3254,7 +3478,7 @@ function renderRostersTable(sc) {
           <td class="num">${escapeHtml(r.id_str)}</td>
           <td>${escapeHtml(r.name)}</td>
           <td>${escapeHtml(r.chi_name)}</td>
-          <td><span class="rank-pill ${pillCls}">${escapeHtml(r.preference_rank_ordinal)}</span></td>
+          <td><span class="rank-pill ${pillCls}">${escapeHtml(choiceLbl)}</span></td>
           <td class="num">${escapeHtml(orderTxt)}</td>
         </tr>
       `;
@@ -3414,6 +3638,17 @@ async function proceedToStage2FromScenario(slug) {
 function applyStage2Baseline(baseline, initialAppeals = null, { preserveFormulaOpen = false } = {}) {
   state.stage2.baseline = baseline;
   state.stage2.capsOverride = {};
+  const bMs = (baseline && baseline.math_summary) || {};
+  state.stage2.m1Cap = parseMathCapInput(
+    baseline && baseline.m1_cap !== undefined && baseline.m1_cap !== null ? baseline.m1_cap : bMs.m1_cap,
+    DEFAULT_MATH_CAP
+  );
+  state.stage2.m2Cap = parseMathCapInput(
+    baseline && baseline.m2_cap !== undefined && baseline.m2_cap !== null ? baseline.m2_cap : bMs.m2_cap,
+    DEFAULT_MATH_CAP
+  );
+  if ($("s2M1CapInput")) $("s2M1CapInput").value = String(state.stage2.m1Cap);
+  if ($("s2M2CapInput")) $("s2M2CapInput").value = String(state.stage2.m2Cap);
   state.stage2.results = null;
   state.stage2.editingIdx = null;
   syncFormulaDraftFromOrder(state.stage2.orderFormulaDraft, baseline ? baseline.order : null);
@@ -3447,6 +3682,11 @@ function applyStage2Baseline(baseline, initialAppeals = null, { preserveFormulaO
   }
   if (baseline.has_external_electives) {
     metaTags.push(`<span class="tag">${baseline.reduced_load_students} external 3rd</span>`);
+  }
+  if (bMs.has_math_data || (bMs.m1_enrolled || 0) > 0 || (bMs.m2_enrolled || 0) > 0) {
+    metaTags.push(
+      `<span class="tag">M1 ${bMs.m1_enrolled || 0}/${state.stage2.m1Cap}, M2 ${bMs.m2_enrolled || 0}/${state.stage2.m2Cap}</span>`
+    );
   }
   if (baseline.order && baseline.order.active) {
     metaTags.push(`<span class="tag tag--accent">Merit order active</span>`);
@@ -3704,18 +3944,29 @@ function renderS2SelectedStudentDetails(preset = null) {
   const ext4 = (st.external_4th || []).length
     ? `<span class="tag">4th Ext: ${escapeHtml(st.external_4th.join(", "))}</span>`
     : "";
-  $("s2StudentTimetable").innerHTML = `<span class="field__label">Round 1:</span> ${f4Tag} ${slotTags} ${ext4}`;
+  const stR1Math =
+    st.assigned_math_module === "M1" || st.assigned_math_module === "M2"
+      ? st.assigned_math_module
+      : st.math_module === "M1" || st.math_module === "M2"
+        ? st.math_module
+        : "";
+  const mathOrdNote =
+    st.math_order_rank !== null && st.math_order_rank !== undefined
+      ? `, ${formatOrderValue(st.math_order_rank, st.math_raw_score, (b.math_summary && b.math_summary.math_value_type) || b.merit_value_type)}`
+      : "";
+  const mathTag = `<span class="tag${stR1Math ? " tag--accent" : ""}">Math: ${escapeHtml((stR1Math || "Core") + mathOrdNote)}</span>`;
+  $("s2StudentTimetable").innerHTML = `<span class="field__label">Round 1:</span> ${f4Tag} ${slotTags} ${mathTag} ${ext4}`;
 
   const r1InSchool = st.round1_assignments.filter((a) => !a.is_external).map((a) => a.subject);
   const r1Set = new Set(r1InSchool);
   const hasFreeBlock = r1InSchool.length < b.n_blocks;
 
-  // Populate Drop 1 & Drop 2
+  // Populate Drop 1 & Drop 2 (include blank option so standalone Math module appeals are easy)
   const dropOptions = r1InSchool.map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`);
   if (hasFreeBlock) {
     dropOptions.push(`<option value="${DROP_NONE}">None (add 3rd in-school)</option>`);
   }
-  $("s2DropSelect").innerHTML = dropOptions.join("");
+  $("s2DropSelect").innerHTML = `<option value="">No elective change</option>` + dropOptions.join("");
   $("s2Drop2Select").innerHTML = `<option value="">None</option>` + dropOptions.join("");
 
   // Populate Add 1, Backup Add, and Add 2 (annotate with shifted rank & merit vs R1 cut-off)
@@ -3742,14 +3993,23 @@ function renderS2SelectedStudentDetails(preset = null) {
   if (r1InSchool.length >= 2) {
     addOpts.push(`<option value="${ADD_EXTERNAL_3RD}">External 3rd (free block)</option>`);
   }
-  $("s2AddSelect").innerHTML = addOpts.join("");
+  $("s2AddSelect").innerHTML = `<option value="">No elective change</option>` + addOpts.join("");
   $("s2BackupSelect").innerHTML = `<option value="">None</option>` + addOpts.join("");
   $("s2Add2Select").innerHTML = `<option value="">None</option>` + addOpts.join("");
 
+  const s2MathSel = $("s2MathAppealSelect");
+  if (s2MathSel) {
+    const curM1Cap = parseMathCapInput($("s2M1CapInput") ? $("s2M1CapInput").value : state.stage2.m1Cap, DEFAULT_MATH_CAP);
+    const curM2Cap = parseMathCapInput($("s2M2CapInput") ? $("s2M2CapInput").value : state.stage2.m2Cap, DEFAULT_MATH_CAP);
+    s2MathSel.innerHTML = buildS2MathAppealOptionsHtml(stR1Math, curM1Cap, curM2Cap);
+    s2MathSel.value = "";
+  }
+
   if (preset) {
-    if (preset.drop_subject) $("s2DropSelect").value = preset.drop_subject;
-    if (preset.add_subject) $("s2AddSelect").value = preset.add_subject;
+    $("s2DropSelect").value = preset.drop_subject || "";
+    $("s2AddSelect").value = preset.add_subject || "";
     $("s2BackupSelect").value = preset.backup_add || "";
+    if (s2MathSel) s2MathSel.value = preset.math_appeal || "";
     $("s2OverrideSelect").value = preset.override || "auto";
     $("s2NoteInput").value = preset.note || "";
     $("s2Drop2Select").value = preset.drop_subject_2 || "";
@@ -3764,7 +4024,10 @@ function cancelS2Edit() {
   $("s2EditingBadge").hidden = true;
   $("btnS2SaveAppeal").textContent = "Add to queue";
   $("btnS2CancelEdit").hidden = true;
+  $("s2DropSelect").value = "";
+  $("s2AddSelect").value = "";
   $("s2BackupSelect").value = "";
+  if ($("s2MathAppealSelect")) $("s2MathAppealSelect").value = "";
   $("s2OverrideSelect").value = "auto";
   $("s2NoteInput").value = "";
   $("s2Drop2Select").value = "";
@@ -3780,6 +4043,7 @@ async function handleS2SaveAppeal() {
   const drop1 = $("s2DropSelect").value;
   const add1 = $("s2AddSelect").value;
   const backup1 = $("s2BackupSelect").value || null;
+  const mathAppeal = $("s2MathAppealSelect") ? $("s2MathAppealSelect").value : "";
   const override = $("s2OverrideSelect").value || "auto";
   const note = $("s2NoteInput").value.trim();
   const drop2 = $("s2Drop2Select").value || null;
@@ -3800,6 +4064,7 @@ async function handleS2SaveAppeal() {
     backup_add: backup1,
     drop_subject_2: drop2,
     add_subject_2: add2,
+    math_appeal: mathAppeal,
     override,
     note,
   };
@@ -3819,12 +4084,13 @@ async function handleS2SaveAppeal() {
       state.stage2.appeals[state.stage2.editingIdx] = cleanItem;
       cancelS2Edit();
     } else {
-      // Avoid exact duplicate (student_id, drop_subject, add_subject)
+      // Avoid exact duplicate (student_id, drop_subject, add_subject, math_appeal)
       const dupIdx = state.stage2.appeals.findIndex(
         (a) =>
           a.student_id === cleanItem.student_id &&
-          a.drop_subject === cleanItem.drop_subject &&
-          a.add_subject === cleanItem.add_subject
+          (a.drop_subject || "") === (cleanItem.drop_subject || "") &&
+          (a.add_subject || "") === (cleanItem.add_subject || "") &&
+          (a.math_appeal || "") === (cleanItem.math_appeal || "")
       );
       if (dupIdx >= 0) {
         state.stage2.appeals[dupIdx] = cleanItem;
@@ -3833,7 +4099,10 @@ async function handleS2SaveAppeal() {
         state.stage2.appeals.push(cleanItem);
         helper.textContent = "Appeal added to queue.";
       }
+      $("s2DropSelect").value = "";
+      $("s2AddSelect").value = "";
       $("s2BackupSelect").value = "";
+      if ($("s2MathAppealSelect")) $("s2MathAppealSelect").value = "";
       $("s2OverrideSelect").value = "auto";
       $("s2NoteInput").value = "";
       $("s2Drop2Select").value = "";
@@ -3871,7 +4140,14 @@ function renderS2QueueTable() {
   const distinctStu = new Set(appeals.map((a) => a.student_id)).size;
   const forcedAppr = appeals.filter((a) => a.override === "force_approve").length;
   const forcedRej = appeals.filter((a) => a.override === "force_reject").length;
-  const totalPairs = appeals.reduce((acc, a) => acc + (a.drop_subject_2 && a.add_subject_2 ? 2 : 1), 0);
+  const totalPairs = appeals.reduce(
+    (acc, a) =>
+      acc +
+      (a.drop_subject && a.add_subject ? 1 : 0) +
+      (a.drop_subject_2 && a.add_subject_2 ? 1 : 0) +
+      (a.math_appeal ? 1 : 0),
+    0
+  );
   const forcedNote =
     forcedAppr || forcedRej ? `, ${forcedAppr} force approve, ${forcedRej} force reject` : "";
   $("s2QueueMeta").textContent = `${totalPairs} appeal request${totalPairs === 1 ? "" : "s"} across ${distinctStu} student${distinctStu === 1 ? "" : "s"}${forcedNote}.`;
@@ -3879,10 +4155,21 @@ function renderS2QueueTable() {
   tbody.innerHTML = appeals
     .map((ap, idx) => {
       const st = getS2StudentById(ap.student_id);
-      const r1Text = st
+      const stMath = st
+        ? (st.assigned_math_module === "M1" || st.assigned_math_module === "M2"
+            ? st.assigned_math_module
+            : st.math_module === "M1" || st.math_module === "M2"
+              ? st.math_module
+              : "")
+        : (ap.round1_math_module || "");
+      const r1TextBase = st
         ? st.round1_assignments.map((a) => `${a.block}: ${a.is_external ? "Free" : a.subject}`).join(", ")
         : "";
-      const mainMove = `${formatAppealSubjectDisplay(ap.drop_subject)} to ${formatAppealSubjectDisplay(ap.add_subject)}`;
+      const r1Text = ap.math_appeal ? `${r1TextBase}${r1TextBase ? "; " : ""}Math: ${stMath || "Core"}` : r1TextBase;
+      const hasElec = Boolean(ap.drop_subject && ap.add_subject);
+      const mainMoveHtml = hasElec
+        ? `<div class="subj-name">${escapeHtml(`${formatAppealSubjectDisplay(ap.drop_subject)} to ${formatAppealSubjectDisplay(ap.add_subject)}`)}</div>`
+        : "";
       const bakHtml = ap.backup_add
         ? `<div class="merit-note">Backup: ${escapeHtml(formatAppealSubjectDisplay(ap.backup_add))}</div>`
         : "";
@@ -3890,9 +4177,15 @@ function renderS2QueueTable() {
         ap.drop_subject_2 && ap.add_subject_2
           ? `<div class="merit-note">Pair 2: ${escapeHtml(formatAppealSubjectDisplay(ap.drop_subject_2))} to ${escapeHtml(formatAppealSubjectDisplay(ap.add_subject_2))}</div>`
           : "";
+      const mathApLbl = ap.math_appeal
+        ? (ap.math_appeal_display || formatMathAppealText(ap.math_appeal, stMath))
+        : "";
+      const mathApHtml = mathApLbl
+        ? `<div class="${hasElec ? "merit-note" : "subj-name"}"><span class="tag tag--accent">Math</span> ${escapeHtml(mathApLbl)}</div>`
+        : "";
 
       let meritCell = "—";
-      if (b && b.merit_active) {
+      if (hasElec && b && b.merit_active) {
         const mi = getS2MeritInfo(ap.student_id, ap.add_subject);
         if (mi && mi.rank !== null && mi.rank !== undefined) {
           const rankStr = formatOrderValue(mi.rank, mi.raw, mi.valueType);
@@ -3908,6 +4201,9 @@ function renderS2QueueTable() {
                 : "";
           meritCell = `${escapeHtml(rankStr + cutStr)} ${badge}`;
         }
+      } else if (ap.math_appeal && st && st.math_order_rank !== null && st.math_order_rank !== undefined) {
+        const mvt = (b && b.math_summary && b.math_summary.math_value_type) || (b && b.merit_value_type);
+        meritCell = escapeHtml(`Math ${formatOrderValue(st.math_order_rank, st.math_raw_score, mvt)}`);
       }
 
       const rowCls = state.stage2.editingIdx === idx ? ' class="is-active-row"' : "";
@@ -3919,9 +4215,10 @@ function renderS2QueueTable() {
           </td>
           <td class="s2-slots-mono">${escapeHtml(r1Text)}</td>
           <td>
-            <div class="subj-name">${escapeHtml(mainMove)}</div>
+            ${mainMoveHtml}
             ${bakHtml}
             ${pair2Html}
+            ${mathApHtml}
           </td>
           <td class="num">${meritCell}</td>
           <td>
@@ -3947,6 +4244,7 @@ function renderS2QueueTable() {
     sel.addEventListener("change", () => {
       const idx = Number(sel.dataset.overrideIdx);
       state.stage2.appeals[idx].override = sel.value;
+      state.stage2.appeals[idx].math_override = sel.value;
       renderS2QueueTable();
     });
   });
@@ -4169,6 +4467,8 @@ async function handleS2RunOptimize() {
         block_swap_mode: state.stage2.blockSwapMode,
         appeal_priority_mode: state.stage2.appealPriorityMode,
         class_caps_override: state.stage2.capsOverride,
+        m1_cap: parseMathCapInput($("s2M1CapInput") ? $("s2M1CapInput").value : state.stage2.m1Cap, DEFAULT_MATH_CAP),
+        m2_cap: parseMathCapInput($("s2M2CapInput") ? $("s2M2CapInput").value : state.stage2.m2Cap, DEFAULT_MATH_CAP),
       }),
     });
     state.stage2.results = res;
@@ -4291,12 +4591,19 @@ function renderS2AuditTable() {
 
   $("s2AuditBody").innerHTML = rows
     .map((item) => {
-      const reqMove = `${item.drop_display} to ${item.add_display}`;
+      const isMathAp = item.appeal_kind === "math";
+      const reqMove = isMathAp
+        ? (item.math_appeal_display || `${item.drop_display} to ${item.add_display}`)
+        : `${item.drop_display} to ${item.add_display}`;
+      const kindBadge = isMathAp ? `<span class="tag tag--accent">Math</span> ` : "";
       const bakLine = item.backup_display ? `<div class="merit-note">Backup: ${escapeHtml(item.backup_display)}</div>` : "";
       const ovLine = item.override !== "auto" ? `<div class="merit-note">Override: ${escapeHtml(item.override)}</div>` : "";
 
+      const showMerit = isMathAp
+        ? Boolean((res.math_summary && res.math_summary.has_math_order) && item.add_merit_display)
+        : Boolean(res.merit_active && item.add_merit_display);
       let meritHtml = "—";
-      if (res.merit_active && item.add_merit_display) {
+      if (showMerit) {
         const cutLine = item.add_r1_cutoff_display
           ? `<span class="s2-merit-cut">cut ${escapeHtml(item.add_r1_cutoff_display)}</span>`
           : "";
@@ -4322,7 +4629,7 @@ function renderS2AuditTable() {
           </td>
           <td class="s2-slots-mono">${escapeHtml(r1Slots)}</td>
           <td>
-            <div class="subj-name">${escapeHtml(reqMove)}</div>
+            <div class="subj-name">${kindBadge}${escapeHtml(reqMove)}</div>
             ${bakLine}
             ${ovLine}
           </td>
@@ -4341,9 +4648,14 @@ function renderS2ChangesTable() {
   if (!res) return;
   const f = state.stage2.changesFilter;
   const allChg = res.timetable_changes || [];
-  const rows = allChg.filter((c) => f === "all" || c.change_type === f);
+  const isAppealChg = (c) => c.change_type === "appeal_subject_change" || c.change_type === "math_module_change";
+  const rows = allChg.filter((c) => {
+    if (f === "all") return true;
+    if (f === "appeal_subject_change") return isAppealChg(c);
+    return c.change_type === f;
+  });
 
-  const appealCnt = allChg.filter((c) => c.change_type === "appeal_subject_change").length;
+  const appealCnt = allChg.filter(isAppealChg).length;
   const silentCnt = allChg.filter((c) => c.change_type === "silent_block_reslot").length;
   $("btnS2ChgAll").textContent = `All (${allChg.length})`;
   $("btnS2ChgAppeals").textContent = `Subject changes (${appealCnt})`;
@@ -4357,7 +4669,12 @@ function renderS2ChangesTable() {
 
   $("s2ChangesBody").innerHTML = rows
     .map((ch) => {
-      const badgeCls = ch.change_type === "appeal_subject_change" ? "tag--success" : "tag--swap";
+      const badgeCls =
+        ch.change_type === "appeal_subject_change"
+          ? "tag--success"
+          : ch.change_type === "math_module_change"
+            ? "tag--accent"
+            : "tag--swap";
       const chgLabel = String(ch.subject_change_str || "").replace(/\s*->\s*/g, " to ");
       const r1Slots = String(ch.round1_slots_str || "").replace(/\s*·\s*/g, ", ");
       const finalSlots = String(ch.final_slots_str || "").replace(/\s*·\s*/g, ", ");
@@ -4436,6 +4753,65 @@ function renderS2EnrollmentViews() {
     })
     .join("");
 
+  // Extended Mathematics (M1 / M2) updated enrollment & cut-offs
+  const s2MathPanel = $("s2MathSummaryPanel");
+  const s2Ms = res.math_summary || null;
+  if (s2MathPanel && s2Ms && (s2Ms.has_math_data || s2Ms.m1_cap !== DEFAULT_MATH_CAP || s2Ms.m2_cap !== DEFAULT_MATH_CAP)) {
+    const mvt = s2Ms.math_value_type || res.merit_value_type;
+    const mTags = [
+      `<span class="tag ${s2Ms.has_math_order ? "tag--accent" : ""}">${escapeHtml(s2Ms.priority_source || "Preferences only")}</span>`,
+    ];
+    if ((s2Ms.appeals_total || 0) > 0) {
+      mTags.push(`<span class="tag">Math appeals: ${s2Ms.appeals_granted || 0}/${s2Ms.appeals_total}</span>`);
+      if ((s2Ms.swap_chains || 0) > 0) {
+        mTags.push(`<span class="tag tag--swap">${s2Ms.swap_chains} swapped</span>`);
+      }
+      if (s2Ms.has_math_order) {
+        mTags.push(`<span class="tag tag--success">Math envy: ${s2Ms.math_appellant_envy_count || 0}</span>`);
+      }
+    }
+    $("s2MathSummaryMeta").innerHTML = mTags.join("");
+    $("s2MathSummaryBody").innerHTML = [
+      { mod: "M1", key: "m1" },
+      { mod: "M2", key: "m2" },
+    ]
+      .map(({ mod, key }) => {
+        const capV = Number(s2Ms[`${key}_cap`] ?? DEFAULT_MATH_CAP);
+        const r1E = Number(s2Ms[`r1_${key}_enrolled`] ?? 0);
+        const finE = Number(s2Ms[`${key}_enrolled`] ?? 0);
+        const dV = finE - r1E;
+        const dStr = dV > 0 ? `+${dV}` : String(dV);
+        const dCls = dV > 0 ? "delta-pos" : dV < 0 ? "delta-neg" : "";
+        const vac = Math.max(0, capV - finE);
+        const fillStr = capV === 0 ? "Closed" : `${s2Ms[`${key}_utilization_pct`] ?? 0}%`;
+        const r1Cut =
+          s2Ms.has_math_order && s2Ms[`r1_${key}_cutoff_rank`] !== null && s2Ms[`r1_${key}_cutoff_rank`] !== undefined
+            ? formatOrderValue(s2Ms[`r1_${key}_cutoff_rank`], s2Ms[`r1_${key}_cutoff_raw`], mvt)
+            : "—";
+        const finCut =
+          s2Ms.has_math_order && s2Ms[`${key}_cutoff_rank`] !== null && s2Ms[`${key}_cutoff_rank`] !== undefined
+            ? formatOrderValue(s2Ms[`${key}_cutoff_rank`], s2Ms[`${key}_cutoff_raw`], mvt)
+            : "—";
+        return `
+          <tr>
+            <td class="subj-name">${mod}</td>
+            <td class="num">${r1E}</td>
+            <td class="num">${finE}</td>
+            <td class="num ${dCls}">${dStr}</td>
+            <td class="num">${capV}</td>
+            <td class="num">${vac}</td>
+            <td class="num">${escapeHtml(fillStr)}</td>
+            <td class="num">${escapeHtml(r1Cut)}</td>
+            <td class="num">${escapeHtml(finCut)}</td>
+          </tr>
+        `;
+      })
+      .join("");
+    s2MathPanel.hidden = false;
+  } else if (s2MathPanel) {
+    s2MathPanel.hidden = true;
+  }
+
   // Tabular enrollment delta
   $("s2EnrollmentBody").innerHTML = (res.class_enrollment || [])
     .map((item) => {
@@ -4483,9 +4859,10 @@ function renderS2StudentsTable() {
   const filtered = (res.students || []).filter((st) => {
     if (clsF !== "all" && st.class !== clsF) return false;
     if (chgF === "changed" && st.change_status === "Unchanged") return false;
-    else if (chgF !== "all" && chgF !== "changed" && st.change_status !== chgF) return false;
+    else if (chgF === "Math Module Changed" && !st.math_changed && st.change_status !== "Math Module Changed") return false;
+    else if (chgF !== "all" && chgF !== "changed" && chgF !== "Math Module Changed" && st.change_status !== chgF) return false;
     if (q) {
-      const hay = `${st.id_str} ${st.name} ${st.chi_name} ${st.class} ${st.change_status} ${st.math_module || ""}`.toLowerCase();
+      const hay = `${st.id_str} ${st.name} ${st.chi_name} ${st.class} ${st.change_status} ${st.math_module || ""} ${st.round1_math_module || ""} ${st.math_module_choice || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -4494,7 +4871,9 @@ function renderS2StudentsTable() {
   $("s2StudentsCount").textContent = `Showing ${filtered.length} of ${res.n_students} students`;
 
   const s2Students = res.students || [];
-  const hasMath = s2Students.some((s) => Boolean(String(s.math_module || "").trim()));
+  const hasMath = s2Students.some((s) =>
+    Boolean(String(s.assigned_math_module || s.round1_math_module || s.math_module || s.math_module_choice || "").trim())
+  );
   const hasReduced = s2Students.some((s) => (s.required_electives || k) < k);
   const primaryColLabel = hasReduced ? "Primary" : `Top-${k}`;
 
@@ -4517,11 +4896,13 @@ function renderS2StudentsTable() {
     .map((st) => {
       const stK = st.required_electives || k;
       const statusBadge =
-        st.change_status === "Appeal Changed"
-          ? `<span class="tag tag--success">Appeal Changed</span>`
-          : st.change_status === "Silent Block Re-slot"
-            ? `<span class="tag tag--swap">Silent Re-slot</span>`
-            : `<span class="merit-note">Unchanged</span>`;
+        st.change_status === "Appeal Changed" || st.change_status === "Appeal + Math"
+          ? `<span class="tag tag--success">${escapeHtml(st.change_status)}</span>`
+          : st.change_status === "Math Module Changed"
+            ? `<span class="tag tag--accent">Math Changed</span>`
+            : st.change_status === "Silent Block Re-slot" || st.change_status === "Math + Re-slot"
+              ? `<span class="tag tag--swap">${escapeHtml(st.change_status === "Silent Block Re-slot" ? "Silent Re-slot" : st.change_status)}</span>`
+              : `<span class="merit-note">Unchanged</span>`;
       const blkCells = st.assignments
         .map((a) => {
           const tdCls = a.changed ? ' class="is-changed-slot"' : "";
@@ -4551,7 +4932,19 @@ function renderS2StudentsTable() {
           <td>${statusBadge}</td>
           ${blkCells}
           <td>${st.external_elective ? `<span class="tag">${escapeHtml(st.external_elective)}</span>` : ""}</td>
-          ${hasMath ? `<td>${st.math_module ? `<span class="tag">${escapeHtml(st.math_module)}</span>` : ""}</td>` : ""}
+          ${
+            hasMath
+              ? (() => {
+                  const fm = String(st.assigned_math_module ?? st.math_module ?? "").trim();
+                  const rm = String(st.round1_math_module || "").trim();
+                  const tdCls = st.math_changed ? ' class="is-changed-slot"' : "";
+                  if (st.math_changed) {
+                    return `<td${tdCls}><span class="subj-cell"><span class="tag tag--accent">${escapeHtml(fm || "Core")}</span><span class="merit-note">was ${escapeHtml(rm || "Core")}</span></span></td>`;
+                  }
+                  return `<td>${fm ? `<span class="tag">${escapeHtml(fm)}</span>` : ""}</td>`;
+                })()
+              : ""
+          }
           <td class="num">${st.topk_hits}/${stK}</td>
         </tr>
       `;
@@ -4760,6 +5153,8 @@ function collectPortalSettingsFromForm() {
     external3rdOptions: splitCsvList($("portalExt3Input").value),
     external4thOptions: splitCsvList($("portalExt4Input").value),
     askMathModule: Boolean($("portalAskMathCheck").checked),
+    m1Cap: parseMathCapInput($("portalM1CapInput") ? $("portalM1CapInput").value : state.m1Cap, DEFAULT_MATH_CAP),
+    m2Cap: parseMathCapInput($("portalM2CapInput") ? $("portalM2CapInput").value : state.m2Cap, DEFAULT_MATH_CAP),
     stage: $("portalStageSelect").value || "closed",
     stage1Deadline: datetimeLocalToIso($("portalS1DeadlineInput").value),
     stage2Deadline: datetimeLocalToIso($("portalS2DeadlineInput").value),
@@ -4798,6 +5193,12 @@ function applyPortalConfigToForm(cfg) {
     $("portalExt4Input").value = ps.external4thOptions.join(", ");
   }
   $("portalAskMathCheck").checked = ps.askMathModule !== false;
+  if ($("portalM1CapInput")) {
+    $("portalM1CapInput").value = String(parseMathCapInput(ps.m1Cap, state.m1Cap ?? DEFAULT_MATH_CAP));
+  }
+  if ($("portalM2CapInput")) {
+    $("portalM2CapInput").value = String(parseMathCapInput(ps.m2Cap, state.m2Cap ?? DEFAULT_MATH_CAP));
+  }
   $("portalS1DeadlineInput").value = isoToDatetimeLocal(ps.stage1Deadline);
   $("portalS2DeadlineInput").value = isoToDatetimeLocal(ps.stage2Deadline);
   $("portalAnnouncementInput").value = ps.announcement || "";
@@ -5702,6 +6103,20 @@ function init() {
     scheduleLocalOfferedSubjectsSync({ immediate: true });
   });
 
+  const syncStage1MathCap = (inputId, stateKey, portalInputId) => {
+    const el = $(inputId);
+    if (!el) return;
+    el.addEventListener("change", () => {
+      const v = parseMathCapInput(el.value, DEFAULT_MATH_CAP);
+      el.value = String(v);
+      state[stateKey] = v;
+      if ($(portalInputId)) $(portalInputId).value = String(v);
+      if (state.results) setStage1ResultsStale(true);
+    });
+  };
+  syncStage1MathCap("m1CapInput", "m1Cap", "portalM1CapInput");
+  syncStage1MathCap("m2CapInput", "m2Cap", "portalM2CapInput");
+
   $("btnModeCohort").addEventListener("click", () => setAllocationMode("cohort_satisfaction"));
   $("btnModeMerit").addEventListener("click", () => setAllocationMode("strict_merit"));
   $("scoringTargetSelect").addEventListener("change", (e) => {
@@ -5781,9 +6196,29 @@ function init() {
   $("btnS2SwapStrict").addEventListener("click", () => setS2BlockSwapMode("strict_lock"));
   $("btnS2PrioMax").addEventListener("click", () => setS2AppealPriorityMode("max_appeals"));
   $("btnS2PrioMerit").addEventListener("click", () => setS2AppealPriorityMode("merit_priority"));
+  const syncS2MathCap = (inputId, stateKey) => {
+    const el = $(inputId);
+    if (!el) return;
+    el.addEventListener("change", () => {
+      const v = parseMathCapInput(el.value, DEFAULT_MATH_CAP);
+      el.value = String(v);
+      state.stage2[stateKey] = v;
+      renderS2SelectedStudentDetails();
+    });
+  };
+  syncS2MathCap("s2M1CapInput", "m1Cap");
+  syncS2MathCap("s2M2CapInput", "m2Cap");
+
   $("btnS2ResetCaps").addEventListener("click", () => {
     state.stage2.capsOverride = {};
+    const b = state.stage2.baseline;
+    const bMs = (b && b.math_summary) || {};
+    state.stage2.m1Cap = parseMathCapInput(b && b.m1_cap !== undefined ? b.m1_cap : bMs.m1_cap, DEFAULT_MATH_CAP);
+    state.stage2.m2Cap = parseMathCapInput(b && b.m2_cap !== undefined ? b.m2_cap : bMs.m2_cap, DEFAULT_MATH_CAP);
+    if ($("s2M1CapInput")) $("s2M1CapInput").value = String(state.stage2.m1Cap);
+    if ($("s2M2CapInput")) $("s2M2CapInput").value = String(state.stage2.m2Cap);
     renderS2CapsTable();
+    renderS2SelectedStudentDetails();
   });
 
   $("s2StudentSearch").addEventListener("input", () => renderS2StudentPicker());

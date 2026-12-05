@@ -550,9 +550,16 @@ class TestEndToEndAnnualWorkflow(unittest.TestCase):
             "content_base64": base64.b64encode(backup_csv_bytes).decode("ascii"),
         })
         reparsed_cohort = json.loads(reparse_raw)
-        expected_math_by_id = {m["id_str"]: m["math_module"] for m in active_roster_meta if m["id_str"] not in pending_ids}
+        canon_map = {"M1": "M1", "M2": "M2", "Prefer M1": "M1>M2", "Prefer M2": "M2>M1", "Neither": "", "": ""}
+        expected_math_choice_by_id = {
+            m["id_str"]: canon_map[m["math_module"]] for m in active_roster_meta if m["id_str"] not in pending_ids
+        }
+        expected_math_by_id = {
+            sid: (ch.split(">")[0] if ch else "") for sid, ch in expected_math_choice_by_id.items()
+        }
         for st in reparsed_cohort["students"]:
-            self.assertEqual(st["math_module"], expected_math_by_id[st["id_str"]])
+            self.assertEqual(st["math_module"], expected_math_choice_by_id[st["id_str"]])
+            self.assertEqual(st["math_module_choice"], expected_math_choice_by_id[st["id_str"]])
 
         pulled_cohort = pulled["cohort"]
 
@@ -616,6 +623,8 @@ class TestEndToEndAnnualWorkflow(unittest.TestCase):
                 "priority_rank": 2, "math_module": "M1",
             },
         ]
+        expected_math_choice_by_id["250001"] = "M2"
+        expected_math_choice_by_id["250002"] = "M1"
         expected_math_by_id["250001"] = "M2"
         expected_math_by_id["250002"] = "M1"
         custom_weights = [100, 90, 80, 40, 20, 10, 5, 0, -25]
@@ -668,8 +677,10 @@ class TestEndToEndAnnualWorkflow(unittest.TestCase):
         self.assertNotIn(absent_sid, {s["id_str"] for s in sc_cw["students"]})
         self.assertTrue(sc_cw["formula_customized"])
         self.assertEqual(sc_cw["tie_breaker"], "PHY")
-        # math_module preserved on all 44 students including F4 repeaters!
+        # math_module_choice & assigned math_module preserved on all 44 students including F4 repeaters!
         for st in sc_cw["students"]:
+            self.assertEqual(st["math_module_choice"], expected_math_choice_by_id[st["id_str"]])
+            self.assertEqual(st["assigned_math_module"], expected_math_by_id[st["id_str"]])
             self.assertEqual(st["math_module"], expected_math_by_id[st["id_str"]])
 
         # D3. Strict merit with custom weights + shift_ext3=False -> 0 justified envy, F4 protected at ranks 1..2
@@ -717,14 +728,20 @@ class TestEndToEndAnnualWorkflow(unittest.TestCase):
         self.assertIn("PHY", summary_text)
 
         all_stu_hdr = sheets_s1["All Students"][0]
+        self.assertIn("Math_Choice", all_stu_hdr)
         self.assertIn("Math_Module", all_stu_hdr)
+        self.assertIn("Math_Status", all_stu_hdr)
+        self.assertIn("Math_Order", all_stu_hdr)
+        mc_col = all_stu_hdr.index("Math_Choice")
         mm_col = all_stu_hdr.index("Math_Module")
         id_col = all_stu_hdr.index("ID")
         xlsx_math_map = {str(r[id_col]): str(r[mm_col] or "") for r in sheets_s1["All Students"][1:]}
+        xlsx_choice_map = {str(r[id_col]): str(r[mc_col] or "") for r in sheets_s1["All Students"][1:]}
         for sid, exp_mm in expected_math_by_id.items():
             if sid == absent_sid:
                 continue
             self.assertEqual(xlsx_math_map[sid], exp_mm)
+            self.assertEqual(xlsx_choice_map[sid], expected_math_choice_by_id[sid])
 
         with zipfile.ZipFile(io.BytesIO(s1_zip), "r") as zf:
             names = set(zf.namelist())
@@ -785,9 +802,11 @@ class TestEndToEndAnnualWorkflow(unittest.TestCase):
             self.assertEqual(rs["required_electives"], 2)
             self.assertEqual(sum(1 for a in rs["round1_assignments"] if a["is_external"]), 1)
             self.assertIn(m["ext3"], rs["external_3rd"])
-        # math_module survived saved .xlsx reload!
+        # Both math_module_choice and assigned math_module survived saved .xlsx reload!
         for sid, rs in reload_by_id.items():
             self.assertEqual(rs["math_module"], expected_math_by_id[sid])
+            self.assertEqual(rs["assigned_math_module"], expected_math_by_id[sid])
+            self.assertEqual(rs["math_module_choice"], expected_math_choice_by_id[sid])
 
         # F2. Live handoff preserves custom Master Marksheet formula order into Stage 2
         _, live_raw, _ = self._post_json("/api/stage2/baseline-from-scenario", {

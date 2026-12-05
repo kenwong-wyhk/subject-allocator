@@ -131,6 +131,38 @@ service cloud.firestore {
         || (data[key] is string && data[key].size() <= maxLen);
     }
 
+    function isValidMathModuleChoice(data) {
+      return !('mathModule' in data)
+        || data.mathModule == null
+        || (data.mathModule is string
+          && data.mathModule in [
+            '',
+            'M1',
+            'M2',
+            'M1>M2',
+            'M2>M1',
+            'Neither',
+            'Prefer M1',
+            'Prefer M2'
+          ]);
+    }
+
+    function isValidMathAppealValue(data) {
+      return !('mathAppeal' in data)
+        || data.mathAppeal == null
+        || (data.mathAppeal is string
+          && data.mathAppeal in [
+            '',
+            'add_m1',
+            'add_m2',
+            'add_m1_b2',
+            'add_m2_b1',
+            'drop',
+            'switch_m1_m2',
+            'switch_m2_m1'
+          ]);
+    }
+
     function isValidSubmission(studentId) {
       let d = request.resource.data;
       let offered = publicConfig().offeredSubjects;
@@ -164,6 +196,7 @@ service cloud.firestore {
         && d.email.size() <= 120
         && isValidRankPermutation(d.ranks, offered.size())
         && optionalShortString(d, 'mathModule', 120)
+        && isValidMathModuleChoice(d)
         && optionalShortString(d, 'external3rd', 120)
         && optionalShortString(d, 'external4th', 120)
         && optionalShortString(d, 'clientNote', 120)
@@ -207,6 +240,7 @@ service cloud.firestore {
         && d.ranks.size() <= 20
         && isValidRankPermutation(d.ranks, d.ranks.size())
         && optionalShortString(d, 'mathModule', 120)
+        && isValidMathModuleChoice(d)
         && optionalShortString(d, 'external3rd', 120)
         && optionalShortString(d, 'external4th', 120)
         && optionalShortString(d, 'clientNote', 120)
@@ -224,6 +258,9 @@ service cloud.firestore {
     function isValidAppeal(studentId) {
       let d = request.resource.data;
       let offered = publicConfig().offeredSubjects;
+      let hasDrop = ('dropSubject' in d) && d.dropSubject is string && d.dropSubject.size() > 0;
+      let hasAdd = ('addSubject' in d) && d.addSubject is string && d.addSubject.size() > 0;
+      let hasMath = ('mathAppeal' in d) && d.mathAppeal is string && d.mathAppeal.size() > 0;
       return offered is list
         && d.keys().hasOnly([
           'studentId',
@@ -233,13 +270,14 @@ service cloud.firestore {
           'backupAdd',
           'dropSubject2',
           'addSubject2',
+          'mathAppeal',
           'note',
           'parentDiscussed',
           'submittedAt',
           'updatedAt'
         ])
         && !('override' in d)
-        && d.keys().hasAll(['studentId', 'email', 'dropSubject', 'addSubject', 'parentDiscussed', 'submittedAt'])
+        && d.keys().hasAll(['studentId', 'email', 'parentDiscussed', 'submittedAt'])
         && d.parentDiscussed == true
         && d.studentId is string
         && d.studentId == studentId
@@ -250,22 +288,28 @@ service cloud.firestore {
           || d.email.lower() == request.auth.token.email.lower()
         )
         && d.email.size() <= 120
-        && d.dropSubject is string
-        && d.dropSubject.size() > 0
-        && d.dropSubject.size() <= 80
-        && d.addSubject is string
-        && d.addSubject.size() > 0
-        && d.addSubject.size() <= 80
-        && d.dropSubject != d.addSubject
-        && isOfferedAppealAdd(d.addSubject, offered)
+        && optionalShortString(d, 'dropSubject', 80)
+        && optionalShortString(d, 'addSubject', 80)
+        && optionalShortString(d, 'mathAppeal', 40)
+        && isValidMathAppealValue(d)
+        && (hasDrop == hasAdd)
+        && (hasDrop || hasMath)
+        && (
+          !hasDrop
+          || (
+            d.dropSubject != d.addSubject
+            && isOfferedAppealAdd(d.addSubject, offered)
+          )
+        )
         && optionalShortString(d, 'backupAdd', 80)
-        && (!('backupAdd' in d) || d.backupAdd == null || d.backupAdd == '' || (d.backupAdd in offered && d.backupAdd != d.dropSubject && d.backupAdd != d.addSubject))
+        && (!('backupAdd' in d) || d.backupAdd == null || d.backupAdd == '' || (hasDrop && d.backupAdd in offered && d.backupAdd != d.dropSubject && d.backupAdd != d.addSubject))
         && optionalShortString(d, 'dropSubject2', 80)
         && optionalShortString(d, 'addSubject2', 80)
         && (
           !('dropSubject2' in d) || d.dropSubject2 == null || d.dropSubject2 == ''
           || (
-            ('addSubject2' in d)
+            hasDrop
+            && ('addSubject2' in d)
             && d.addSubject2 is string
             && d.addSubject2.size() > 0
             && d.dropSubject2 != d.addSubject2
@@ -275,7 +319,8 @@ service cloud.firestore {
         && (
           !('addSubject2' in d) || d.addSubject2 == null || d.addSubject2 == ''
           || (
-            ('dropSubject2' in d)
+            hasDrop
+            && ('dropSubject2' in d)
             && d.dropSubject2 is string
             && d.dropSubject2.size() > 0
           )
@@ -344,11 +389,19 @@ service cloud.firestore {
           'external3rdOptions',
           'external4thOptions',
           'askMathModule',
+          'm1Cap',
+          'm2Cap',
           'stage',
           'stage1Deadline',
           'stage2Deadline',
           'announcement'
         ])
+        && (!('m1Cap' in request.resource.data)
+          || request.resource.data.m1Cap == null
+          || (request.resource.data.m1Cap is int && request.resource.data.m1Cap >= 0 && request.resource.data.m1Cap <= 500))
+        && (!('m2Cap' in request.resource.data)
+          || request.resource.data.m2Cap == null
+          || (request.resource.data.m2Cap is int && request.resource.data.m2Cap >= 0 && request.resource.data.m2Cap <= 500))
         && (!('offeredSubjects' in request.resource.data)
           || (request.resource.data.offeredSubjects is list
             && request.resource.data.offeredSubjects.size() <= 20))

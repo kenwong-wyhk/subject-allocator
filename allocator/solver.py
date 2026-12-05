@@ -23,7 +23,16 @@ import math
 import time
 from typing import Any
 
-from .parsers import prepare_cohort_and_order, rank_ordinal, student_required_electives
+from .parsers import (
+    DEFAULT_MATH_MODULE_CAP,
+    MATH_ORDER_KEY,
+    normalize_math_module_cap,
+    normalize_math_module_choice,
+    parse_math_module_prefs,
+    prepare_cohort_and_order,
+    rank_ordinal,
+    student_required_electives,
+)
 
 # ---------------------------------------------------------------------------
 # Cost functions & unoffered-subject rank shifting
@@ -1607,6 +1616,362 @@ def solve_layout_merit_priority(
 # ---------------------------------------------------------------------------
 
 
+def solve_math_modules(
+    students: list[dict[str, Any]],
+    m1_cap: int = DEFAULT_MATH_MODULE_CAP,
+    m2_cap: int = DEFAULT_MATH_MODULE_CAP,
+    order_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Allocate Mathematics Extended Part (M1 / M2) independently of X1..X3 elective blocks.
+
+    - When Math priority order is loaded (Master Marksheet `MATH` formula or explicit `Math` /
+      `M1` / `M2` order), runs exact student-proposing Deferred Acceptance (equivalent to
+      top-down Serial Dictatorship when M1 and M2 share the unified `Math` order), guaranteeing
+      0 justified Math envy regardless of the X1..X3 allocation mode.
+    - When in `Preferences only` mock mode (no Math order loaded), lexicographically maximizes
+      1st-choice hits, then 2nd-choice backup hits within `m1_cap` and `m2_cap`, breaking ties
+      deterministically (F4 repeaters first, then cohort order).
+    """
+    cap_m1 = normalize_math_module_cap(m1_cap, default=DEFAULT_MATH_MODULE_CAP)
+    cap_m2 = normalize_math_module_cap(m2_cap, default=DEFAULT_MATH_MODULE_CAP)
+    caps = {"M1": cap_m1, "M2": cap_m2}
+    n_students = len(students)
+
+    choices: list[str] = []
+    prefs_list: list[list[str]] = []
+    m1_only_cnt = m2_only_cnt = m1_b2_cnt = m2_b1_cnt = core_only_cnt = 0
+    for st in students:
+        raw_c = (
+            st.get("math_module_choice")
+            if st.get("math_module_choice") not in (None, "")
+            else (st.get("math_module") if "math_module" in st else st.get("mathModule"))
+        )
+        c = normalize_math_module_choice(raw_c)
+        choices.append(c)
+        prefs_list.append(parse_math_module_prefs(c))
+        if c == "M1":
+            m1_only_cnt += 1
+        elif c == "M2":
+            m2_only_cnt += 1
+        elif c == "M1>M2":
+            m1_b2_cnt += 1
+        elif c == "M2>M1":
+            m2_b1_cnt += 1
+        else:
+            core_only_cnt += 1
+
+    # Detect whether Math priority order is active
+    is_ord_active = bool(order_data and order_data.get("active"))
+    ord_ranks = (order_data.get("order_ranks") or {}) if is_ord_active else {}
+    ord_raw = (order_data.get("order_raw") or {}) if is_ord_active else {}
+    top_math_ranks = (order_data.get("math_order_ranks") or {}) if is_ord_active else {}
+    top_math_raw = (order_data.get("math_order_raw") or {}) if is_ord_active else {}
+    val_type = (order_data.get("value_type") or "rank") if is_ord_active else None
+
+    has_unified = any(ord_ranks.get(st["id_str"], {}).get(MATH_ORDER_KEY) is not None for st in students) or any(
+        top_math_ranks.get(st["id_str"]) is not None for st in students
+    )
+    has_m1_col = any(ord_ranks.get(st["id_str"], {}).get("M1") is not None for st in students)
+    has_m2_col = any(ord_ranks.get(st["id_str"], {}).get("M2") is not None for st in students)
+    has_math_order = bool(
+        is_ord_active
+        and (
+            order_data.get("has_math_order")
+            or has_unified
+            or has_m1_col
+            or has_m2_col
+        )
+    )
+    # Guard against empty order dicts claiming has_math_order=True
+    if has_math_order and not (has_unified or has_m1_col or has_m2_col):
+        has_math_order = False
+
+    def _det_key(i: int) -> tuple[int, int, int]:
+        st = students[i]
+        is_f4 = 0 if (st.get("is_f4_repeater") or int(st.get("priority_tier") or 2) == 1) else 1
+        pr = int(st["priority_rank"]) if st.get("priority_rank") is not None else 10**6
+        return (is_f4, pr, i)
+
+    rank_for_mod: dict[str, list[int | None]] = {"M1": [None] * n_students, "M2": [None] * n_students}
+    raw_for_mod: dict[str, list[Any]] = {"M1": [None] * n_students, "M2": [None] * n_students}
+    display_rank: list[int | None] = [None] * n_students
+    display_raw: list[Any] = [None] * n_students
+
+    if has_math_order:
+        for i, st in enumerate(students):
+            sid = st["id_str"]
+            sr = ord_ranks.get(sid, {})
+            sw = ord_raw.get(sid, {})
+            u_rank = sr.get(MATH_ORDER_KEY)
+            u_raw = sw.get(MATH_ORDER_KEY)
+            if u_rank is None and sid in top_math_ranks:
+                u_rank = top_math_ranks.get(sid)
+                u_raw = top_math_raw.get(sid)
+            m1_r = sr.get("M1") if has_m1_col and sr.get("M1") is not None else (u_rank if u_rank is not None else sr.get("M2"))
+            m1_w = sw.get("M1") if has_m1_col and sr.get("M1") is not None else (u_raw if u_rank is not None else sw.get("M2"))
+            m2_r = sr.get("M2") if has_m2_col and sr.get("M2") is not None else (u_rank if u_rank is not None else sr.get("M1"))
+            m2_w = sw.get("M2") if has_m2_col and sr.get("M2") is not None else (u_raw if u_rank is not None else sw.get("M1"))
+            rank_for_mod["M1"][i] = int(m1_r) if m1_r is not None else (n_students + 1)
+            rank_for_mod["M2"][i] = int(m2_r) if m2_r is not None else (n_students + 1)
+            raw_for_mod["M1"][i] = m1_w
+            raw_for_mod["M2"][i] = m2_w
+            if u_rank is not None:
+                display_rank[i] = int(u_rank)
+                display_raw[i] = u_raw
+            else:
+                first_p = prefs_list[i][0] if prefs_list[i] else "M1"
+                display_rank[i] = rank_for_mod[first_p][i]
+                display_raw[i] = raw_for_mod[first_p][i]
+
+    assigned: list[str] = [""] * n_students
+
+    if has_math_order:
+        # Exact student-proposing Gale-Shapley Deferred Acceptance
+        # (identical to top-down Serial Dictatorship when M1 and M2 share unified Math rank)
+        next_prop = [0] * n_students
+        held_by: dict[str, list[int]] = {"M1": [], "M2": []}
+        free_students = [i for i in range(n_students) if prefs_list[i]]
+
+        def _mod_key(mod: str, stu_i: int) -> tuple[int, int, int, int]:
+            mr = rank_for_mod[mod][stu_i]
+            dk = _det_key(stu_i)
+            return (mr if mr is not None else n_students + 1, dk[0], dk[1], dk[2])
+
+        while free_students:
+            proposals: dict[str, list[int]] = {"M1": [], "M2": []}
+            for i in free_students:
+                if next_prop[i] < len(prefs_list[i]):
+                    mod = prefs_list[i][next_prop[i]]
+                    next_prop[i] += 1
+                    proposals[mod].append(i)
+            next_free: list[int] = []
+            for mod in ("M1", "M2"):
+                if not proposals[mod]:
+                    continue
+                pool = held_by[mod] + proposals[mod]
+                pool.sort(key=lambda idx: _mod_key(mod, idx))
+                cap_k = caps[mod]
+                held_by[mod] = pool[:cap_k] if cap_k > 0 else []
+                rejected = pool[cap_k:] if cap_k > 0 else pool
+                for r_i in rejected:
+                    if next_prop[r_i] < len(prefs_list[r_i]):
+                        next_free.append(r_i)
+            free_students = next_free
+
+        for mod in ("M1", "M2"):
+            for i in held_by[mod]:
+                assigned[i] = mod
+                display_rank[i] = rank_for_mod[mod][i]
+                display_raw[i] = raw_for_mod[mod][i]
+    else:
+        # Preferences-only mock mode: exact lexicographic max (1st-choice hits, backup hits)
+        # with deterministic tie-breaking (F4 repeaters first, then cohort order).
+        m1_first = sorted([i for i in range(n_students) if prefs_list[i] and prefs_list[i][0] == "M1"], key=_det_key)
+        m2_first = sorted([i for i in range(n_students) if prefs_list[i] and prefs_list[i][0] == "M2"], key=_det_key)
+        m1_bak = [i for i in m1_first if len(prefs_list[i]) == 2]
+        m2_bak = [i for i in m2_first if len(prefs_list[i]) == 2]
+
+        def _fill_with_spill(
+            over_all: list[int],
+            over_bak: list[int],
+            over_mod: str,
+            over_cap: int,
+            under_all: list[int],
+            under_mod: str,
+            under_cap: int,
+        ) -> None:
+            for i in under_all:
+                assigned[i] = under_mod
+            rem_under = max(0, under_cap - len(under_all))
+            overflow = max(0, len(over_all) - over_cap)
+            spill = min(overflow, rem_under, len(over_bak))
+            max_bak_in_over = len(over_bak) - spill
+            over_bak_set = set(over_bak)
+            taken_over = 0
+            taken_bak_over = 0
+            placed_over: set[int] = set()
+            for i in over_all:
+                if taken_over >= over_cap:
+                    break
+                if i in over_bak_set and taken_bak_over >= max_bak_in_over:
+                    continue
+                assigned[i] = over_mod
+                placed_over.add(i)
+                taken_over += 1
+                if i in over_bak_set:
+                    taken_bak_over += 1
+            spilled = 0
+            for i in over_bak:
+                if spilled >= spill:
+                    break
+                if i not in placed_over:
+                    assigned[i] = under_mod
+                    spilled += 1
+
+        if len(m1_first) <= cap_m1 and len(m2_first) <= cap_m2:
+            for i in m1_first:
+                assigned[i] = "M1"
+            for i in m2_first:
+                assigned[i] = "M2"
+        elif len(m1_first) >= cap_m1 and len(m2_first) >= cap_m2:
+            for i in m1_first[:cap_m1]:
+                assigned[i] = "M1"
+            for i in m2_first[:cap_m2]:
+                assigned[i] = "M2"
+        elif len(m2_first) > cap_m2:
+            _fill_with_spill(m2_first, m2_bak, "M2", cap_m2, m1_first, "M1", cap_m1)
+        else:
+            _fill_with_spill(m1_first, m1_bak, "M1", cap_m1, m2_first, "M2", cap_m2)
+
+    # Compute hits, envy audit, cut-offs, and rosters
+    hits: list[str] = [""] * n_students
+    first_hits = backup_hits = unsuccessful_cnt = 0
+    admitted_idx: dict[str, list[int]] = {"M1": [], "M2": []}
+    for i in range(n_students):
+        prefs = prefs_list[i]
+        mod = assigned[i]
+        if mod:
+            admitted_idx[mod].append(i)
+        if not prefs:
+            hits[i] = ""
+        elif mod and mod == prefs[0]:
+            hits[i] = "1st"
+            first_hits += 1
+        elif mod and len(prefs) > 1 and mod == prefs[1]:
+            hits[i] = "2nd"
+            backup_hits += 1
+        else:
+            hits[i] = "unsuccessful"
+            unsuccessful_cnt += 1
+
+    math_envy_count = 0
+    if has_math_order:
+        for i in range(n_students):
+            prefs = prefs_list[i]
+            if not prefs:
+                continue
+            cur = assigned[i]
+            for mod in prefs:
+                if mod == cur:
+                    break
+                if caps[mod] <= 0:
+                    continue
+                if len(admitted_idx[mod]) < caps[mod]:
+                    math_envy_count += 1
+                    continue
+                ri = rank_for_mod[mod][i]
+                if ri is None:
+                    continue
+                if any((rank_for_mod[mod][j] or (n_students + 1)) > ri for j in admitted_idx[mod]):
+                    math_envy_count += 1
+
+    def _cutoff_for(mod: str) -> tuple[int | None, Any]:
+        if not has_math_order or not admitted_idx[mod]:
+            return None, None
+        worst_i = max(admitted_idx[mod], key=lambda idx: rank_for_mod[mod][idx] or 0)
+        return rank_for_mod[mod][worst_i], raw_for_mod[mod][worst_i]
+
+    m1_cut_r, m1_cut_raw = _cutoff_for("M1")
+    m2_cut_r, m2_cut_raw = _cutoff_for("M2")
+
+    math_rosters: dict[str, list[dict[str, Any]]] = {"M1": [], "M2": []}
+    for mod in ("M1", "M2"):
+        members = sorted(
+            admitted_idx[mod],
+            key=lambda idx: (str(students[idx]["class"]), int(students[idx]["num"]), str(students[idx]["id_str"])),
+        )
+        cls_sz = len(members)
+        for idx in members:
+            st = students[idx]
+            math_rosters[mod].append(
+                {
+                    "block": "Ext Math",
+                    "subject": mod,
+                    "base_subject": mod,
+                    "class_size": cls_sz,
+                    "cap": caps[mod],
+                    "class": st["class"],
+                    "num": st["num"],
+                    "id": st["id"],
+                    "id_str": st["id_str"],
+                    "name": st["name"],
+                    "chi_name": st["chi_name"],
+                    "is_f4_repeater": bool(st.get("is_f4_repeater")),
+                    "math_module_choice": choices[idx],
+                    "math_choice_hit": hits[idx],
+                    "preference_rank": 1 if hits[idx] == "1st" else (2 if hits[idx] == "2nd" else None),
+                    "preference_rank_ordinal": hits[idx],
+                    "math_order_rank": rank_for_mod[mod][idx] if has_math_order else None,
+                    "math_raw_score": raw_for_mod[mod][idx] if has_math_order else None,
+                    "merit_rank": rank_for_mod[mod][idx] if has_math_order else None,
+                    "merit_raw": raw_for_mod[mod][idx] if has_math_order else None,
+                }
+            )
+
+    m1_enr = len(admitted_idx["M1"])
+    m2_enr = len(admitted_idx["M2"])
+    m1_1st = m1_only_cnt + m1_b2_cnt
+    m2_1st = m2_only_cnt + m2_b1_cnt
+    total_app = m1_1st + m2_1st
+
+    per_student = [
+        {
+            "math_module_choice": choices[i],
+            "assigned_math_module": assigned[i],
+            "math_module": assigned[i],
+            "math_choice_hit": hits[i],
+            "math_order_rank": display_rank[i] if has_math_order else None,
+            "math_raw_score": display_raw[i] if has_math_order else None,
+        }
+        for i in range(n_students)
+    ]
+
+    math_summary = {
+        "m1_cap": cap_m1,
+        "m2_cap": cap_m2,
+        "m1_enrolled": m1_enr,
+        "m2_enrolled": m2_enr,
+        "m1_vacancies": max(0, cap_m1 - m1_enr),
+        "m2_vacancies": max(0, cap_m2 - m2_enr),
+        "m1_utilization_pct": round(100.0 * m1_enr / cap_m1, 1) if cap_m1 > 0 else 0.0,
+        "m2_utilization_pct": round(100.0 * m2_enr / cap_m2, 1) if cap_m2 > 0 else 0.0,
+        "m1_1st_demand": m1_1st,
+        "m2_1st_demand": m2_1st,
+        "m1_backup_demand": m2_b1_cnt,
+        "m2_backup_demand": m1_b2_cnt,
+        "m1_only_count": m1_only_cnt,
+        "m2_only_count": m2_only_cnt,
+        "m1_backup_m2_count": m1_b2_cnt,
+        "m2_backup_m1_count": m2_b1_cnt,
+        "core_only_count": core_only_cnt,
+        "total_applicants": total_app,
+        "first_choice_hits": first_hits,
+        "backup_hits": backup_hits,
+        "unsuccessful_count": unsuccessful_cnt,
+        "m1_cutoff_rank": m1_cut_r,
+        "m1_cutoff_raw": m1_cut_raw,
+        "m2_cutoff_rank": m2_cut_r,
+        "m2_cutoff_raw": m2_cut_raw,
+        "m1_oversubscribed": cap_m1 > 0 and m1_1st > cap_m1,
+        "m2_oversubscribed": cap_m2 > 0 and m2_1st > cap_m2,
+        "m1_full": cap_m1 > 0 and m1_enr >= cap_m1,
+        "m2_full": cap_m2 > 0 and m2_enr >= cap_m2,
+        "math_envy_count": math_envy_count,
+        "has_math_order": has_math_order,
+        "math_value_type": val_type if has_math_order else None,
+        "priority_source": "Math result" if has_math_order else "Preferences only",
+        "has_math_data": total_app > 0 or m1_enr > 0 or m2_enr > 0,
+    }
+
+    return {
+        "m1_cap": cap_m1,
+        "m2_cap": cap_m2,
+        "math_summary": math_summary,
+        "math_rosters": math_rosters,
+        "per_student": per_student,
+    }
+
+
 def package_scenario_result(
     slug: str,
     label: str,
@@ -1643,6 +2008,10 @@ def package_scenario_result(
     formula_customized: bool = False,
     rank_weights: list[int | float] | None = None,
     custom_weights_shift_ext3: bool = True,
+    m1_cap: int = DEFAULT_MATH_MODULE_CAP,
+    m2_cap: int = DEFAULT_MATH_MODULE_CAP,
+    math_allocation: dict[str, Any] | None = None,
+    order_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble full structured dashboard & export payload for one solved scenario."""
     n_blocks = len(block_names)
@@ -1651,6 +2020,12 @@ def package_scenario_result(
     m_offered = n_subj
     excluded_list = list(excluded_subjects or [])
     excluded_students_list = list(excluded_students or [])
+    math_alloc = (
+        math_allocation
+        if math_allocation is not None
+        else solve_math_modules(students, m1_cap=m1_cap, m2_cap=m2_cap, order_data=order_data)
+    )
+    math_per_student = math_alloc["per_student"]
 
     # Effective merit matrix for envy audit (even if blank, use deterministic fallback only when merit_active)
     assign_subjs = [stu_opts[i][assign[i]][3] for i in range(n_students)]
@@ -1816,7 +2191,12 @@ def package_scenario_result(
             "external_3rd": ext_3rd,
             "external_4th": ext_4th,
             "external_elective": external_label,
-            "math_module": str(st.get("math_module") or "").strip(),
+            "math_module_choice": math_per_student[i]["math_module_choice"],
+            "assigned_math_module": math_per_student[i]["assigned_math_module"],
+            "math_module": math_per_student[i]["assigned_math_module"],
+            "math_choice_hit": math_per_student[i]["math_choice_hit"],
+            "math_order_rank": math_per_student[i]["math_order_rank"],
+            "math_raw_score": math_per_student[i]["math_raw_score"],
             "assignments": block_assignments,
             "assigned_ranks_str": " / ".join(rank_ordinal(r) for r in sorted_rs),
             "topk_hits": topk_hits,
@@ -2065,6 +2445,10 @@ def package_scenario_result(
         "justified_envy_count": len(envy_list),
         "justified_envy_details": envy_summary,
         "subject_cutoffs": subject_cutoffs,
+        "m1_cap": math_alloc["m1_cap"],
+        "m2_cap": math_alloc["m2_cap"],
+        "math_summary": math_alloc["math_summary"],
+        "math_rosters": math_alloc["math_rosters"],
         "blocks": blocks_summary,
         "tail_cases": tail_cases,
         "students": student_rows,
@@ -2113,6 +2497,8 @@ def solve_scenarios(
     order_data: dict[str, Any] | None = None,
     rank_weights: list[float] | None = None,
     custom_weights_shift_ext3: bool | None = None,
+    m1_cap: int | None = None,
+    m2_cap: int | None = None,
 ) -> dict[str, Any]:
     """Run full multi-scenario optimization according to user configuration.
 
@@ -2175,6 +2561,11 @@ def solve_scenarios(
     shift_ext3 = parse_bool_flag(raw_shift_ext3, default=True, field_name="custom_weights_shift_ext3")
     if scoring_target == "custom_weights" and normalized_rank_weights is None:
         raise ValueError("rank_weights is required when scoring_target is 'custom_weights'.")
+
+    raw_m1_cap = m1_cap if m1_cap is not None else (config.get("m1_cap") if "m1_cap" in config else config.get("m1Cap"))
+    raw_m2_cap = m2_cap if m2_cap is not None else (config.get("m2_cap") if "m2_cap" in config else config.get("m2Cap"))
+    eff_m1_cap = normalize_math_module_cap(raw_m1_cap, default=DEFAULT_MATH_MODULE_CAP)
+    eff_m2_cap = normalize_math_module_cap(raw_m2_cap, default=DEFAULT_MATH_MODULE_CAP)
 
     exhaustive = bool(config.get("exhaustive", False))
     time_budget = float(config.get("time_budget_seconds", 25.0))
@@ -2240,6 +2631,12 @@ def solve_scenarios(
     mm_tie_breaker = order_data.get("tie_breaker") if is_mm_order else None
     mm_formula_customized = bool(order_data.get("is_customized")) if is_mm_order else False
     merit_mat, merit_active = _build_merit_matrix(students, subjects, order_ranks)
+    math_allocation = solve_math_modules(
+        students=students,
+        m1_cap=eff_m1_cap,
+        m2_cap=eff_m2_cap,
+        order_data=order_data,
+    )
 
     scenarios: list[dict[str, Any]] = []
     infeasible_notes: list[str] = []
@@ -2578,6 +2975,9 @@ def solve_scenarios(
                         formula_customized=mm_formula_customized,
                         rank_weights=combo_weights,
                         custom_weights_shift_ext3=shift_ext3,
+                        m1_cap=eff_m1_cap,
+                        m2_cap=eff_m2_cap,
+                        math_allocation=math_allocation,
                     )
                 )
         else:
@@ -2687,6 +3087,9 @@ def solve_scenarios(
                     formula_customized=mm_formula_customized,
                     rank_weights=combo_weights,
                     custom_weights_shift_ext3=shift_ext3,
+                    m1_cap=eff_m1_cap,
+                    m2_cap=eff_m2_cap,
+                    math_allocation=math_allocation,
                 )
             )
 
@@ -2699,6 +3102,9 @@ def solve_scenarios(
         "scoring_target": scoring_target,
         "rank_weights": list(normalized_rank_weights) if normalized_rank_weights is not None else None,
         "custom_weights_shift_ext3": shift_ext3,
+        "m1_cap": eff_m1_cap,
+        "m2_cap": eff_m2_cap,
+        "math_summary": math_allocation["math_summary"],
         "block_names": block_names,
         "n_blocks": n_blocks,
         "subjects": subjects,

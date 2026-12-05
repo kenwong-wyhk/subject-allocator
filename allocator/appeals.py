@@ -35,8 +35,15 @@ from typing import Any
 
 from .parsers import (
     ADD_EXTERNAL_3RD,
+    DEFAULT_MATH_MODULE_CAP,
     DROP_NONE,
+    MATH_ORDER_KEY,
     format_appeal_subject_display,
+    format_math_appeal_display,
+    normalize_assigned_math_module,
+    normalize_math_module_cap,
+    normalize_math_module_choice,
+    parse_math_module_prefs,
     rank_ordinal,
     validate_appeals,
 )
@@ -286,12 +293,960 @@ def _format_order_val(rank: int | None, raw: Any, val_type: str | None) -> str:
     return f"#{rank}"
 
 
+def _solve_math_appeals(
+    students: list[dict[str, Any]],
+    clean_appeals: list[dict[str, Any]],
+    stu_idx_by_id: dict[str, int],
+    m1_cap: int,
+    m2_cap: int,
+    appeal_priority_mode: str,
+    order_obj: dict[str, Any] | None,
+    baseline_math_summary: dict[str, Any] | None,
+    merit_value_type: str | None,
+    existing_swap_chain_count: int,
+) -> dict[str, Any]:
+    """Solve Stage 2 Mathematics Extended Part (M1 / M2) add, drop, and switch appeals to exact optimality.
+
+    Independent of X1..X3 timetable blocks (zero cross-block conflict):
+    - Non-appealing students and force-rejected math appellants keep their Round 1 assigned module.
+    - Handles freed seats from drops and cyclic M1 <-> M2 swaps at full capacity.
+    - Supports Auto / Force Approve / Force Reject overrides with clear conflict errors.
+    - Prioritizes scarce seats by Math priority rank (merit_priority enforces strict Math priority;
+      max_appeals maximizes (primary, backup) granted appeals breaking ties by Math rank).
+    """
+    n_students = len(students)
+    cap1 = normalize_math_module_cap(m1_cap, default=DEFAULT_MATH_MODULE_CAP)
+    cap2 = normalize_math_module_cap(m2_cap, default=DEFAULT_MATH_MODULE_CAP)
+    caps = {"M1": cap1, "M2": cap2}
+
+    r1_math: list[str] = []
+    math_choices: list[str] = []
+    for st in students:
+        rm = normalize_assigned_math_module(
+            st.get("assigned_math_module") if "assigned_math_module" in st else st.get("math_module")
+        )
+        rc = normalize_math_module_choice(
+            st.get("math_module_choice") if "math_module_choice" in st else (st.get("math_module") or rm)
+        )
+        r1_math.append(rm)
+        math_choices.append(rc)
+
+    r1_m1_enr = sum(1 for m in r1_math if m == "M1")
+    r1_m2_enr = sum(1 for m in r1_math if m == "M2")
+
+    # Resolve Math priority ranks from attached order_obj or student math_order_rank metadata
+    ord_active = bool(order_obj and order_obj.get("active"))
+    ord_ranks = (order_obj.get("order_ranks") or {}) if ord_active else {}
+    ord_raw = (order_obj.get("order_raw") or {}) if ord_active else {}
+    top_mr = (order_obj.get("math_order_ranks") or {}) if ord_active else {}
+    top_mw = (order_obj.get("math_order_raw") or {}) if ord_active else {}
+
+    has_unified = ord_active and (
+        any(ord_ranks.get(st["id_str"], {}).get(MATH_ORDER_KEY) is not None for st in students)
+        or any(top_mr.get(st["id_str"]) is not None for st in students)
+    )
+    has_m1_col = ord_active and any(ord_ranks.get(st["id_str"], {}).get("M1") is not None for st in students)
+    has_m2_col = ord_active and any(ord_ranks.get(st["id_str"], {}).get("M2") is not None for st in students)
+    has_stu_mr = any(st.get("math_order_rank") is not None for st in students)
+    has_math_order = bool(has_unified or has_m1_col or has_m2_col or has_stu_mr)
+
+    rank_for_mod: dict[str, list[int | None]] = {"M1": [None] * n_students, "M2": [None] * n_students}
+    raw_for_mod: dict[str, list[Any]] = {"M1": [None] * n_students, "M2": [None] * n_students}
+    disp_rank: list[int | None] = [None] * n_students
+    disp_raw: list[Any] = [None] * n_students
+
+    if has_math_order:
+        for i, st in enumerate(students):
+            sid = st["id_str"]
+            sr = ord_ranks.get(sid, {})
+            sw = ord_raw.get(sid, {})
+            u_r = sr.get(MATH_ORDER_KEY)
+            u_w = sw.get(MATH_ORDER_KEY)
+            if u_r is None and sid in top_mr:
+                u_r = top_mr.get(sid)
+                u_w = top_mw.get(sid)
+            if u_r is None and not (has_m1_col or has_m2_col) and st.get("math_order_rank") is not None:
+                u_r = st.get("math_order_rank")
+                u_w = st.get("math_raw_score")
+            m1_r = sr.get("M1") if (has_m1_col and sr.get("M1") is not None) else (u_r if u_r is not None else sr.get("M2"))
+            m1_w = sw.get("M1") if (has_m1_col and sr.get("M1") is not None) else (u_w if u_r is not None else sw.get("M2"))
+            m2_r = sr.get("M2") if (has_m2_col and sr.get("M2") is not None) else (u_r if u_r is not None else sr.get("M1"))
+            m2_w = sw.get("M2") if (has_m2_col and sr.get("M2") is not None) else (u_w if u_r is not None else sw.get("M1"))
+            rank_for_mod["M1"][i] = int(m1_r) if m1_r is not None else (n_students + 1)
+            rank_for_mod["M2"][i] = int(m2_r) if m2_r is not None else (n_students + 1)
+            raw_for_mod["M1"][i] = m1_w
+            raw_for_mod["M2"][i] = m2_w
+            if u_r is not None:
+                disp_rank[i] = int(u_r)
+                disp_raw[i] = u_w
+            elif r1_math[i] in ("M1", "M2"):
+                disp_rank[i] = rank_for_mod[r1_math[i]][i]
+                disp_raw[i] = raw_for_mod[r1_math[i]][i]
+            else:
+                disp_rank[i] = rank_for_mod["M1"][i]
+                disp_raw[i] = raw_for_mod["M1"][i]
+
+    def _f4_flag(stu_i: int) -> int:
+        st = students[stu_i]
+        return 0 if (st.get("is_f4_repeater") or int(st.get("priority_tier") or 2) == 1) else 1
+
+    def _prio_num(stu_i: int, mod: str) -> int:
+        if has_math_order and mod in ("M1", "M2"):
+            rv = rank_for_mod[mod][stu_i]
+            if rv is not None:
+                return int(rv)
+        if _f4_flag(stu_i) == 0:
+            pr = students[stu_i].get("priority_rank")
+            return int(pr) if pr is not None else (stu_i + 1)
+        return (n_students + 10) + stu_i
+
+    def _item_key(item: dict[str, Any], mod: str | None = None) -> tuple[int, int, int, int]:
+        si = item["student_idx"]
+        tmod = mod or item["primary_target"] or item["r1_math"] or "M1"
+        pr_v = int(students[si]["priority_rank"]) if students[si].get("priority_rank") is not None else 10**6
+        return (_prio_num(si, tmod), _f4_flag(si), pr_v, si)
+
+    # Round 1 cut-offs
+    bms = baseline_math_summary or {}
+    r1_m1_admitted = [i for i in range(n_students) if r1_math[i] == "M1" and rank_for_mod["M1"][i] is not None]
+    r1_m2_admitted = [i for i in range(n_students) if r1_math[i] == "M2" and rank_for_mod["M2"][i] is not None]
+    r1_m1_cut_r = max((rank_for_mod["M1"][i] or 0) for i in r1_m1_admitted) if r1_m1_admitted else bms.get("m1_cutoff_rank")
+    r1_m1_cut_w = raw_for_mod["M1"][max(r1_m1_admitted, key=lambda i: rank_for_mod["M1"][i] or 0)] if r1_m1_admitted else bms.get("m1_cutoff_raw")
+    r1_m2_cut_r = max((rank_for_mod["M2"][i] or 0) for i in r1_m2_admitted) if r1_m2_admitted else bms.get("m2_cutoff_rank")
+    r1_m2_cut_w = raw_for_mod["M2"][max(r1_m2_admitted, key=lambda i: rank_for_mod["M2"][i] or 0)] if r1_m2_admitted else bms.get("m2_cutoff_raw")
+
+    math_items: list[dict[str, Any]] = []
+    for ap in clean_appeals:
+        ma = str(ap.get("math_appeal") or "").strip()
+        if not ma:
+            continue
+        si = stu_idx_by_id[ap["student_id"]]
+        rm = r1_math[si]
+        ov = str(ap.get("math_override") or ap.get("override") or "auto").strip().lower()
+        if ov not in ("auto", "force_approve", "force_reject"):
+            ov = "auto"
+        if ma == "drop":
+            pt, bt = "", None
+        elif ma == "add_m1":
+            pt, bt = "M1", None
+        elif ma == "add_m2":
+            pt, bt = "M2", None
+        elif ma == "add_m1_b2":
+            pt, bt = "M1", "M2"
+        elif ma == "add_m2_b1":
+            pt, bt = "M2", "M1"
+        elif ma == "switch_m1_m2":
+            pt, bt = "M2", None
+        elif ma == "switch_m2_m1":
+            pt, bt = "M1", None
+        else:
+            continue
+        math_items.append(
+            {
+                "m_idx": len(math_items),
+                "appeal_id": ap["appeal_id"],
+                "student_idx": si,
+                "student_id": students[si]["id_str"],
+                "math_appeal": ma,
+                "display": format_math_appeal_display(ma, rm),
+                "r1_math": rm,
+                "primary_target": pt,
+                "backup_target": bt,
+                "override": ov,
+                "note": ap.get("note") or "",
+                "is_combined": bool(ap.get("drop_subject") and ap.get("add_subject")),
+            }
+        )
+
+    final_math = list(r1_math)
+    outcomes: dict[int, str] = {}  # m_idx -> 'primary' | 'backup' | 'declined'
+    final_target: dict[int, str] = {}  # m_idx -> '' | 'M1' | 'M2'
+
+    def _is_feasible(e1: int, e2: int, f_bak: int, rem_sw12: int, rem_sw21: int, c1: int, c2: int) -> bool:
+        return (
+            e1 + e2 + f_bak <= c1 + c2
+            and e1 - rem_sw12 <= c1
+            and e2 - rem_sw21 <= c2
+        )
+
+    if math_items:
+        # Categorize math appeal items
+        forced_drops: list[dict[str, Any]] = []
+        auto_drops: list[dict[str, Any]] = []
+        forced_single: list[dict[str, Any]] = []
+        forced_b12: list[dict[str, Any]] = []
+        forced_b21: list[dict[str, Any]] = []
+        auto_sw12: list[dict[str, Any]] = []
+        auto_sw21: list[dict[str, Any]] = []
+        auto_add1: list[dict[str, Any]] = []
+        auto_add2: list[dict[str, Any]] = []
+        auto_b12: list[dict[str, Any]] = []
+        auto_b21: list[dict[str, Any]] = []
+
+        for it in math_items:
+            ov = it["override"]
+            ma = it["math_appeal"]
+            if ov == "force_reject":
+                outcomes[it["m_idx"]] = "declined"
+                final_target[it["m_idx"]] = it["r1_math"]
+            elif ma == "drop":
+                (forced_drops if ov == "force_approve" else auto_drops).append(it)
+            elif ov == "force_approve":
+                if ma == "add_m1_b2":
+                    forced_b12.append(it)
+                elif ma == "add_m2_b1":
+                    forced_b21.append(it)
+                else:
+                    forced_single.append(it)
+            else:
+                if ma == "switch_m1_m2":
+                    auto_sw12.append(it)
+                elif ma == "switch_m2_m1":
+                    auto_sw21.append(it)
+                elif ma == "add_m1":
+                    auto_add1.append(it)
+                elif ma == "add_m2":
+                    auto_add2.append(it)
+                elif ma == "add_m1_b2":
+                    auto_b12.append(it)
+                elif ma == "add_m2_b1":
+                    auto_b21.append(it)
+
+        # Sort every bucket by Math priority rank
+        forced_b12.sort(key=lambda x: _item_key(x, "M1"))
+        forced_b21.sort(key=lambda x: _item_key(x, "M2"))
+        auto_sw12.sort(key=lambda x: _item_key(x, "M2"))
+        auto_sw21.sort(key=lambda x: _item_key(x, "M1"))
+        auto_add1.sort(key=lambda x: _item_key(x, "M1"))
+        auto_add2.sort(key=lambda x: _item_key(x, "M2"))
+        auto_b12.sort(key=lambda x: _item_key(x, "M1"))
+        auto_b21.sort(key=lambda x: _item_key(x, "M2"))
+
+        # Approve all non-rejected drops immediately (drops only free seats)
+        e1 = r1_m1_enr
+        e2 = r1_m2_enr
+        for it in forced_drops + auto_drops:
+            if it["r1_math"] == "M1":
+                e1 -= 1
+            elif it["r1_math"] == "M2":
+                e2 -= 1
+            outcomes[it["m_idx"]] = "primary"
+            final_target[it["m_idx"]] = ""
+            final_math[it["student_idx"]] = ""
+
+        # Apply all single-target forced approvals
+        forced_m1_entrants: list[dict[str, Any]] = []
+        forced_m2_entrants: list[dict[str, Any]] = []
+        for it in forced_single:
+            if it["r1_math"] == "M1":
+                e1 -= 1
+            elif it["r1_math"] == "M2":
+                e2 -= 1
+            if it["primary_target"] == "M1":
+                e1 += 1
+                forced_m1_entrants.append(it)
+            elif it["primary_target"] == "M2":
+                e2 += 1
+                forced_m2_entrants.append(it)
+            outcomes[it["m_idx"]] = "primary"
+            final_target[it["m_idx"]] = it["primary_target"]
+            final_math[it["student_idx"]] = it["primary_target"]
+
+        has_any_forced_entry = bool(forced_m1_entrants or forced_m2_entrants or forced_b12 or forced_b21)
+        f_bak_total = len(forced_b12) + len(forced_b21)
+
+        # Strict feasibility check for Force Approve math appeals
+        if has_any_forced_entry and not _is_feasible(
+            e1, e2, f_bak_total, len(auto_sw12), len(auto_sw21), cap1, cap2
+        ):
+            conflicts: list[dict[str, Any]] = []
+            if e1 - len(auto_sw12) > cap1 and (forced_m1_entrants or forced_b12 or forced_b21):
+                inv = forced_m1_entrants or (forced_b12 + forced_b21)
+                conflicts.append(
+                    {
+                        "type": "math_capacity",
+                        "subject": "M1",
+                        "appeal_ids": [x["appeal_id"] for x in inv],
+                        "students": [f"{students[x['student_idx']]['name']} ({x['student_id']})" for x in inv],
+                        "message": f"Force-approved M1 appeals exceed M1 capacity ({e1 - len(auto_sw12)} required vs cap {cap1}).",
+                    }
+                )
+            if e2 - len(auto_sw21) > cap2 and (forced_m2_entrants or forced_b12 or forced_b21):
+                inv = forced_m2_entrants or (forced_b12 + forced_b21)
+                conflicts.append(
+                    {
+                        "type": "math_capacity",
+                        "subject": "M2",
+                        "appeal_ids": [x["appeal_id"] for x in inv],
+                        "students": [f"{students[x['student_idx']]['name']} ({x['student_id']})" for x in inv],
+                        "message": f"Force-approved M2 appeals exceed M2 capacity ({e2 - len(auto_sw21)} required vs cap {cap2}).",
+                    }
+                )
+            if e1 + e2 + f_bak_total > cap1 + cap2 and not conflicts:
+                inv = forced_m1_entrants + forced_m2_entrants + forced_b12 + forced_b21
+                conflicts.append(
+                    {
+                        "type": "math_capacity",
+                        "subject": "M1 / M2",
+                        "appeal_ids": [x["appeal_id"] for x in inv],
+                        "students": [f"{students[x['student_idx']]['name']} ({x['student_id']})" for x in inv],
+                        "message": (
+                            f"Force-approved M1/M2 appeals require {e1 + e2 + f_bak_total} combined seats "
+                            f"but total M1+M2 capacity is {cap1 + cap2} (M1={cap1}, M2={cap2})."
+                        ),
+                    }
+                )
+            raise AppealConflictError(
+                conflicts[0]["message"] if conflicts else "Force-approved M1/M2 appeals exceed module capacity.",
+                conflicts=conflicts,
+            )
+
+        # If no forced entry caused overflow, non-appealing Round 1 incumbents stay intact even if cap was lowered
+        eff_cap1 = cap1 if (e1 - len(auto_sw12) <= cap1) else e1
+        eff_cap2 = cap2 if (e2 - len(auto_sw21) <= cap2) else e2
+
+        def _can_enter_m1(cur_e1: int, new_e1: int) -> bool:
+            return new_e1 <= cap1 if new_e1 > cur_e1 else new_e1 <= eff_cap1
+
+        def _can_enter_m2(cur_e2: int, new_e2: int) -> bool:
+            return new_e2 <= cap2 if new_e2 > cur_e2 else new_e2 <= eff_cap2
+
+        if appeal_priority_mode == "merit_priority":
+            rem_sw12 = len(auto_sw12)
+            rem_sw21 = len(auto_sw21)
+            rem_fb = f_bak_total
+
+            # 1. Assign forced backup-add appeals in Math rank order (prefer primary over backup)
+            forced_b_all = sorted(forced_b12 + forced_b21, key=lambda x: _item_key(x))
+            for it in forced_b_all:
+                rem_fb -= 1
+                pt = it["primary_target"]
+                bt = it["backup_target"] or pt
+                if pt == "M1" and _is_feasible(e1 + 1, e2, rem_fb, rem_sw12, rem_sw21, cap1, cap2):
+                    e1 += 1
+                    outcomes[it["m_idx"]] = "primary"
+                    final_target[it["m_idx"]] = "M1"
+                    final_math[it["student_idx"]] = "M1"
+                elif pt == "M2" and _is_feasible(e1, e2 + 1, rem_fb, rem_sw12, rem_sw21, cap1, cap2):
+                    e2 += 1
+                    outcomes[it["m_idx"]] = "primary"
+                    final_target[it["m_idx"]] = "M2"
+                    final_math[it["student_idx"]] = "M2"
+                else:
+                    if bt == "M1":
+                        e1 += 1
+                    else:
+                        e2 += 1
+                    outcomes[it["m_idx"]] = "backup"
+                    final_target[it["m_idx"]] = bt
+                    final_math[it["student_idx"]] = bt
+
+            # 2. Sequential lexicographic locking of auto non-drop appeals ordered strictly by Math priority rank
+            auto_all = sorted(
+                auto_sw12 + auto_sw21 + auto_add1 + auto_add2 + auto_b12 + auto_b21,
+                key=lambda x: _item_key(x),
+            )
+            for it in auto_all:
+                ma = it["math_appeal"]
+                if ma == "switch_m1_m2":
+                    rem_sw12 -= 1
+                elif ma == "switch_m2_m1":
+                    rem_sw21 -= 1
+
+                pt = it["primary_target"]
+                bt = it["backup_target"]
+                rm = it["r1_math"]
+
+                def _try_target(tgt: str) -> bool:
+                    nonlocal e1, e2
+                    ne1 = e1 + (1 if tgt == "M1" else 0) - (1 if rm == "M1" else 0)
+                    ne2 = e2 + (1 if tgt == "M2" else 0) - (1 if rm == "M2" else 0)
+                    # Enforce strict cap on module being entered (if cap == 0, never enter!)
+                    if tgt == "M1" and cap1 <= 0:
+                        return False
+                    if tgt == "M2" and cap2 <= 0:
+                        return False
+                    c1_use = cap1 if tgt == "M1" else eff_cap1
+                    c2_use = cap2 if tgt == "M2" else eff_cap2
+                    if _is_feasible(ne1, ne2, 0, rem_sw12, rem_sw21, c1_use, c2_use):
+                        e1, e2 = ne1, ne2
+                        return True
+                    return False
+
+                if _try_target(pt):
+                    outcomes[it["m_idx"]] = "primary"
+                    final_target[it["m_idx"]] = pt
+                    final_math[it["student_idx"]] = pt
+                elif bt and _try_target(bt):
+                    outcomes[it["m_idx"]] = "backup"
+                    final_target[it["m_idx"]] = bt
+                    final_math[it["student_idx"]] = bt
+                else:
+                    outcomes[it["m_idx"]] = "declined"
+                    final_target[it["m_idx"]] = rm
+        else:
+            # max_appeals: exact global max over (primary_granted, backup_granted, -primary_rank_sum, -backup_rank_sum)
+            def _opt_auto_adds(rem1: int, rem2: int) -> tuple[int, int, int, int, list[int], list[int], list[int], list[int]]:
+                # Returns (prim_cnt, bak_cnt, prim_rsum, bak_rsum, p1_ids, p2_ids, b12_to_m2_ids, b21_to_m1_ids)
+                n_a1, n_b12 = len(auto_add1), len(auto_b12)
+                n_a2, n_b21 = len(auto_add2), len(auto_b21)
+                r_a1 = [_prio_num(x["student_idx"], "M1") for x in auto_add1]
+                r_b12_p = [_prio_num(x["student_idx"], "M1") for x in auto_b12]
+                r_b12_b = [_prio_num(x["student_idx"], "M2") for x in auto_b12]
+                r_a2 = [_prio_num(x["student_idx"], "M2") for x in auto_add2]
+                r_b21_p = [_prio_num(x["student_idx"], "M2") for x in auto_b21]
+                r_b21_b = [_prio_num(x["student_idx"], "M1") for x in auto_b21]
+
+                pref_a1 = [0]
+                for v in r_a1:
+                    pref_a1.append(pref_a1[-1] + v)
+                pref_b12_p = [0]
+                for v in r_b12_p:
+                    pref_b12_p.append(pref_b12_p[-1] + v)
+                pref_a2 = [0]
+                for v in r_a2:
+                    pref_a2.append(pref_a2[-1] + v)
+                pref_b21_p = [0]
+                for v in r_b21_p:
+                    pref_b21_p.append(pref_b21_p[-1] + v)
+
+                p1 = min(max(0, rem1), n_a1 + n_b12)
+                p2 = min(max(0, rem2), n_a2 + n_b21)
+                spare1 = max(0, rem1 - p1)
+                spare2 = max(0, rem2 - p2)
+                ov1 = max(0, n_a1 + n_b12 - p1)
+                ov2 = max(0, n_a2 + n_b21 - p2)
+
+                # Pick M1-first side (possible backup spill into spare2)
+                s12 = min(ov1, spare2, n_b12) if (spare2 > 0 and cap2 > 0) else 0
+                best1: tuple[int, int, int] | None = None  # (prim_rsum, bak_rsum, k_b12)
+                k12_lo = max(0, p1 - n_a1)
+                k12_hi = min(p1, n_b12 - s12)
+                for k_b in range(k12_lo, k12_hi + 1):
+                    k_a = p1 - k_b
+                    prs = pref_a1[k_a] + pref_b12_p[k_b]
+                    brs = sum(sorted(r_b12_b[k_b:])[:s12]) if s12 > 0 else 0
+                    cand = (prs, brs, k_b)
+                    if best1 is None or cand < best1:
+                        best1 = cand
+                assert best1 is not None
+                prs1, brs1, kb12 = best1
+                ka1 = p1 - kb12
+                p1_sel = [auto_add1[j]["m_idx"] for j in range(ka1)] + [auto_b12[j]["m_idx"] for j in range(kb12)]
+                rem_b12_idx = sorted(range(kb12, n_b12), key=lambda j: (r_b12_b[j], j))[:s12]
+                b12_sel = [auto_b12[j]["m_idx"] for j in rem_b12_idx]
+
+                # Pick M2-first side (possible backup spill into spare1)
+                s21 = min(ov2, spare1, n_b21) if (spare1 > 0 and cap1 > 0) else 0
+                best2: tuple[int, int, int] | None = None
+                k21_lo = max(0, p2 - n_a2)
+                k21_hi = min(p2, n_b21 - s21)
+                for k_b in range(k21_lo, k21_hi + 1):
+                    k_a = p2 - k_b
+                    prs = pref_a2[k_a] + pref_b21_p[k_b]
+                    brs = sum(sorted(r_b21_b[k_b:])[:s21]) if s21 > 0 else 0
+                    cand = (prs, brs, k_b)
+                    if best2 is None or cand < best2:
+                        best2 = cand
+                assert best2 is not None
+                prs2, brs2, kb21 = best2
+                ka2 = p2 - kb21
+                p2_sel = [auto_add2[j]["m_idx"] for j in range(ka2)] + [auto_b21[j]["m_idx"] for j in range(kb21)]
+                rem_b21_idx = sorted(range(kb21, n_b21), key=lambda j: (r_b21_b[j], j))[:s21]
+                b21_sel = [auto_b21[j]["m_idx"] for j in rem_b21_idx]
+
+                return p1 + p2, s12 + s21, prs1 + prs2, brs1 + brs2, p1_sel, p2_sel, b12_sel, b21_sel
+
+            best_score: tuple[int, int, int, int] | None = None
+            best_plan: dict[str, Any] | None = None
+            n_fb12, n_fb21 = len(forced_b12), len(forced_b21)
+            n_sw12, n_sw21 = len(auto_sw12), len(auto_sw21)
+            r_sw12 = [_prio_num(x["student_idx"], "M2") for x in auto_sw12]
+            r_sw21 = [_prio_num(x["student_idx"], "M1") for x in auto_sw21]
+            r_fb12_p = [_prio_num(x["student_idx"], "M1") for x in forced_b12]
+            r_fb12_b = [_prio_num(x["student_idx"], "M2") for x in forced_b12]
+            r_fb21_p = [_prio_num(x["student_idx"], "M2") for x in forced_b21]
+            r_fb21_b = [_prio_num(x["student_idx"], "M1") for x in forced_b21]
+
+            for x12 in range(n_fb12 + 1):
+                for x21 in range(n_fb21 + 1):
+                    fe1 = e1 + x12 + (n_fb21 - x21)
+                    fe2 = e2 + x21 + (n_fb12 - x12)
+                    if (x12 > 0 or (n_fb21 - x21) > 0) and cap1 <= 0:
+                        continue
+                    if (x21 > 0 or (n_fb12 - x12) > 0) and cap2 <= 0:
+                        continue
+                    fb_prim = x12 + x21
+                    fb_bak = (n_fb12 - x12) + (n_fb21 - x21)
+                    fb_prs = sum(r_fb12_p[:x12]) + sum(r_fb21_p[:x21])
+                    fb_brs = sum(r_fb12_b[x12:]) + sum(r_fb21_b[x21:])
+
+                    for net_t in range(-n_sw21, n_sw12 + 1):
+                        k_sw12 = min(n_sw12, n_sw21 + net_t)
+                        k_sw21 = k_sw12 - net_t
+                        if k_sw12 > 0 and cap2 <= 0:
+                            continue
+                        if k_sw21 > 0 and cap1 <= 0:
+                            continue
+                        se1 = fe1 - k_sw12 + k_sw21
+                        se2 = fe2 + k_sw12 - k_sw21
+                        # Ensure switches/forced entries never exceed strict cap on entered module
+                        if (k_sw21 > 0 or has_any_forced_entry) and se1 > cap1:
+                            continue
+                        if (k_sw12 > 0 or has_any_forced_entry) and se2 > cap2:
+                            continue
+                        if se1 > eff_cap1 or se2 > eff_cap2:
+                            continue
+                        rem1 = max(0, cap1 - se1)
+                        rem2 = max(0, cap2 - se2)
+                        ap_p, ap_b, ap_prs, ap_brs, p1_sel, p2_sel, b12_sel, b21_sel = _opt_auto_adds(rem1, rem2)
+                        tot_p = fb_prim + k_sw12 + k_sw21 + ap_p
+                        tot_b = fb_bak + ap_b
+                        tot_prs = fb_prs + sum(r_sw12[:k_sw12]) + sum(r_sw21[:k_sw21]) + ap_prs
+                        tot_brs = fb_brs + ap_brs
+                        score = (tot_p, tot_b, -tot_prs, -tot_brs)
+                        if best_score is None or score > best_score:
+                            best_score = score
+                            best_plan = {
+                                "x12": x12,
+                                "x21": x21,
+                                "k_sw12": k_sw12,
+                                "k_sw21": k_sw21,
+                                "p1_sel": set(p1_sel),
+                                "p2_sel": set(p2_sel),
+                                "b12_sel": set(b12_sel),
+                                "b21_sel": set(b21_sel),
+                            }
+
+            if best_plan is None:
+                best_plan = {"x12": 0, "x21": 0, "k_sw12": 0, "k_sw21": 0, "p1_sel": set(), "p2_sel": set(), "b12_sel": set(), "b21_sel": set()}
+
+            for j, it in enumerate(forced_b12):
+                if j < best_plan["x12"]:
+                    outcomes[it["m_idx"]] = "primary"
+                    final_target[it["m_idx"]] = "M1"
+                    final_math[it["student_idx"]] = "M1"
+                else:
+                    outcomes[it["m_idx"]] = "backup"
+                    final_target[it["m_idx"]] = "M2"
+                    final_math[it["student_idx"]] = "M2"
+            for j, it in enumerate(forced_b21):
+                if j < best_plan["x21"]:
+                    outcomes[it["m_idx"]] = "primary"
+                    final_target[it["m_idx"]] = "M2"
+                    final_math[it["student_idx"]] = "M2"
+                else:
+                    outcomes[it["m_idx"]] = "backup"
+                    final_target[it["m_idx"]] = "M1"
+                    final_math[it["student_idx"]] = "M1"
+            for j, it in enumerate(auto_sw12):
+                if j < best_plan["k_sw12"]:
+                    outcomes[it["m_idx"]] = "primary"
+                    final_target[it["m_idx"]] = "M2"
+                    final_math[it["student_idx"]] = "M2"
+                else:
+                    outcomes[it["m_idx"]] = "declined"
+                    final_target[it["m_idx"]] = "M1"
+            for j, it in enumerate(auto_sw21):
+                if j < best_plan["k_sw21"]:
+                    outcomes[it["m_idx"]] = "primary"
+                    final_target[it["m_idx"]] = "M1"
+                    final_math[it["student_idx"]] = "M1"
+                else:
+                    outcomes[it["m_idx"]] = "declined"
+                    final_target[it["m_idx"]] = "M2"
+            for it in auto_add1 + auto_add2 + auto_b12 + auto_b21:
+                mi = it["m_idx"]
+                if mi in best_plan["p1_sel"]:
+                    outcomes[mi] = "primary"
+                    final_target[mi] = "M1"
+                    final_math[it["student_idx"]] = "M1"
+                elif mi in best_plan["p2_sel"]:
+                    outcomes[mi] = "primary"
+                    final_target[mi] = "M2"
+                    final_math[it["student_idx"]] = "M2"
+                elif mi in best_plan["b12_sel"]:
+                    outcomes[mi] = "backup"
+                    final_target[mi] = "M2"
+                    final_math[it["student_idx"]] = "M2"
+                elif mi in best_plan["b21_sel"]:
+                    outcomes[mi] = "backup"
+                    final_target[mi] = "M1"
+                    final_math[it["student_idx"]] = "M1"
+                else:
+                    outcomes[mi] = "declined"
+                    final_target[mi] = ""
+
+    # Identify mutual M1 <-> M2 cyclic swap chains
+    approved_drops_m1 = sum(1 for it in math_items if it["math_appeal"] == "drop" and it["r1_math"] == "M1" and outcomes.get(it["m_idx"]) == "primary")
+    approved_drops_m2 = sum(1 for it in math_items if it["math_appeal"] == "drop" and it["r1_math"] == "M2" and outcomes.get(it["m_idx"]) == "primary")
+    after_drop_m1 = r1_m1_enr - approved_drops_m1
+    after_drop_m2 = r1_m2_enr - approved_drops_m2
+    free_m1_before_sw = max(0, cap1 - after_drop_m1)
+    free_m2_before_sw = max(0, cap2 - after_drop_m2)
+
+    app_sw12 = [it for it in math_items if it["math_appeal"] == "switch_m1_m2" and outcomes.get(it["m_idx"]) == "primary"]
+    app_sw21 = [it for it in math_items if it["math_appeal"] == "switch_m2_m1" and outcomes.get(it["m_idx"]) == "primary"]
+    need_swap_pairs = 0
+    if app_sw12 and app_sw21:
+        max_pairs = min(len(app_sw12), len(app_sw21))
+        if len(app_sw12) > free_m2_before_sw or len(app_sw21) > free_m1_before_sw:
+            need_swap_pairs = max_pairs
+
+    math_swap_chains: list[dict[str, Any]] = []
+    mech_by_idx: dict[int, str] = {}
+    chain_id_by_idx: dict[int, str] = {}
+    chain_note_by_idx: dict[int, str] = {}
+    for p_i in range(need_swap_pairs):
+        a = app_sw12[p_i]
+        b = app_sw21[p_i]
+        cid = f"SC-{existing_swap_chain_count + len(math_swap_chains) + 1}"
+        sa = students[a["student_idx"]]
+        sb = students[b["student_idx"]]
+        desc = (
+            f"Math 2-way swap: {sa['class']} #{sa['num']} {sa['name']} (M1 to M2) "
+            f"paired with {sb['class']} #{sb['num']} {sb['name']} (M2 to M1)"
+        )
+        math_swap_chains.append(
+            {
+                "chain_id": cid,
+                "kind": "math_2way_swap",
+                "length": 2,
+                "description": desc,
+                "appeal_ids": [a["appeal_id"], b["appeal_id"]],
+            }
+        )
+        for it, partner in ((a, sb), (b, sa)):
+            mech_by_idx[it["m_idx"]] = "swap_chain"
+            chain_id_by_idx[it["m_idx"]] = cid
+            chain_note_by_idx[it["m_idx"]] = (
+                f"Granted via 2-way M1/M2 swap ({cid}) with {partner['class']} #{partner['num']} {partner['name']}."
+            )
+
+    # Final enrollments, hits, cut-offs, and rosters
+    fin_m1_enr = sum(1 for m in final_math if m == "M1")
+    fin_m2_enr = sum(1 for m in final_math if m == "M2")
+    fin_m1_adm = [i for i in range(n_students) if final_math[i] == "M1" and rank_for_mod["M1"][i] is not None]
+    fin_m2_adm = [i for i in range(n_students) if final_math[i] == "M2" and rank_for_mod["M2"][i] is not None]
+    fin_m1_cut_r = max((rank_for_mod["M1"][i] or 0) for i in fin_m1_adm) if fin_m1_adm else None
+    fin_m1_cut_w = raw_for_mod["M1"][max(fin_m1_adm, key=lambda i: rank_for_mod["M1"][i] or 0)] if fin_m1_adm else None
+    fin_m2_cut_r = max((rank_for_mod["M2"][i] or 0) for i in fin_m2_adm) if fin_m2_adm else None
+    fin_m2_cut_w = raw_for_mod["M2"][max(fin_m2_adm, key=lambda i: rank_for_mod["M2"][i] or 0)] if fin_m2_adm else None
+
+    # Audit justified Math envy among auto math appellants
+    math_envy_cnt = 0
+    if has_math_order and math_items:
+        for it in math_items:
+            if it["override"] != "auto" or it["math_appeal"] == "drop":
+                continue
+            out = outcomes.get(it["m_idx"], "declined")
+            if out == "primary":
+                continue
+            wanted_mods = [it["primary_target"]]
+            if out == "declined" and it["backup_target"]:
+                wanted_mods.append(it["backup_target"])
+            si = it["student_idx"]
+            for wm in wanted_mods:
+                if wm not in ("M1", "M2") or caps[wm] <= 0:
+                    continue
+                ri = rank_for_mod[wm][si]
+                if ri is None:
+                    continue
+                for jt in math_items:
+                    if jt["m_idx"] == it["m_idx"] or jt["override"] != "auto":
+                        continue
+                    if final_target.get(jt["m_idx"]) != wm or jt["r1_math"] == wm:
+                        continue
+                    # Don't flag a Core->M2 student envying an M1->M2 swap partner whose freed M1 seat sustained a cycle
+                    if it["r1_math"] == "" and jt["r1_math"] != "" and mech_by_idx.get(jt["m_idx"]) == "swap_chain":
+                        continue
+                    rj = rank_for_mod[wm][jt["student_idx"]]
+                    if rj is not None and rj > ri:
+                        math_envy_cnt += 1
+                        break
+
+    # Build math audit items
+    math_audit: list[dict[str, Any]] = []
+    m_granted_primary = m_granted_backup = m_granted_forced = 0
+    m_declined = m_declined_force_rej = m_direct = m_swaps = 0
+
+    for it in math_items:
+        mi = it["m_idx"]
+        si = it["student_idx"]
+        st = students[si]
+        out = outcomes.get(mi, "declined")
+        rm = it["r1_math"]
+        ft = final_target.get(mi, rm)
+        pt = it["primary_target"]
+        bt = it["backup_target"]
+        drop_disp = rm if rm else "Core Mathematics"
+        add_disp = pt if pt else "Core Mathematics"
+        bak_disp = bt if bt else ""
+        ref_mod = pt if pt in ("M1", "M2") else (rm if rm in ("M1", "M2") else "M1")
+        mr = rank_for_mod[ref_mod][si] if has_math_order else None
+        mw = raw_for_mod[ref_mod][si] if has_math_order else None
+        cut_r = r1_m1_cut_r if pt == "M1" else (r1_m2_cut_r if pt == "M2" else None)
+        cut_w = r1_m1_cut_w if pt == "M1" else (r1_m2_cut_w if pt == "M2" else None)
+        met_cut: bool | None = None
+        if has_math_order and pt in ("M1", "M2") and mr is not None:
+            r1_enr_t = r1_m1_enr if pt == "M1" else r1_m2_enr
+            if caps[pt] > 0 and r1_enr_t < caps[pt]:
+                met_cut = True
+            elif cut_r is not None:
+                met_cut = bool(mr <= int(cut_r))
+
+        if out == "declined":
+            m_declined += 1
+            status = "declined"
+            status_label = "Declined"
+            mech = "declined"
+            cid = None
+            granted_disp = None
+            if it["override"] == "force_reject":
+                m_declined_force_rej += 1
+                expl = "Force Rejected by teacher override."
+            elif pt in ("M1", "M2") and caps[pt] <= 0:
+                expl = f"{pt} is closed (capacity 0)."
+            elif pt in ("M1", "M2"):
+                enr_now = fin_m1_enr if pt == "M1" else fin_m2_enr
+                if it["math_appeal"] in ("switch_m1_m2", "switch_m2_m1"):
+                    other = "M2" if pt == "M1" else "M1"
+                    expl = f"{pt} is full ({enr_now}/{caps[pt]}) with no higher-priority vacancy or mutual {pt}/{other} swap available."
+                else:
+                    expl = (
+                        f"{pt} is full ({enr_now}/{caps[pt]}); remaining seats filled by higher Math priority."
+                        if has_math_order
+                        else f"{pt} is full ({enr_now}/{caps[pt]})."
+                    )
+            else:
+                expl = "Math module appeal could not be accommodated."
+        else:
+            mech = mech_by_idx.get(mi, "direct_fill")
+            cid = chain_id_by_idx.get(mi)
+            if mech == "swap_chain":
+                m_swaps += 1
+            else:
+                m_direct += 1
+            if it["override"] == "force_approve":
+                m_granted_forced += 1
+                if out == "backup":
+                    m_granted_backup += 1
+                else:
+                    m_granted_primary += 1
+                status = "forced"
+                status_label = "Forced"
+                granted_disp = ft if ft else "Core Mathematics"
+                expl = f"Force Approved ({it['display']}). {chain_note_by_idx.get(mi, '')}".strip()
+            elif out == "backup":
+                m_granted_backup += 1
+                status = "backup_granted"
+                status_label = "Backup Granted"
+                granted_disp = ft
+                expl = f"Backup module ({ft}) granted; primary ({pt}) is full ({fin_m1_enr if pt == 'M1' else fin_m2_enr}/{caps[pt]})."
+            else:
+                m_granted_primary += 1
+                if mech == "swap_chain":
+                    status = "swapped"
+                    status_label = "Swapped"
+                    expl = chain_note_by_idx[mi]
+                else:
+                    status = "granted"
+                    status_label = "Granted"
+                    if it["math_appeal"] == "drop":
+                        expl = f"Dropped {rm} to Core Mathematics (freed 1 {rm} seat)."
+                    elif it["math_appeal"] in ("switch_m1_m2", "switch_m2_m1"):
+                        expl = f"Switched from {rm} to {ft} using available {ft} capacity."
+                    else:
+                        expl = f"Added {ft} using available capacity."
+                granted_disp = ft if ft else "Core Mathematics"
+
+        math_audit.append(
+            {
+                "appeal_id": it["appeal_id"],
+                "pair_index": 3 if it["is_combined"] else 1,
+                "appeal_kind": "math",
+                "math_appeal": it["math_appeal"],
+                "math_appeal_display": it["display"],
+                "math_from": rm,
+                "math_to": ft,
+                "student_id": st["id_str"],
+                "class": st["class"],
+                "num": st["num"],
+                "name": st["name"],
+                "chi_name": st["chi_name"],
+                "round1_subjects": [rm] if rm else [],
+                "round1_slots_str": rm if rm else "Core Mathematics",
+                "drop_subject": rm or "Core Math",
+                "drop_display": drop_disp,
+                "add_subject": pt or "Core Math",
+                "add_display": add_disp,
+                "backup_add": bt,
+                "backup_display": bak_disp,
+                "override": it["override"],
+                "note": it["note"],
+                "add_merit_rank": mr,
+                "add_merit_raw": mw,
+                "add_merit_display": _format_order_val(mr, mw, merit_value_type),
+                "add_r1_cutoff_rank": cut_r,
+                "add_r1_cutoff_raw": cut_w,
+                "add_r1_cutoff_display": _format_order_val(cut_r, cut_w, merit_value_type),
+                "met_r1_cutoff": met_cut,
+                "drop_pref_rank": None,
+                "add_pref_rank": None,
+                "status": status,
+                "status_label": status_label,
+                "granted": out != "declined",
+                "granted_subject": granted_disp,
+                "mechanism": mech,
+                "chain_id": cid,
+                "final_subjects": [ft] if ft else [],
+                "final_slots_str": ft if ft else "Core Mathematics",
+                "explanation": expl,
+            }
+        )
+
+    # Final student hits & updated rosters
+    fin_hits: list[str] = []
+    for i in range(n_students):
+        fm = final_math[i]
+        ch = math_choices[i]
+        prefs = parse_math_module_prefs(ch)
+        if not prefs:
+            fin_hits.append("added" if fm else "")
+        elif fm and fm == prefs[0]:
+            fin_hits.append("1st")
+        elif fm and len(prefs) > 1 and fm == prefs[1]:
+            fin_hits.append("2nd")
+        elif not fm and r1_math[i]:
+            fin_hits.append("dropped")
+        else:
+            fin_hits.append("unsuccessful")
+
+    math_rosters: dict[str, list[dict[str, Any]]] = {"M1": [], "M2": []}
+    for mod in ("M1", "M2"):
+        members = sorted(
+            [i for i in range(n_students) if final_math[i] == mod],
+            key=lambda idx: (str(students[idx]["class"]), int(students[idx]["num"]), str(students[idx]["id_str"])),
+        )
+        for idx in members:
+            st = students[idx]
+            changed_m = final_math[idx] != r1_math[idx]
+            math_rosters[mod].append(
+                {
+                    "block": "Ext Math",
+                    "subject": mod,
+                    "base_subject": mod,
+                    "class_size": len(members),
+                    "cap": caps[mod],
+                    "class": st["class"],
+                    "num": st["num"],
+                    "id": st["id"],
+                    "id_str": st["id_str"],
+                    "name": st["name"],
+                    "chi_name": st["chi_name"],
+                    "is_f4_repeater": bool(st.get("is_f4_repeater")),
+                    "math_module_choice": math_choices[idx],
+                    "round1_math_module": r1_math[idx],
+                    "math_choice_hit": fin_hits[idx],
+                    "preference_rank": 1 if fin_hits[idx] == "1st" else (2 if fin_hits[idx] == "2nd" else None),
+                    "preference_rank_ordinal": fin_hits[idx],
+                    "math_order_rank": rank_for_mod[mod][idx] if has_math_order else None,
+                    "math_raw_score": raw_for_mod[mod][idx] if has_math_order else None,
+                    "merit_rank": rank_for_mod[mod][idx] if has_math_order else None,
+                    "merit_raw": raw_for_mod[mod][idx] if has_math_order else None,
+                    "change_status": "Math Module Changed" if changed_m else "Unchanged",
+                }
+            )
+
+    any_math_data = bool(
+        math_items
+        or r1_m1_enr > 0
+        or r1_m2_enr > 0
+        or fin_m1_enr > 0
+        or fin_m2_enr > 0
+        or any(bool(c) for c in math_choices)
+    )
+    math_granted_total = m_granted_primary + m_granted_backup
+    math_summary = {
+        "m1_cap": cap1,
+        "m2_cap": cap2,
+        "r1_m1_enrolled": r1_m1_enr,
+        "r1_m2_enrolled": r1_m2_enr,
+        "m1_enrolled": fin_m1_enr,
+        "m2_enrolled": fin_m2_enr,
+        "m1_delta": fin_m1_enr - r1_m1_enr,
+        "m2_delta": fin_m2_enr - r1_m2_enr,
+        "m1_vacancies": max(0, cap1 - fin_m1_enr),
+        "m2_vacancies": max(0, cap2 - fin_m2_enr),
+        "m1_utilization_pct": round(100.0 * fin_m1_enr / cap1, 1) if cap1 > 0 else 0.0,
+        "m2_utilization_pct": round(100.0 * fin_m2_enr / cap2, 1) if cap2 > 0 else 0.0,
+        "r1_m1_cutoff_rank": r1_m1_cut_r,
+        "r1_m1_cutoff_raw": r1_m1_cut_w,
+        "r1_m2_cutoff_rank": r1_m2_cut_r,
+        "r1_m2_cutoff_raw": r1_m2_cut_w,
+        "m1_cutoff_rank": fin_m1_cut_r,
+        "m1_cutoff_raw": fin_m1_cut_w,
+        "m2_cutoff_rank": fin_m2_cut_r,
+        "m2_cutoff_raw": fin_m2_cut_w,
+        "m1_full": cap1 > 0 and fin_m1_enr >= cap1,
+        "m2_full": cap2 > 0 and fin_m2_enr >= cap2,
+        "appeals_total": len(math_items),
+        "appeals_granted": math_granted_total,
+        "appeals_granted_primary": m_granted_primary,
+        "appeals_granted_backup": m_granted_backup,
+        "appeals_granted_forced": m_granted_forced,
+        "appeals_declined": m_declined,
+        "appeals_declined_forced_reject": m_declined_force_rej,
+        "direct_fills": m_direct,
+        "swap_chains": m_swaps,
+        "math_appellant_envy_count": math_envy_cnt,
+        "has_math_order": has_math_order,
+        "math_value_type": merit_value_type if has_math_order else None,
+        "priority_source": "Math result" if has_math_order else "Preferences only",
+        "has_math_data": any_math_data,
+    }
+
+    math_audit_by_stu: dict[int, dict[str, Any]] = {}
+    for it, aud in zip(math_items, math_audit):
+        math_audit_by_stu[it["student_idx"]] = aud
+
+    return {
+        "m1_cap": cap1,
+        "m2_cap": cap2,
+        "r1_math": r1_math,
+        "final_math": final_math,
+        "math_choices": math_choices,
+        "math_hits": fin_hits,
+        "disp_rank": disp_rank,
+        "disp_raw": disp_raw,
+        "math_audit": math_audit,
+        "math_audit_by_stu": math_audit_by_stu,
+        "math_swap_chains": math_swap_chains,
+        "math_rosters": math_rosters,
+        "math_summary": math_summary,
+        "counts": {
+            "total": len(math_items),
+            "granted_primary": m_granted_primary,
+            "granted_backup": m_granted_backup,
+            "granted_forced": m_granted_forced,
+            "declined": m_declined,
+            "declined_force_rej": m_declined_force_rej,
+            "direct_fills": m_direct,
+            "swap_chains": m_swaps,
+            "envy": math_envy_cnt,
+        },
+        "appealing_student_indices": {it["student_idx"] for it in math_items},
+    }
+
+
 def solve_appeals(
     baseline: dict[str, Any],
     appeals: list[dict[str, Any]],
     block_swap_mode: str = "allow_block_swaps",
     appeal_priority_mode: str = "max_appeals",
     class_caps_override: dict[str, int] | None = None,
+    m1_cap: int | None = None,
+    m2_cap: int | None = None,
 ) -> dict[str, Any]:
     """Run exact Stage 2 Post-Result Subject Appeal optimization.
 
@@ -451,11 +1406,11 @@ def solve_appeals(
         ]
         r1_max_rank = max(r1_assigned_ranks) if r1_assigned_ranks else n_blocks
 
-        pairs: list[tuple[int, str, str, str | None]] = [
-            (1, ap["drop_subject"], ap["add_subject"], ap.get("backup_add"))
-        ]
-        if ap.get("drop_subject_2") and ap.get("add_subject_2"):
-            pairs.append((2, ap["drop_subject_2"], ap["add_subject_2"], None))
+        pairs: list[tuple[int, str, str, str | None]] = []
+        if ap.get("drop_subject") and ap.get("add_subject"):
+            pairs.append((1, ap["drop_subject"], ap["add_subject"], ap.get("backup_add")))
+            if ap.get("drop_subject_2") and ap.get("add_subject_2"):
+                pairs.append((2, ap["drop_subject_2"], ap["add_subject_2"], None))
 
         for pair_idx, d_tok, a_tok, b_tok in pairs:
             d_idx = None if d_tok == DROP_NONE else subj_to_idx[d_tok]
@@ -1602,6 +2557,9 @@ def solve_appeals(
             {
                 "appeal_id": req["appeal_id"],
                 "pair_index": req["pair_index"],
+                "appeal_kind": "elective",
+                "math_appeal": "",
+                "math_appeal_display": "",
                 "student_id": st["id_str"],
                 "class": st["class"],
                 "num": st["num"],
@@ -1636,6 +2594,121 @@ def solve_appeals(
                 "final_slots_str": _format_slots_str(block_names, subjects, fin_blk, st.get("external_3rd")),
                 "explanation": explanation,
             }
+        )
+
+    # Solve Mathematics Extended Part (M1 / M2) Stage 2 appeals independently (outside X1..X3 blocks)
+    base_ms = baseline.get("math_summary") or {}
+    raw_m1_c = (
+        m1_cap
+        if m1_cap is not None
+        else (
+            caps_ov["Ext Math::M1"]
+            if "Ext Math::M1" in caps_ov
+            else (
+                caps_ov["M1"]
+                if "M1" in caps_ov
+                else (baseline.get("m1_cap") if baseline.get("m1_cap") is not None else base_ms.get("m1_cap"))
+            )
+        )
+    )
+    raw_m2_c = (
+        m2_cap
+        if m2_cap is not None
+        else (
+            caps_ov["Ext Math::M2"]
+            if "Ext Math::M2" in caps_ov
+            else (
+                caps_ov["M2"]
+                if "M2" in caps_ov
+                else (baseline.get("m2_cap") if baseline.get("m2_cap") is not None else base_ms.get("m2_cap"))
+            )
+        )
+    )
+    eff_m1_cap = normalize_math_module_cap(raw_m1_c, default=DEFAULT_MATH_MODULE_CAP)
+    eff_m2_cap = normalize_math_module_cap(raw_m2_c, default=DEFAULT_MATH_MODULE_CAP)
+
+    math_res = _solve_math_appeals(
+        students=students,
+        clean_appeals=clean_appeals,
+        stu_idx_by_id=stu_idx_by_id,
+        m1_cap=eff_m1_cap,
+        m2_cap=eff_m2_cap,
+        appeal_priority_mode=appeal_priority_mode,
+        order_obj=order_obj,
+        baseline_math_summary=base_ms,
+        merit_value_type=merit_value_type,
+        existing_swap_chain_count=len(swap_chains_summary),
+    )
+
+    if math_res["math_swap_chains"]:
+        swap_chains_summary.extend(math_res["math_swap_chains"])
+
+    if math_res["math_audit"]:
+        ap_order = {ap["appeal_id"]: idx for idx, ap in enumerate(clean_appeals)}
+        appeal_audit.extend(math_res["math_audit"])
+        appeal_audit.sort(
+            key=lambda row: (
+                ap_order.get(row.get("appeal_id", ""), 10**6),
+                0 if row.get("appeal_kind", "elective") == "elective" else 1,
+                int(row.get("pair_index") or 1),
+            )
+        )
+
+    # Merge granted math module changes into student_change_status & timetable_changes
+    tc_by_sid = {row["student_id"]: row for row in timetable_changes}
+    for i, st in enumerate(students):
+        rm = math_res["r1_math"][i]
+        fm = math_res["final_math"][i]
+        if fm == rm:
+            continue
+        rm_lbl = rm or "Core Math"
+        fm_lbl = fm or "Core Math"
+        math_chg_txt = f"Math: {rm_lbl} to {fm_lbl}"
+        maud = math_res["math_audit_by_stu"].get(i)
+        m_reason = maud["explanation"] if maud else math_chg_txt
+        sid = st["id_str"]
+        if sid in tc_by_sid:
+            existing_tc = tc_by_sid[sid]
+            existing_tc["subject_change_str"] = f"{existing_tc['subject_change_str']}; {math_chg_txt}"
+            existing_tc["math_from"] = rm
+            existing_tc["math_to"] = fm
+            if existing_tc["change_type"] == "appeal_subject_change":
+                student_change_status[i] = "Appeal + Math"
+                existing_tc["change_label"] = "Appeal + Math Module"
+            else:
+                student_change_status[i] = "Math + Re-slot"
+                existing_tc["change_label"] = "Math Module + Block Re-slot"
+            existing_tc["reason"] = f"{existing_tc['reason']} {m_reason}".strip()
+        else:
+            student_change_status[i] = "Math Module Changed"
+            r1_blk = r1_blk_tups[i]
+            opt = all_student_opts[i][final_assign[i]]
+            fin_blk = opt["blk_tup"]
+            timetable_changes.append(
+                {
+                    "student_id": sid,
+                    "class": st["class"],
+                    "num": st["num"],
+                    "name": st["name"],
+                    "chi_name": st["chi_name"],
+                    "change_type": "math_module_change",
+                    "change_label": "Math Module Appeal",
+                    "round1_slots_str": _format_slots_str(block_names, subjects, r1_blk, st.get("external_3rd")),
+                    "final_slots_str": _format_slots_str(block_names, subjects, fin_blk, st.get("external_3rd")),
+                    "subject_change_str": math_chg_txt,
+                    "math_from": rm,
+                    "math_to": fm,
+                    "blocks_changed": 0,
+                    "reason": m_reason,
+                }
+            )
+    if any(math_res["final_math"][i] != math_res["r1_math"][i] for i in range(n_students)):
+        timetable_changes.sort(
+            key=lambda x: (
+                0 if x["change_type"] == "appeal_subject_change" else (1 if x["change_type"] == "math_module_change" else 2),
+                x["class"],
+                x["num"],
+            )
         )
 
     # -----------------------------------------------------------------------
@@ -1775,7 +2848,14 @@ def solve_appeals(
                 "external_3rd": fin_ext3,
                 "external_4th": ext_4th,
                 "external_elective": ext_label,
-                "math_module": str(st.get("math_module") or "").strip(),
+                "math_module_choice": math_res["math_choices"][i],
+                "round1_math_module": math_res["r1_math"][i],
+                "assigned_math_module": math_res["final_math"][i],
+                "math_module": math_res["final_math"][i],
+                "math_choice_hit": math_res["math_hits"][i],
+                "math_order_rank": math_res["disp_rank"][i],
+                "math_raw_score": math_res["disp_raw"][i],
+                "math_changed": math_res["final_math"][i] != math_res["r1_math"][i],
                 "change_status": student_change_status[i],
                 "round1_slots_str": _format_slots_str(block_names, subjects, r1_blk, st.get("external_3rd")),
                 "assignments": fin_assignments,
@@ -1891,8 +2971,19 @@ def solve_appeals(
                     }
                 )
 
-    total_appeals = len(requests)
-    granted_total = granted_primary_cnt + granted_backup_cnt
+    mc = math_res["counts"]
+    elective_total_appeals = len(requests)
+    elective_granted_total = granted_primary_cnt + granted_backup_cnt
+    total_appeals = elective_total_appeals + mc["total"]
+    granted_primary_all = granted_primary_cnt + mc["granted_primary"]
+    granted_backup_all = granted_backup_cnt + mc["granted_backup"]
+    granted_forced_all = granted_forced_cnt + mc["granted_forced"]
+    granted_total = granted_primary_all + granted_backup_all
+    declined_all = declined_cnt + mc["declined"]
+    declined_force_rej_all = declined_force_rej_cnt + mc["declined_force_rej"]
+    direct_fills_all = direct_fills_cnt + mc["direct_fills"]
+    swap_chains_all = swap_chains_cnt + mc["swap_chains"]
+    all_appealing_students = set(reqs_by_student.keys()) | math_res["appealing_student_indices"]
     non_app_pct = round(100.0 * non_appealing_kept / non_appealing_total, 2) if non_appealing_total else 100.0
     r1_topk_pct = round(100.0 * r1_topk_seats / r1_total_seats, 2) if r1_total_seats else 0.0
     fin_topk_pct = round(100.0 * fin_topk_seats / fin_total_seats, 2) if fin_total_seats else 0.0
@@ -1911,6 +3002,10 @@ def solve_appeals(
         "f4_repeaters_count": sum(1 for st in final_students if st.get("is_f4_repeater")),
         "ranks_shifted": bool(baseline.get("ranks_shifted")),
         "n_students": n_students,
+        "m1_cap": eff_m1_cap,
+        "m2_cap": eff_m2_cap,
+        "math_summary": math_res["math_summary"],
+        "math_rosters": math_res["math_rosters"],
         "merit_active": merit_active,
         "merit_value_type": merit_value_type,
         "merit_format": order_obj.get("detected_format") if (merit_active and order_obj) else None,
@@ -1930,16 +3025,22 @@ def solve_appeals(
         "has_external_electives": any_external_final or bool(baseline.get("has_external_electives")),
         "summary": {
             "total_appeals": total_appeals,
-            "appealing_students": len(reqs_by_student),
+            "elective_appeals_total": elective_total_appeals,
+            "elective_appeals_granted": elective_granted_total,
+            "math_appeals_total": mc["total"],
+            "math_appeals_granted": mc["granted_primary"] + mc["granted_backup"],
+            "math_appeals_declined": mc["declined"],
+            "math_appellant_envy_count": mc["envy"],
+            "appealing_students": len(all_appealing_students),
             "granted_appeals": granted_total,
             "granted_pct": round(100.0 * granted_total / total_appeals, 1) if total_appeals else 0.0,
-            "granted_primary": granted_primary_cnt,
-            "granted_backup": granted_backup_cnt,
-            "granted_forced": granted_forced_cnt,
-            "declined_appeals": declined_cnt,
-            "declined_forced_reject": declined_force_rej_cnt,
-            "direct_fills": direct_fills_cnt,
-            "swap_chains": swap_chains_cnt,
+            "granted_primary": granted_primary_all,
+            "granted_backup": granted_backup_all,
+            "granted_forced": granted_forced_all,
+            "declined_appeals": declined_all,
+            "declined_forced_reject": declined_force_rej_all,
+            "direct_fills": direct_fills_all,
+            "swap_chains": swap_chains_all,
             "non_appealing_students": non_appealing_total,
             "non_appealing_subjects_kept": non_appealing_kept,
             "non_appealing_kept_pct": non_app_pct,

@@ -614,12 +614,55 @@ ELECTIVE_COUNT_HEADERS = {
     "electives_count", "electives count", "elective_count", "elective count",
     "required_electives", "required electives", "num_electives", "num electives",
 }
+DEFAULT_MATH_MODULE_CAP = 36
+VALID_MATH_MODULE_CHOICES: tuple[str, ...] = ("", "M1", "M2", "M1>M2", "M2>M1")
+VALID_ASSIGNED_MATH_MODULES: tuple[str, ...] = ("", "M1", "M2")
+VALID_MATH_APPEALS: tuple[str, ...] = (
+    "",
+    "add_m1",
+    "add_m2",
+    "add_m1_b2",
+    "add_m2_b1",
+    "drop",
+    "switch_m1_m2",
+    "switch_m2_m1",
+)
+MATH_ORDER_KEY = "Math"
+
 MATH_MODULE_HEADERS = {
     "math module", "math_module", "math-module", "mathmodule",
+    "assigned_math_module", "assigned math module", "assigned math",
     "mathematics module", "mathematics_module", "maths module", "maths_module",
     "math ext", "math extended", "math extended module", "math extended part",
     "mathematics extended", "mathematics extended module", "mathematics extended part",
     "extended math", "extended mathematics", "m1/m2", "m1 / m2", "m1 or m2",
+}
+MATH_CHOICE_HEADERS = {
+    "math_choice", "math choice", "math-choice", "mathchoice",
+    "math_module_choice", "math module choice", "math requested", "math_requested",
+    "mathematics choice", "maths choice", "m1/m2 choice", "m1 / m2 choice",
+    "math preference", "math_preference", "math pref", "math_pref",
+}
+MATH_1ST_HEADERS = {
+    "math 1st", "math_1st", "math-1st", "math 1st choice", "math_1st_choice",
+    "math first", "math first choice", "math choice 1", "math_choice_1",
+    "math preference 1", "math_preference_1", "math module 1st", "math_module_1st",
+    "m1/m2 1st", "m1/m2 first", "m1 / m2 1st",
+}
+MATH_BACKUP_HEADERS = {
+    "math backup", "math_backup", "math-backup", "math backup choice", "math_backup_choice",
+    "math 2nd", "math_2nd", "math-2nd", "math 2nd choice", "math_2nd_choice",
+    "math second", "math second choice", "math choice 2", "math_choice_2",
+    "math preference 2", "math_preference_2", "math module backup", "math_module_backup",
+    "math module 2nd", "math_module_2nd", "m1/m2 backup", "m1/m2 2nd", "m1 / m2 backup",
+}
+MATH_STATUS_HEADERS = {
+    "math_status", "math status", "math-status", "math_hit", "math hit",
+    "math_choice_hit", "math choice hit", "math outcome", "math_outcome",
+}
+MATH_ORDER_COL_HEADERS = {
+    "math_order", "math order", "math-order", "math_rank", "math rank",
+    "math_priority", "math priority",
 }
 GENERIC_EXTERNAL_HEADERS = {
     "external", "external_elective", "external elective",
@@ -705,15 +748,45 @@ def _norm_header(val: Any) -> str:
     return re.sub(r"\s+", " ", _clean_str(val)).strip().lower()
 
 
+_MATH_MOD_NONE_EXACT = frozenset({
+    "", "none", "neither", "no", "n", "nil", "n/a", "na", "null", "false", "0",
+    "-", "—", "–", "core", "core math", "core maths", "core mathematics",
+    "compulsory", "compulsory only", "compulsory math", "compulsory mathematics",
+    "do not join", "don't join", "dont join", "not joining", "not taking",
+    "not specified", "no module", "no extended", "no m1/m2", "no m1 / m2",
+    "no m1 or m2", "unassigned", "unsuccessful", "core only",
+})
+_MATH_MOD_NEG_RE = re.compile(
+    r"^\s*(?:do\s+not\s+join|don'?t\s+join|not\s+(?:taking|joining)|neither|no\s+m[12]|none\b|core\s+math|compulsory\s+only)",
+    re.IGNORECASE,
+)
+_MATH_M1_TOKEN_RE = re.compile(
+    r"(?:\bm\s*1\b|\bmodule\s*1\b|calculus\s*(?:&|and)\s*stat)",
+    re.IGNORECASE,
+)
+_MATH_M2_TOKEN_RE = re.compile(
+    r"(?:\bm\s*2\b|\bmodule\s*2\b|algebra\s*(?:&|and)\s*calc)",
+    re.IGNORECASE,
+)
+_MATH_FIRST_M1_RE = re.compile(r"(?:1st|first|primary)\s*[:=\-]?\s*(?:m\s*1\b|module\s*1\b)", re.IGNORECASE)
+_MATH_FIRST_M2_RE = re.compile(r"(?:1st|first|primary)\s*[:=\-]?\s*(?:m\s*2\b|module\s*2\b)", re.IGNORECASE)
+_MATH_BACKUP_M1_RE = re.compile(r"(?:2nd|second|backup|alt(?:ernative)?|fallback)\s*[:=\-]?\s*(?:m\s*1\b|module\s*1\b)", re.IGNORECASE)
+_MATH_BACKUP_M2_RE = re.compile(r"(?:2nd|second|backup|alt(?:ernative)?|fallback)\s*[:=\-]?\s*(?:m\s*2\b|module\s*2\b)", re.IGNORECASE)
+_MATH_ONLY_RE = re.compile(r"\bonly\b", re.IGNORECASE)
+_MATH_PREFER_RE = re.compile(r"\bprefer(?:red)?\b", re.IGNORECASE)
+
+
 def _is_math_module_header(raw_header: str) -> bool:
     """Return True when a column header represents Math Extended Part (M1/M2) choice, never marks."""
     s = _clean_str(raw_header)
     hn = _norm_header(s)
     if not hn:
         return False
-    if hn in MATH_MODULE_HEADERS:
+    if hn in MATH_MODULE_HEADERS or hn in MATH_CHOICE_HEADERS:
         return True
     if _ROSTER_WEIGHT_TAG_RE.search(s) or _ROSTER_MARK_SUFFIX_RE.search(hn):
+        return False
+    if hn in MATH_1ST_HEADERS or hn in MATH_BACKUP_HEADERS or hn in MATH_STATUS_HEADERS or hn in MATH_ORDER_COL_HEADERS:
         return False
     return ("math" in hn) and (
         "module" in hn
@@ -721,6 +794,325 @@ def _is_math_module_header(raw_header: str) -> bool:
         or "m1 / m2" in hn
         or ("extended" in hn and ("m1" in hn or "m2" in hn))
     )
+
+
+def _is_math_order_header(raw_header: str) -> str | None:
+    """Return 'Math', 'M1', or 'M2' when a matrix/list order column carries Math priority marks/ranks."""
+    s = _clean_str(raw_header)
+    if not s:
+        return None
+    if _is_math_module_header(s):
+        return None
+    base = WEIGHT_TAG_RE.sub("", s).strip()
+    base = ORDER_SUFFIX_RE.sub("", base).strip()
+    base = re.sub(r"\s*\((?:total|overall|core|compulsory|extended)\)\s*$", "", base, flags=re.IGNORECASE).strip()
+    bn = re.sub(r"[\s._\-]+", " ", base).strip().lower()
+    if bn in {"math", "maths", "mathematics", "core math", "core maths", "core mathematics", "m1/m2", "m1 / m2", "math m1/m2", "math ext"}:
+        return MATH_ORDER_KEY
+    if bn in {"m1", "math m1", "maths m1", "module 1", "math module 1"}:
+        return "M1"
+    if bn in {"m2", "math m2", "maths m2", "module 2", "math module 2"}:
+        return "M2"
+    return None
+
+
+def normalize_math_module_cap(raw_val: Any, default: int = DEFAULT_MATH_MODULE_CAP) -> int:
+    """Parse and validate a non-negative M1/M2 capacity integer (0 = not offered / closed)."""
+    if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+        return int(default)
+    if isinstance(raw_val, bool):
+        raise ValueError("Math module capacity must be a non-negative integer (0 = not offered).")
+    if isinstance(raw_val, (int, float)):
+        if math.isnan(raw_val) or math.isinf(raw_val) or not float(raw_val).is_integer():
+            raise ValueError(f"Math module capacity must be a whole number (got {raw_val!r}).")
+        val = int(raw_val)
+    else:
+        s = _clean_str(raw_val)
+        try:
+            fv = float(s)
+        except ValueError as exc:
+            raise ValueError(f"Math module capacity must be a whole number (got {raw_val!r}).") from exc
+        if not fv.is_integer():
+            raise ValueError(f"Math module capacity must be a whole number (got {raw_val!r}).")
+        val = int(fv)
+    if val < 0 or val > 500:
+        raise ValueError(f"Math module capacity must be between 0 and 500 (got {val}).")
+    return val
+
+
+def _extract_single_math_mod(raw_val: Any) -> str:
+    s = _clean_str(raw_val)
+    if not s:
+        return ""
+    sl = re.sub(r"\s+", " ", s).strip().lower()
+    if sl in _MATH_MOD_NONE_EXACT or _MATH_MOD_NEG_RE.match(sl):
+        return ""
+    m1 = _MATH_M1_TOKEN_RE.search(s)
+    m2 = _MATH_M2_TOKEN_RE.search(s)
+    if m1 and not m2:
+        return "M1"
+    if m2 and not m1:
+        return "M2"
+    if m1 and m2:
+        return "M1" if m1.start() < m2.start() else "M2"
+    return ""
+
+
+def normalize_math_module_choice(raw_val: Any, backup_val: Any = None) -> str:
+    """Normalize any single- or two-column M1/M2 choice to '', 'M1', 'M2', 'M1>M2', or 'M2>M1'."""
+    if backup_val is not None and _clean_str(backup_val) != "":
+        first = _extract_single_math_mod(raw_val)
+        second = _extract_single_math_mod(backup_val)
+        if first and second and first != second:
+            return f"{first}>{second}"
+        if first:
+            return first
+        if second:
+            return second
+        return ""
+
+    if isinstance(raw_val, (list, tuple)):
+        mods: list[str] = []
+        for item in raw_val:
+            tok = _extract_single_math_mod(item)
+            if tok and tok not in mods:
+                mods.append(tok)
+        if not mods:
+            return ""
+        return f"{mods[0]}>{mods[1]}" if len(mods) >= 2 else mods[0]
+
+    s = _clean_str(raw_val)
+    if not s:
+        return ""
+    sl = re.sub(r"\s+", " ", s).strip().lower()
+    if sl in _MATH_MOD_NONE_EXACT or _MATH_MOD_NEG_RE.match(sl):
+        return ""
+
+    # Exact canonical strings fast path
+    compact = re.sub(r"\s+", "", s).upper()
+    if compact in ("M1", "M2", "M1>M2", "M2>M1"):
+        return compact
+
+    # Explicit ordinal/backup annotations when both modules or backup mentioned
+    has_m1 = _MATH_M1_TOKEN_RE.search(s)
+    has_m2 = _MATH_M2_TOKEN_RE.search(s)
+
+    if has_m1 and has_m2:
+        if _MATH_FIRST_M2_RE.search(s) or _MATH_BACKUP_M1_RE.search(s):
+            return "M2>M1"
+        if _MATH_FIRST_M1_RE.search(s) or _MATH_BACKUP_M2_RE.search(s):
+            return "M1>M2"
+        return "M1>M2" if has_m1.start() < has_m2.start() else "M2>M1"
+
+    if has_m1:
+        if _MATH_PREFER_RE.search(s) and not _MATH_ONLY_RE.search(s):
+            return "M1>M2"
+        return "M1"
+    if has_m2:
+        if _MATH_PREFER_RE.search(s) and not _MATH_ONLY_RE.search(s):
+            return "M2>M1"
+        return "M2"
+    return ""
+
+
+def parse_math_module_prefs(raw_val: Any, backup_val: Any = None) -> list[str]:
+    """Return ordered preference list: [], ['M1'], ['M2'], ['M1', 'M2'], or ['M2', 'M1']."""
+    canon = normalize_math_module_choice(raw_val, backup_val=backup_val)
+    if canon == "M1":
+        return ["M1"]
+    if canon == "M2":
+        return ["M2"]
+    if canon == "M1>M2":
+        return ["M1", "M2"]
+    if canon == "M2>M1":
+        return ["M2", "M1"]
+    return []
+
+
+def normalize_assigned_math_module(raw_val: Any) -> str:
+    """Normalize an assigned Mathematics Extended Part module to '', 'M1', or 'M2'."""
+    s = _clean_str(raw_val)
+    if not s:
+        return ""
+    sl = re.sub(r"\s+", " ", s).strip().lower()
+    if sl in _MATH_MOD_NONE_EXACT or _MATH_MOD_NEG_RE.match(sl):
+        return ""
+    compact = re.sub(r"\s+", "", s).upper()
+    if compact in ("M1", "M2"):
+        return compact
+    # Reject dual preference expressions like 'M1>M2' only if explicitly dual; take single token
+    m1 = _MATH_M1_TOKEN_RE.search(s)
+    m2 = _MATH_M2_TOKEN_RE.search(s)
+    if m1 and not m2:
+        return "M1"
+    if m2 and not m1:
+        return "M2"
+    return ""
+
+
+def format_math_module_choice_display(choice: str) -> str:
+    """Format canonical math_module_choice into crisp sentence-case label without arrows/middle dots."""
+    c = normalize_math_module_choice(choice)
+    if c == "M1":
+        return "M1 only"
+    if c == "M2":
+        return "M2 only"
+    if c == "M1>M2":
+        return "1st: M1, backup: M2"
+    if c == "M2>M1":
+        return "1st: M2, backup: M1"
+    return "Core Mathematics"
+
+
+def summarize_math_demand(
+    students: list[dict[str, Any]],
+    m1_cap: int = DEFAULT_MATH_MODULE_CAP,
+    m2_cap: int = DEFAULT_MATH_MODULE_CAP,
+) -> dict[str, Any]:
+    """Summarize M1/M2 requested choice distribution across active students."""
+    m1_only = m2_only = m1_b2 = m2_b1 = core_only = 0
+    for st in students:
+        raw = (
+            st.get("math_module_choice")
+            if st.get("math_module_choice") not in (None, "")
+            else (st.get("math_module") if "math_module" in st else st.get("mathModule"))
+        )
+        c = normalize_math_module_choice(raw)
+        if c == "M1":
+            m1_only += 1
+        elif c == "M2":
+            m2_only += 1
+        elif c == "M1>M2":
+            m1_b2 += 1
+        elif c == "M2>M1":
+            m2_b1 += 1
+        else:
+            core_only += 1
+    return {
+        "m1_only": m1_only,
+        "m2_only": m2_only,
+        "m1_backup_m2": m1_b2,
+        "m2_backup_m1": m2_b1,
+        "none": core_only,
+        "m1_1st": m1_only + m1_b2,
+        "m2_1st": m2_only + m2_b1,
+        "m1_backup": m2_b1,
+        "m2_backup": m1_b2,
+        "total_applicants": m1_only + m2_only + m1_b2 + m2_b1,
+        "default_m1_cap": int(m1_cap),
+        "default_m2_cap": int(m2_cap),
+    }
+
+
+def normalize_math_appeal(raw_val: Any, current_module: str = "") -> tuple[str, str | None]:
+    """Normalize and validate a Stage 2 M1/M2 appeal request against student's Round 1 module."""
+    cur = normalize_assigned_math_module(current_module)
+    s = _clean_str(raw_val)
+    if not s:
+        return "", None
+    sl = re.sub(r"\s+", " ", s).strip().lower()
+    if sl in {"", "none", "no", "no change", "unchanged", "keep", "n/a", "na", "-", "—", "–"}:
+        return "", None
+
+    canon_key = re.sub(r"[\s\-]+", "_", sl)
+    parsed = ""
+    if canon_key in ("add_m1", "join_m1"):
+        parsed = "add_m1"
+    elif canon_key in ("add_m2", "join_m2"):
+        parsed = "add_m2"
+    elif canon_key in ("add_m1_b2", "add_m1_backup_m2", "add_m1>m2", "join_m1_b2", "join_m1>m2"):
+        parsed = "add_m1_b2"
+    elif canon_key in ("add_m2_b1", "add_m2_backup_m1", "add_m2>m1", "join_m2_b1", "join_m2>m1"):
+        parsed = "add_m2_b1"
+    elif canon_key in ("drop", "drop_m1", "drop_m2", "drop_math", "drop_module", "leave", "withdraw", "core", "core_math", "core_mathematics"):
+        if canon_key == "drop_m1" and cur == "M2":
+            return "", "Student holds M2 in Round 1, cannot drop M1."
+        if canon_key == "drop_m2" and cur == "M1":
+            return "", "Student holds M1 in Round 1, cannot drop M2."
+        parsed = "drop"
+    elif canon_key in ("switch_m1_m2", "switch_m1_to_m2", "m1_to_m2", "m1>m2", "m1->m2", "m1_m2"):
+        parsed = "switch_m1_m2"
+    elif canon_key in ("switch_m2_m1", "switch_m2_to_m1", "m2_to_m1", "m2>m1", "m2->m1", "m2_m1"):
+        parsed = "switch_m2_m1"
+    else:
+        has_drop_w = bool(re.search(r"\b(?:drop|withdraw|leave|quit|core|compulsory)\b", sl))
+        has_switch_w = bool(re.search(r"\b(?:switch|change|move|swap|transfer)\b|->|→|\bto\b", sl))
+        has_add_w = bool(re.search(r"\b(?:add|join|enroll|enrol|apply|take)\b", sl))
+        has_m1 = _MATH_M1_TOKEN_RE.search(s)
+        has_m2 = _MATH_M2_TOKEN_RE.search(s)
+        if has_drop_w and not has_switch_w:
+            if has_m1 and not has_m2 and cur == "M2":
+                return "", "Student holds M2 in Round 1, cannot drop M1."
+            if has_m2 and not has_m1 and cur == "M1":
+                return "", "Student holds M1 in Round 1, cannot drop M2."
+            parsed = "drop"
+        elif has_switch_w:
+            if has_m1 and has_m2:
+                parsed = "switch_m1_m2" if has_m1.start() < has_m2.start() else "switch_m2_m1"
+            elif has_m2:
+                parsed = "switch_m1_m2"
+            elif has_m1:
+                parsed = "switch_m2_m1"
+            elif cur == "M1":
+                parsed = "switch_m1_m2"
+            elif cur == "M2":
+                parsed = "switch_m2_m1"
+        elif has_add_w or (cur == "" and (has_m1 or has_m2)):
+            ch = normalize_math_module_choice(s)
+            if ch == "M1":
+                parsed = "add_m1"
+            elif ch == "M2":
+                parsed = "add_m2"
+            elif ch == "M1>M2":
+                parsed = "add_m1_b2"
+            elif ch == "M2>M1":
+                parsed = "add_m2_b1"
+        elif cur == "M1" and has_m2 and not has_m1:
+            parsed = "switch_m1_m2"
+        elif cur == "M2" and has_m1 and not has_m2:
+            parsed = "switch_m2_m1"
+
+    if not parsed:
+        return "", f"Unrecognized Math module appeal '{s}'."
+
+    # Validate compatibility against Round 1 assigned module
+    if cur == "":
+        if parsed == "drop":
+            return "", "Student is in Core Mathematics in Round 1 and has no M1/M2 module to drop."
+        if parsed in ("switch_m1_m2", "switch_m2_m1"):
+            return "", "Student is in Core Mathematics in Round 1; use Add M1 or Add M2 instead of Switch."
+    elif cur == "M1":
+        if parsed in ("add_m1", "add_m2", "add_m1_b2", "add_m2_b1"):
+            return "", "Student already holds M1 in Round 1; use Switch M1 to M2 or Drop M1."
+        if parsed == "switch_m2_m1":
+            return "", "Student already holds M1 in Round 1."
+    elif cur == "M2":
+        if parsed in ("add_m1", "add_m2", "add_m1_b2", "add_m2_b1"):
+            return "", "Student already holds M2 in Round 1; use Switch M2 to M1 or Drop M2."
+        if parsed == "switch_m1_m2":
+            return "", "Student already holds M2 in Round 1."
+
+    return parsed, None
+
+
+def format_math_appeal_display(math_appeal: str, current_module: str = "") -> str:
+    """Format canonical Stage 2 math_appeal token into clean human text."""
+    cur = normalize_assigned_math_module(current_module)
+    if math_appeal == "add_m1":
+        return "Add M1"
+    if math_appeal == "add_m2":
+        return "Add M2"
+    if math_appeal == "add_m1_b2":
+        return "Add M1 (backup M2)"
+    if math_appeal == "add_m2_b1":
+        return "Add M2 (backup M1)"
+    if math_appeal == "drop":
+        return f"Drop {cur}" if cur else "Drop math module"
+    if math_appeal == "switch_m1_m2":
+        return "Switch M1 to M2"
+    if math_appeal == "switch_m2_m1":
+        return "Switch M2 to M1"
+    return ""
 
 
 def extract_email_student_id(val: Any) -> str | None:
@@ -973,8 +1365,16 @@ def _detect_columns(
             id_cols["chi_name"] = c_idx
         elif hn in ELECTIVE_COUNT_HEADERS and "in_school_count" not in id_cols:
             id_cols["in_school_count"] = c_idx
+        elif hn in MATH_1ST_HEADERS and "math_1st" not in id_cols:
+            id_cols["math_1st"] = c_idx
+        elif hn in MATH_BACKUP_HEADERS and "math_backup" not in id_cols:
+            id_cols["math_backup"] = c_idx
+        elif hn in MATH_CHOICE_HEADERS and "math_choice" not in id_cols:
+            id_cols["math_choice"] = c_idx
         elif _is_math_module_header(h_str) and "math_module" not in id_cols:
             id_cols["math_module"] = c_idx
+        elif hn in MATH_STATUS_HEADERS or hn in MATH_ORDER_COL_HEADERS:
+            continue
         elif hn in IGNORED_HEADERS:
             continue
         else:
@@ -1285,11 +1685,36 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
 
             raw_status = row[id_cols["status"]] if "status" in id_cols and id_cols["status"] < len(row) else None
             raw_tier = row[id_cols["priority_tier"]] if "priority_tier" in id_cols and id_cols["priority_tier"] < len(row) else None
-            math_module_val = (
-                _clean_str(row[id_cols["math_module"]])[:120]
-                if "math_module" in id_cols and id_cols["math_module"] < len(row)
-                else ""
+            raw_math_1st = (
+                row[id_cols["math_1st"]]
+                if "math_1st" in id_cols and id_cols["math_1st"] < len(row)
+                else None
             )
+            raw_math_bak = (
+                row[id_cols["math_backup"]]
+                if "math_backup" in id_cols and id_cols["math_backup"] < len(row)
+                else None
+            )
+            raw_math_choice = (
+                row[id_cols["math_choice"]]
+                if "math_choice" in id_cols and id_cols["math_choice"] < len(row)
+                else None
+            )
+            raw_math_single = (
+                row[id_cols["math_module"]]
+                if "math_module" in id_cols and id_cols["math_module"] < len(row)
+                else None
+            )
+            if "math_1st" in id_cols or "math_backup" in id_cols:
+                math_module_val = normalize_math_module_choice(raw_math_1st, backup_val=raw_math_bak)
+                if not math_module_val and (raw_math_choice is not None or raw_math_single is not None):
+                    math_module_val = normalize_math_module_choice(
+                        raw_math_choice if _clean_str(raw_math_choice) else raw_math_single
+                    )
+            elif "math_choice" in id_cols and _clean_str(raw_math_choice):
+                math_module_val = normalize_math_module_choice(raw_math_choice)
+            else:
+                math_module_val = normalize_math_module_choice(raw_math_single)
             is_excluded, excl_reason, priority_tier, priority_rank = _classify_student_status(
                 cls_val, status_hdr_name, raw_status, tier_hdr_name, raw_tier
             )
@@ -1306,6 +1731,7 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
                 "external_4th": external_4th,
                 "in_school_electives": in_school_override,
                 "math_module": math_module_val,
+                "math_module_choice": math_module_val,
                 "email": email_val,
                 "excluded": is_excluded,
                 "exclude_reason": excl_reason,
@@ -1418,6 +1844,7 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
             "external_3rd_counts": ext_3rd_counts,
             "external_4th_counts": ext_4th_counts,
         },
+        "math_demand": summarize_math_demand(active_for_stats),
         "suggested_config": suggest_subject_config(subjects, demand, n_blocks=3, default_cap=32),
         "validation": {
             "valid": not has_errors,
@@ -1551,7 +1978,16 @@ def _grid_looks_like_marksheet(grid: list[list[Any]], header_idx: int, id_cols: 
         if not h_str:
             continue
         hn = _norm_header(h_str)
-        if hn in TIMESTAMP_HEADERS or hn in ELECTIVE_COUNT_HEADERS or hn in IGNORED_HEADERS or _is_math_module_header(h_str):
+        if (
+            hn in TIMESTAMP_HEADERS
+            or hn in ELECTIVE_COUNT_HEADERS
+            or hn in IGNORED_HEADERS
+            or hn in MATH_1ST_HEADERS
+            or hn in MATH_BACKUP_HEADERS
+            or hn in MATH_STATUS_HEADERS
+            or hn in MATH_ORDER_COL_HEADERS
+            or _is_math_module_header(h_str)
+        ):
             continue
         non_id_indices.append(c_idx)
         if _ROSTER_WEIGHT_TAG_RE.search(h_str):
@@ -1906,6 +2342,7 @@ MASTER_MARKSHEET_FORMULA_DESC: dict[str, str] = {
     "Hist": "HIST",
     "C.Hist": "C.HIST",
     "VA": "VA",
+    "Math": "MATH",
 }
 
 MASTER_MARKSHEET_DIRECT_TOKENS: dict[str, str] = {
@@ -2595,6 +3032,7 @@ def _resolve_formula_overrides(
     subj_by_exact = {s: s for s in subjects}
     subj_by_lower = {s.lower(): s for s in subjects}
     subj_by_canon = {canonicalize_subject_name(s).lower(): s for s in subjects}
+    math_aliases = {"math", "maths", "mathematics", "m1/m2", "m1 / m2", "math (m1/m2)", "extended math"}
 
     resolved: dict[str, str] = {}
     for raw_key, raw_expr in formula_overrides.items():
@@ -2606,9 +3044,12 @@ def _resolve_formula_overrides(
             or subj_by_lower.get(key.lower())
             or subj_by_canon.get(canonicalize_subject_name(key).lower())
         )
+        if target is None and key.lower() in math_aliases:
+            target = MATH_ORDER_KEY
         if target is None:
+            avail_list = list(subjects) + ([MATH_ORDER_KEY] if MATH_ORDER_KEY not in subjects else [])
             raise ValueError(
-                f"Unknown subject '{key}' in formula_overrides. Available subjects: {', '.join(subjects)}."
+                f"Unknown subject '{key}' in formula_overrides. Available subjects: {', '.join(avail_list)}."
             )
         if not isinstance(raw_expr, str):
             raise ValueError(f"{target}: Formula must be a text string.")
@@ -2626,6 +3067,12 @@ def _default_marksheet_formula_for_subject(
 ) -> tuple[str, list[str]]:
     """Return canonical default formula expression and source column headers for `subj`."""
     canon = canonicalize_subject_name(subj)
+    if subj == MATH_ORDER_KEY or canon.lower() == "math":
+        if mm["col_math"] is not None:
+            return "MATH", [mm["col_math_header"]]
+        if mm["col_avg"] is not None:
+            return "AVG", [mm["col_avg_header"]]
+        return "", []
     if canon in ("Econ", "BAFS"):
         src_cols = [c for c in (mm["col_eng_header"], mm["col_math_header"]) if c]
         return "ENG + MATH", src_cols
@@ -2919,6 +3366,10 @@ def parse_allocation_order(
             "has_overall_fallback": False,
             "order_ranks": {},
             "order_raw": {},
+            "has_math_order": False,
+            "math_order_keys": [],
+            "math_order_ranks": {},
+            "math_order_raw": {},
             "missing_from_order_ids": [],
             "excluded_candidates": [],
             "f4_repeater_ids": [],
@@ -2973,12 +3424,19 @@ def parse_allocation_order(
         elif has_id_col or (has_cls_col and has_num_col) or has_overall_col:
             detected_kind = "matrix"
         else:
-            matched_hdrs = [c for c in first_header if _match_subject_to_cohort(_clean_str(c), subjects) is not None]
+            matched_hdrs = [
+                c for c in first_header
+                if _match_subject_to_cohort(_clean_str(c), subjects) is not None
+                or _is_math_order_header(_clean_str(c)) is not None
+            ]
             if matched_hdrs:
                 sample_hits = 0
                 sample_total = 0
                 for c_idx, raw_h in enumerate(first_header):
-                    if _match_subject_to_cohort(_clean_str(raw_h), subjects) is None:
+                    if (
+                        _match_subject_to_cohort(_clean_str(raw_h), subjects) is None
+                        and _is_math_order_header(_clean_str(raw_h)) is None
+                    ):
                         continue
                     for row in usable_grids[0][2][usable_grids[0][1] + 1 : usable_grids[0][1] + 25]:
                         if c_idx < len(row) and _clean_str(row[c_idx]):
@@ -2996,6 +3454,7 @@ def parse_allocation_order(
     unmatched_subjects: list[str] = []
     seen_unmatched_subj: set[str] = set()
     raw_values: dict[str, dict[int, float]] = {s: {} for s in subjects}
+    math_order_keys: list[str] = []
     missing_score_cells: set[tuple[str, int]] = set()
     overall_values: dict[int, float] = {}
     missing_overall_students: set[int] = set()
@@ -3074,7 +3533,16 @@ def parse_allocation_order(
             sheet_actives: dict[str, str] = {}
             sheet_any_custom = tb_token != sheet_default_tb
 
-            for subj in subjects:
+            sheet_eval_subjects = list(subjects)
+            if MATH_ORDER_KEY not in sheet_eval_subjects and (
+                col_math is not None or MATH_ORDER_KEY in resolved_overrides
+            ):
+                sheet_eval_subjects.append(MATH_ORDER_KEY)
+                raw_values.setdefault(MATH_ORDER_KEY, {})
+                if MATH_ORDER_KEY not in math_order_keys:
+                    math_order_keys.append(MATH_ORDER_KEY)
+
+            for subj in sheet_eval_subjects:
                 def_expr, def_src = _default_marksheet_formula_for_subject(subj, mm, col_catalog)
                 sheet_defaults[subj] = def_expr
                 is_overridden = subj in resolved_overrides
@@ -3106,15 +3574,16 @@ def parse_allocation_order(
                 compiled_by_subj[subj] = compiled_fn
                 sheet_actives[subj] = act_expr
                 if act_expr or def_expr:
-                    sheet_rules.append(
-                        {
-                            "subject": subj,
-                            "formula": act_expr,
-                            "default_formula": def_expr,
-                            "is_custom": is_custom_subj,
-                            "source_columns": src_cols,
-                        }
-                    )
+                    rule_entry: dict[str, Any] = {
+                        "subject": subj,
+                        "formula": act_expr,
+                        "default_formula": def_expr,
+                        "is_custom": is_custom_subj,
+                        "source_columns": src_cols,
+                    }
+                    if subj == MATH_ORDER_KEY and subj not in subjects:
+                        rule_entry["is_math_module"] = True
+                    sheet_rules.append(rule_entry)
 
             if not available_columns:
                 available_columns = col_catalog["available_columns"]
@@ -3152,7 +3621,7 @@ def parse_allocation_order(
                         overall_values[stu_idx] = tb_v
                         missing_overall_students.discard(stu_idx)
 
-                for subj in subjects:
+                for subj in sheet_eval_subjects:
                     compiled_fn = compiled_by_subj.get(subj)
                     if compiled_fn is None:
                         raw_values[subj][stu_idx] = -1.0
@@ -3192,9 +3661,16 @@ def parse_allocation_order(
                 matched_s = _match_subject_to_cohort(hs, subjects)
                 if matched_s is not None:
                     subj_cols.append((c_idx, matched_s))
-                elif hs.lower() not in IGNORED_HEADERS and hs not in seen_unmatched_subj:
-                    seen_unmatched_subj.add(hs)
-                    unmatched_subjects.append(hs)
+                else:
+                    mk = _is_math_order_header(hs)
+                    if mk is not None:
+                        raw_values.setdefault(mk, {})
+                        if mk not in math_order_keys:
+                            math_order_keys.append(mk)
+                        subj_cols.append((c_idx, mk))
+                    elif hs.lower() not in IGNORED_HEADERS and hs not in seen_unmatched_subj:
+                        seen_unmatched_subj.add(hs)
+                        unmatched_subjects.append(hs)
 
             for c_idx, subj_name in subj_cols:
                 pos = 0
@@ -3248,10 +3724,17 @@ def parse_allocation_order(
                     matched_s = _match_subject_to_cohort(hs, subjects)
                     if matched_s is not None:
                         subj_cols.append((c_idx, matched_s))
-                    elif hn not in CHI_NAME_HEADERS and hn not in IGNORED_HEADERS and not _is_math_module_header(hs):
-                        if hs not in seen_unmatched_subj:
-                            seen_unmatched_subj.add(hs)
-                            unmatched_subjects.append(hs)
+                    else:
+                        mk = _is_math_order_header(hs)
+                        if mk is not None:
+                            raw_values.setdefault(mk, {})
+                            if mk not in math_order_keys:
+                                math_order_keys.append(mk)
+                            subj_cols.append((c_idx, mk))
+                        elif hn not in CHI_NAME_HEADERS and hn not in IGNORED_HEADERS and not _is_math_module_header(hs):
+                            if hs not in seen_unmatched_subj:
+                                seen_unmatched_subj.add(hs)
+                                unmatched_subjects.append(hs)
 
             if col_id is None and col_num is None:
                 col_id = 0
@@ -3351,7 +3834,8 @@ def parse_allocation_order(
 
     higher_is_better = effective_value_type == "mark"
 
-    for subj in subjects:
+    all_rank_keys = list(subjects) + [mk for mk in math_order_keys if mk not in subjects]
+    for subj in all_rank_keys:
         subj_map = raw_values[subj]
         matched_count = 0
 
@@ -3366,11 +3850,12 @@ def parse_allocation_order(
 
         # 2. Sort participating non-F4 students
         scored: list[tuple[int, float, float, int, int]] = []
+        is_extra_math_key = subj in math_order_keys and subj not in subjects
         for idx in range(n_students):
             if idx in f4_set:
                 continue
             val = subj_map.get(idx)
-            if val is None and idx in overall_values and detected_format != "master_marksheet":
+            if val is None and idx in overall_values and detected_format != "master_marksheet" and not is_extra_math_key:
                 val = overall_values[idx]
             is_matched_stu = (idx in matched_row_students) or (val is not None)
             is_missing_mm = detected_format == "master_marksheet" and (subj, idx) in missing_score_cells
@@ -3431,6 +3916,29 @@ def parse_allocation_order(
                 }
             )
 
+    active_math_keys = [
+        mk for mk in math_order_keys
+        if any(
+            (mk, idx) not in missing_score_cells
+            for idx in raw_values.get(mk, {})
+        )
+    ]
+    has_math_order = len(active_math_keys) > 0
+    primary_math_key = (
+        MATH_ORDER_KEY if MATH_ORDER_KEY in active_math_keys
+        else (active_math_keys[0] if active_math_keys else None)
+    )
+    math_order_ranks_out = (
+        {sid: order_ranks[sid][primary_math_key] for sid in order_ranks if primary_math_key in order_ranks[sid]}
+        if primary_math_key
+        else {}
+    )
+    math_order_raw_out = (
+        {sid: order_raw[sid].get(primary_math_key) for sid in order_raw if primary_math_key in order_raw[sid]}
+        if primary_math_key
+        else {}
+    )
+
     return {
         "active": len(matched_students_set) > 0 or r_priority > 0,
         "detected_format": detected_format,
@@ -3445,6 +3953,10 @@ def parse_allocation_order(
         "has_overall_fallback": has_overall_fallback,
         "order_ranks": order_ranks,
         "order_raw": order_raw,
+        "has_math_order": has_math_order,
+        "math_order_keys": active_math_keys,
+        "math_order_ranks": math_order_ranks_out,
+        "math_order_raw": math_order_raw_out,
         "missing_from_order_ids": missing_from_order_ids,
         "excluded_candidates": excluded_candidates,
         "f4_repeater_ids": [students[idx]["id_str"] for idx in f4_indices],
@@ -3551,6 +4063,12 @@ def prepare_cohort_and_order(
                 f"F4 repeater '{rep_id_str}' must specify {n_subj} preference ranks (got {len(raw_ranks)})."
             )
         norm_ranks = [min(max(int(r), 1), n_subj) for r in raw_ranks]
+        raw_rep_math = (
+            raw_rep.get("math_module_choice")
+            if raw_rep.get("math_module_choice") not in (None, "")
+            else (raw_rep.get("math_module") if "math_module" in raw_rep else raw_rep.get("mathModule"))
+        )
+        rep_math_canon = normalize_math_module_choice(raw_rep_math)
         rep_obj: dict[str, Any] = {
             "class": cls_val,
             "num": num_val,
@@ -3562,9 +4080,8 @@ def prepare_cohort_and_order(
             "external_3rd": list(raw_rep.get("external_3rd") or []),
             "external_4th": list(raw_rep.get("external_4th") or []),
             "in_school_electives": raw_rep.get("in_school_electives"),
-            "math_module": _clean_str(
-                raw_rep.get("math_module") if "math_module" in raw_rep else raw_rep.get("mathModule")
-            )[:120],
+            "math_module": rep_math_canon,
+            "math_module_choice": rep_math_canon,
             "email": _clean_str(raw_rep.get("email")),
             "excluded": False,
             "exclude_reason": "",
@@ -3657,7 +4174,22 @@ def prepare_cohort_and_order(
     new_order_raw: dict[str, dict[str, Any]] = {st["id_str"]: {} for st in active_students}
     matched_per_subject: dict[str, int] = {}
 
-    for subj in subjects:
+    src_math_keys: list[str] = []
+    if has_active_order and order_data:
+        for mk in (order_data.get("math_order_keys") or []):
+            if mk in (MATH_ORDER_KEY, "M1", "M2") and mk not in subjects and mk not in src_math_keys:
+                src_math_keys.append(mk)
+        for mk in (MATH_ORDER_KEY, "M1", "M2"):
+            if mk not in subjects and mk not in src_math_keys:
+                if any(src_ranks.get(sid, {}).get(mk) is not None for sid in src_ranks):
+                    src_math_keys.append(mk)
+    src_math_ranks_top = (order_data.get("math_order_ranks") or {}) if (has_active_order and order_data) else {}
+    src_math_raw_top = (order_data.get("math_order_raw") or {}) if (has_active_order and order_data) else {}
+    if src_math_ranks_top and MATH_ORDER_KEY not in src_math_keys and MATH_ORDER_KEY not in subjects:
+        src_math_keys.insert(0, MATH_ORDER_KEY)
+
+    all_eff_keys = list(subjects) + src_math_keys
+    for subj in all_eff_keys:
         # 1..R for F4 repeaters
         for p_idx, rep in enumerate(f4_list, start=1):
             rid = rep["id_str"]
@@ -3669,13 +4201,41 @@ def prepare_cohort_and_order(
         for idx, st in enumerate(f3_list):
             sid = st["id_str"]
             orig_r = src_ranks.get(sid, {}).get(subj)
+            if orig_r is None and subj == MATH_ORDER_KEY:
+                orig_r = src_math_ranks_top.get(sid)
             f3_ordered.append((int(orig_r) if orig_r is not None else 10**9, idx, sid))
         f3_ordered.sort()
         for pos, (orig_r, _, sid) in enumerate(f3_ordered, start=r_f4 + 1):
             new_order_ranks[sid][subj] = pos
-            new_order_raw[sid][subj] = src_raw.get(sid, {}).get(subj) if has_active_order else None
+            raw_v = src_raw.get(sid, {}).get(subj) if has_active_order else None
+            if raw_v is None and subj == MATH_ORDER_KEY and has_active_order:
+                raw_v = src_math_raw_top.get(sid)
+            new_order_raw[sid][subj] = raw_v
 
         matched_per_subject[subj] = r_f4 + sum(1 for orig_r, _, _ in f3_ordered if orig_r < 10**9)
+
+    eff_has_math_order = bool(
+        has_active_order
+        and (
+            (order_data and order_data.get("has_math_order"))
+            or any(matched_per_subject.get(mk, 0) > r_f4 for mk in src_math_keys)
+            or (src_math_keys and r_f4 > 0 and len(f3_list) == 0)
+        )
+    )
+    eff_primary_mk = (
+        MATH_ORDER_KEY if MATH_ORDER_KEY in src_math_keys
+        else (src_math_keys[0] if src_math_keys else None)
+    )
+    eff_math_ranks = (
+        {st["id_str"]: new_order_ranks[st["id_str"]][eff_primary_mk] for st in active_students}
+        if (eff_has_math_order and eff_primary_mk)
+        else {}
+    )
+    eff_math_raw = (
+        {st["id_str"]: new_order_raw[st["id_str"]].get(eff_primary_mk) for st in active_students}
+        if (eff_has_math_order and eff_primary_mk)
+        else {}
+    )
 
     effective_order: dict[str, Any] = {
         **(order_data or {}),
@@ -3685,10 +4245,14 @@ def prepare_cohort_and_order(
         "filename": (order_data.get("filename") if order_data else "") or ("F4 Priority Order" if r_f4 > 0 else ""),
         "matched_per_subject": matched_per_subject,
         "total_matched_students": r_f4 + sum(
-            1 for st in f3_list if any(src_ranks.get(st["id_str"], {}).get(s) is not None for s in subjects)
+            1 for st in f3_list if any(src_ranks.get(st["id_str"], {}).get(s) is not None for s in all_eff_keys)
         ) if has_active_order else r_f4,
         "order_ranks": new_order_ranks,
         "order_raw": new_order_raw,
+        "has_math_order": eff_has_math_order,
+        "math_order_keys": list(src_math_keys) if eff_has_math_order else [],
+        "math_order_ranks": eff_math_ranks,
+        "math_order_raw": eff_math_raw,
         "f4_repeater_ids": [rep["id_str"] for rep in f4_list],
     }
     return active_students, effective_order, excluded_students, r_f4
@@ -3715,15 +4279,26 @@ ROUND1_SEAT_HEADERS = ELECTIVE_COUNT_HEADERS | {
     "in_school_seats", "in-school seats", "in school seats",
     "in_school", "in school", "seats",
 }
-ROUND1_SKIP_PREF_HEADERS = IGNORED_HEADERS | ROUND1_SEAT_HEADERS | GENERIC_EXTERNAL_HEADERS | MATH_MODULE_HEADERS | {
-    "assigned_ranks", "assigned ranks", "rank_sum", "rank sum",
-    "top2_hits", "top3_hits", "top4_hits", "top5_hits",
-    "top2 hits", "top3 hits", "top4 hits", "top5 hits",
-    "primary_hits", "primary hits", "miss_count", "miss count",
-    "max_miss_depth", "max miss depth",
-    "change_status", "change status", "status", "appeal_status",
-    "max_rank", "max rank",
-}
+ROUND1_SKIP_PREF_HEADERS = (
+    IGNORED_HEADERS
+    | ROUND1_SEAT_HEADERS
+    | GENERIC_EXTERNAL_HEADERS
+    | MATH_MODULE_HEADERS
+    | MATH_CHOICE_HEADERS
+    | MATH_1ST_HEADERS
+    | MATH_BACKUP_HEADERS
+    | MATH_STATUS_HEADERS
+    | MATH_ORDER_COL_HEADERS
+    | {
+        "assigned_ranks", "assigned ranks", "rank_sum", "rank sum",
+        "top2_hits", "top3_hits", "top4_hits", "top5_hits",
+        "top2 hits", "top3 hits", "top4 hits", "top5 hits",
+        "primary_hits", "primary hits", "miss_count", "miss count",
+        "max_miss_depth", "max miss depth",
+        "change_status", "change status", "status", "appeal_status",
+        "max_rank", "max rank",
+    }
+)
 
 
 def format_appeal_subject_display(val: str | None) -> str:
@@ -3969,6 +4544,98 @@ def _recompute_baseline_cutoffs(baseline: dict[str, Any]) -> None:
         }
     baseline["subject_cutoffs"] = cutoffs
 
+    # Update Math Extended Part (M1/M2) baseline enrollment, student ranks, and cut-offs
+    m1_cap = normalize_math_module_cap(baseline.get("m1_cap"), default=DEFAULT_MATH_MODULE_CAP)
+    m2_cap = normalize_math_module_cap(baseline.get("m2_cap"), default=DEFAULT_MATH_MODULE_CAP)
+    baseline["m1_cap"] = m1_cap
+    baseline["m2_cap"] = m2_cap
+
+    has_math_ord = bool(
+        merit_active
+        and order
+        and (
+            order.get("has_math_order")
+            or order.get("math_order_ranks")
+            or any(
+                any(k in (order_ranks.get(st["id_str"], {}) if order_ranks else {}) for k in (MATH_ORDER_KEY, "M1", "M2"))
+                for st in baseline["students"]
+            )
+        )
+    )
+    math_ranks_top = (order.get("math_order_ranks") or {}) if (merit_active and order) else {}
+    math_raw_top = (order.get("math_order_raw") or {}) if (merit_active and order) else {}
+
+    m1_enr = m2_enr = 0
+    m1_admitted: list[tuple[int, Any]] = []
+    m2_admitted: list[tuple[int, Any]] = []
+    any_math_choice_or_mod = False
+    for st in baseline["students"]:
+        sid = st["id_str"]
+        assigned_mm = normalize_assigned_math_module(
+            st.get("assigned_math_module") if "assigned_math_module" in st else st.get("math_module")
+        )
+        choice_mm = normalize_math_module_choice(
+            st.get("math_module_choice") if "math_module_choice" in st else st.get("math_module")
+        )
+        if assigned_mm or choice_mm:
+            any_math_choice_or_mod = True
+        st["assigned_math_module"] = assigned_mm
+        st["math_module"] = assigned_mm
+        if "math_module_choice" not in st:
+            st["math_module_choice"] = choice_mm
+
+        if has_math_ord:
+            st_r = order_ranks.get(sid, {}) if order_ranks else {}
+            st_w = order_raw.get(sid, {}) if order_raw else {}
+            mr_key = assigned_mm if (assigned_mm in st_r) else (MATH_ORDER_KEY if MATH_ORDER_KEY in st_r else ("M1" if "M1" in st_r else ("M2" if "M2" in st_r else None)))
+            mr_val = st_r.get(mr_key) if mr_key else math_ranks_top.get(sid)
+            mw_val = st_w.get(mr_key) if mr_key else math_raw_top.get(sid)
+            st["math_order_rank"] = int(mr_val) if mr_val is not None else None
+            st["math_raw_score"] = mw_val
+        mr_cur = st.get("math_order_rank")
+        mw_cur = st.get("math_raw_score")
+        if assigned_mm == "M1":
+            m1_enr += 1
+            if mr_cur is not None:
+                m1_admitted.append((int(mr_cur), mw_cur))
+        elif assigned_mm == "M2":
+            m2_enr += 1
+            if mr_cur is not None:
+                m2_admitted.append((int(mr_cur), mw_cur))
+
+    prev_ms = dict(baseline.get("math_summary") or {})
+    m1_cut_r, m1_cut_raw = (max(m1_admitted, key=lambda x: x[0]) if m1_admitted else (prev_ms.get("m1_cutoff_rank"), prev_ms.get("m1_cutoff_raw")))
+    m2_cut_r, m2_cut_raw = (max(m2_admitted, key=lambda x: x[0]) if m2_admitted else (prev_ms.get("m2_cutoff_rank"), prev_ms.get("m2_cutoff_raw")))
+    if has_math_ord:
+        if not m1_admitted:
+            m1_cut_r, m1_cut_raw = None, None
+        if not m2_admitted:
+            m2_cut_r, m2_cut_raw = None, None
+    demand_m = summarize_math_demand(baseline["students"], m1_cap=m1_cap, m2_cap=m2_cap)
+    any_math_ord_val = has_math_ord or any(st.get("math_order_rank") is not None for st in baseline["students"])
+    baseline["math_summary"] = {
+        **prev_ms,
+        "m1_cap": m1_cap,
+        "m2_cap": m2_cap,
+        "m1_enrolled": m1_enr,
+        "m2_enrolled": m2_enr,
+        "m1_vacancies": max(0, m1_cap - m1_enr),
+        "m2_vacancies": max(0, m2_cap - m2_enr),
+        "m1_1st_demand": demand_m["m1_1st"],
+        "m2_1st_demand": demand_m["m2_1st"],
+        "m1_backup_demand": demand_m["m1_backup"],
+        "m2_backup_demand": demand_m["m2_backup"],
+        "total_applicants": demand_m["total_applicants"],
+        "m1_cutoff_rank": m1_cut_r,
+        "m1_cutoff_raw": m1_cut_raw,
+        "m2_cutoff_rank": m2_cut_r,
+        "m2_cutoff_raw": m2_cut_raw,
+        "has_math_order": any_math_ord_val,
+        "math_value_type": baseline.get("merit_value_type") if has_math_ord else prev_ms.get("math_value_type"),
+        "priority_source": "Math result" if any_math_ord_val else "Preferences only",
+        "has_math_data": any_math_choice_or_mod or m1_enr > 0 or m2_enr > 0,
+    }
+
 
 def baseline_from_stage1_scenario(
     scenario: dict[str, Any],
@@ -4033,7 +4700,12 @@ def baseline_from_stage1_scenario(
     if isinstance(cohort_data, dict):
         for cst in cohort_data.get("students") or []:
             csid = str(cst.get("id_str") or _clean_id(cst.get("id")))
-            cmm = _clean_str(cst.get("math_module") if "math_module" in cst else cst.get("mathModule"))[:120]
+            raw_cmm = (
+                cst.get("math_module_choice")
+                if cst.get("math_module_choice") not in (None, "")
+                else (cst.get("math_module") if "math_module" in cst else cst.get("mathModule"))
+            )
+            cmm = normalize_math_module_choice(raw_cmm)
             if csid and cmm:
                 cohort_math_by_id[csid] = cmm
 
@@ -4079,9 +4751,21 @@ def baseline_from_stage1_scenario(
 
         is_f4 = _student_is_f4_priority(st)
         sid_str = str(st.get("id_str") or _clean_id(st["id"]))
-        math_mod = _clean_str(
-            st.get("math_module") if st.get("math_module") not in (None, "") else cohort_math_by_id.get(sid_str, "")
-        )[:120]
+        has_explicit_assigned = "assigned_math_module" in st
+        raw_assigned_mm = st.get("assigned_math_module") if has_explicit_assigned else st.get("math_module")
+        assigned_mm = normalize_assigned_math_module(raw_assigned_mm)
+        raw_choice_mm = (
+            st.get("math_module_choice")
+            if st.get("math_module_choice") not in (None, "")
+            else (
+                cohort_math_by_id.get(sid_str, "")
+                or (st.get("math_module") if not has_explicit_assigned else "")
+                or assigned_mm
+            )
+        )
+        choice_mm = normalize_math_module_choice(raw_choice_mm)
+        if not has_explicit_assigned and not assigned_mm and choice_mm in ("M1", "M2"):
+            assigned_mm = choice_mm
         students_out.append(
             {
                 "class": cls_val,
@@ -4094,7 +4778,12 @@ def baseline_from_stage1_scenario(
                 "external_3rd": ext_3rd,
                 "external_4th": ext_4th,
                 "external_elective": str(st.get("external_elective") or ""),
-                "math_module": math_mod,
+                "math_module": assigned_mm,
+                "assigned_math_module": assigned_mm,
+                "math_module_choice": choice_mm,
+                "math_choice_hit": str(st.get("math_choice_hit") or ""),
+                "math_order_rank": st.get("math_order_rank"),
+                "math_raw_score": st.get("math_raw_score"),
                 "priority_tier": 1 if is_f4 else 2,
                 "is_f4_repeater": is_f4,
                 "priority_rank": st.get("priority_rank"),
@@ -4111,6 +4800,16 @@ def baseline_from_stage1_scenario(
     merit_active = bool(active_order) or bool(scenario.get("merit_active"))
     excluded_students = list(scenario.get("excluded_students") or [])
     f4_cnt = sum(1 for st in students_out if st["is_f4_repeater"])
+
+    sc_ms = scenario.get("math_summary") or {}
+    m1_cap_val = normalize_math_module_cap(
+        scenario.get("m1_cap") if scenario.get("m1_cap") is not None else sc_ms.get("m1_cap"),
+        default=DEFAULT_MATH_MODULE_CAP,
+    )
+    m2_cap_val = normalize_math_module_cap(
+        scenario.get("m2_cap") if scenario.get("m2_cap") is not None else sc_ms.get("m2_cap"),
+        default=DEFAULT_MATH_MODULE_CAP,
+    )
 
     baseline: dict[str, Any] = {
         "source": "stage1_live",
@@ -4133,14 +4832,16 @@ def baseline_from_stage1_scenario(
         "block_classes": block_classes,
         "subject_caps": subject_caps,
         "subject_cutoffs": subject_cutoffs,
+        "m1_cap": m1_cap_val,
+        "m2_cap": m2_cap_val,
+        "math_summary": dict(sc_ms) if sc_ms else {},
         "students": students_out,
         "merit_active": merit_active,
         "merit_value_type": (active_order.get("value_type") if active_order else scenario.get("merit_value_type")),
         "order": active_order,
         "warnings": [],
     }
-    if active_order:
-        _recompute_baseline_cutoffs(baseline)
+    _recompute_baseline_cutoffs(baseline)
     return baseline
 
 
@@ -4268,6 +4969,78 @@ def _extract_block_caps_from_rosters(
     return found
 
 
+def _extract_math_caps_from_summary(
+    grid: list[list[Any]],
+) -> dict[str, dict[str, Any]]:
+    """Scan a Summary / Appeal_Summary worksheet for the Extended Mathematics (M1 / M2) table."""
+    found: dict[str, dict[str, Any]] = {}
+    for r_idx, row in enumerate(grid):
+        norms = [_norm_header(c) for c in row]
+        col_mod = next((i for i, h in enumerate(norms) if h in {"module", "math module", "math_module"}), None)
+        col_cap = next((i for i, h in enumerate(norms) if h in {"cap", "max", "capacity", "max_size", "max size"}), None)
+        col_cut = next((i for i, h in enumerate(norms) if "final_cut" in h or "final cut" in h), None)
+        if col_cut is None:
+            col_cut = next((i for i, h in enumerate(norms) if "cut-off" in h or "cutoff" in h), None)
+        if col_mod is None or col_cap is None:
+            continue
+        for data_row in grid[r_idx + 1 :]:
+            if not data_row or all(c is None or _clean_str(c) == "" for c in data_row):
+                break
+            m_raw = _clean_str(data_row[col_mod]).upper() if col_mod < len(data_row) else ""
+            if m_raw not in ("M1", "M2"):
+                if found:
+                    break
+                continue
+            raw_cap = data_row[col_cap] if col_cap < len(data_row) else None
+            try:
+                cap_v = normalize_math_module_cap(raw_cap, default=DEFAULT_MATH_MODULE_CAP)
+            except ValueError:
+                continue
+            cr, craw = (
+                _parse_order_cell(data_row[col_cut])
+                if (col_cut is not None and col_cut < len(data_row))
+                else (None, None)
+            )
+            found[m_raw] = {"cap": cap_v, "cutoff_rank": cr, "cutoff_raw": craw}
+        if found:
+            break
+    return found
+
+
+def _extract_math_caps_from_rosters(
+    roster_grids: list[tuple[str, list[list[Any]]]],
+) -> dict[str, dict[str, Any]]:
+    """Fallback scan of roster sheets for M1 / M2 caps (Block = 'Ext Math')."""
+    found: dict[str, dict[str, Any]] = {}
+    for _, grid in roster_grids:
+        header_idx = -1
+        for r_idx, row in enumerate(grid[:10]):
+            norms = [_norm_header(c) for c in row]
+            if "block" in norms and "subject" in norms:
+                header_idx = r_idx
+                break
+        if header_idx < 0:
+            continue
+        norms = [_norm_header(c) for c in grid[header_idx]]
+        col_blk = norms.index("block")
+        col_subj = norms.index("subject")
+        col_cap = next((i for i, h in enumerate(norms) if h in {"cap", "max", "capacity", "max_size"}), None)
+        if col_cap is None:
+            continue
+        for row in grid[header_idx + 1 :]:
+            if not row or col_blk >= len(row) or col_subj >= len(row):
+                continue
+            b_low = _clean_str(row[col_blk]).lower()
+            s_up = _clean_str(row[col_subj]).upper()
+            if s_up in ("M1", "M2") and b_low in {"ext math", "math", "extended math", "m1/m2"}:
+                try:
+                    cap_v = normalize_math_module_cap(row[col_cap], default=DEFAULT_MATH_MODULE_CAP)
+                    found.setdefault(s_up, {"cap": cap_v, "cutoff_rank": None, "cutoff_raw": None})
+                except ValueError:
+                    pass
+    return found
+
+
 def _detect_round1_columns(
     grid: list[list[Any]],
 ) -> tuple[
@@ -4300,6 +5073,19 @@ def _detect_round1_columns(
         if not h_str:
             continue
         hn = _norm_header(h_str)
+
+        if hn in MATH_ORDER_COL_HEADERS and "math_order" not in id_cols:
+            id_cols["math_order"] = c_idx
+            used_cols.add(c_idx)
+            continue
+        if hn in MATH_CHOICE_HEADERS and "math_choice" not in id_cols:
+            id_cols["math_choice"] = c_idx
+            used_cols.add(c_idx)
+            continue
+        if hn in MATH_STATUS_HEADERS and "math_status" not in id_cols:
+            id_cols["math_status"] = c_idx
+            used_cols.add(c_idx)
+            continue
 
         m_subj = BLOCK_SUBJ_HDR_RE.match(h_str)
         if m_subj:
@@ -4519,11 +5305,45 @@ def parse_round1_result(
 
             ext_raw = row[id_cols["external"]] if "external" in id_cols and id_cols["external"] < len(row) else ""
             ext_3rd, ext_4th = _parse_external_elective_summary_cell(ext_raw)
-            math_module_val = (
-                _clean_str(row[id_cols["math_module"]])[:120]
+            raw_math_mod = (
+                row[id_cols["math_module"]]
                 if "math_module" in id_cols and id_cols["math_module"] < len(row)
                 else ""
             )
+            raw_math_choice = (
+                row[id_cols["math_choice"]]
+                if "math_choice" in id_cols and id_cols["math_choice"] < len(row)
+                else None
+            )
+            raw_math_status = (
+                _clean_str(row[id_cols["math_status"]])
+                if "math_status" in id_cols and id_cols["math_status"] < len(row)
+                else ""
+            )
+            raw_math_ord = (
+                row[id_cols["math_order"]]
+                if "math_order" in id_cols and id_cols["math_order"] < len(row)
+                else None
+            )
+            math_ord_rank, math_ord_raw = _parse_order_cell(raw_math_ord)
+            assigned_math_val = normalize_assigned_math_module(raw_math_mod)
+            if raw_math_choice is not None:
+                math_choice_val = normalize_math_module_choice(raw_math_choice)
+            else:
+                math_choice_val = normalize_math_module_choice(raw_math_mod)
+            math_hit_low = raw_math_status.strip().lower()
+            if math_hit_low in ("1st", "2nd", "unsuccessful"):
+                math_hit_val = math_hit_low
+            elif math_choice_val:
+                prefs_tmp = parse_math_module_prefs(math_choice_val)
+                if assigned_math_val and assigned_math_val in prefs_tmp:
+                    math_hit_val = "1st" if prefs_tmp.index(assigned_math_val) == 0 else "2nd"
+                elif not assigned_math_val:
+                    math_hit_val = "unsuccessful"
+                else:
+                    math_hit_val = ""
+            else:
+                math_hit_val = ""
 
             r1_asgns: list[dict[str, Any]] = []
             for bn, sc_idx, rk_idx, ord_idx in block_specs:
@@ -4615,7 +5435,12 @@ def parse_round1_result(
                     "external_3rd": ext_3rd,
                     "external_4th": ext_4th,
                     "external_elective": ext_label,
-                    "math_module": math_module_val,
+                    "math_module": assigned_math_val,
+                    "assigned_math_module": assigned_math_val,
+                    "math_module_choice": math_choice_val,
+                    "math_choice_hit": math_hit_val,
+                    "math_order_rank": math_ord_rank,
+                    "math_raw_score": math_ord_raw,
                     "priority_tier": 1 if is_f4 else 2,
                     "is_f4_repeater": is_f4,
                     "priority_rank": priority_rank_val,
@@ -4629,12 +5454,17 @@ def parse_round1_result(
 
     # Extract class caps from Summary and/or Rosters sheets
     meta_caps: dict[tuple[str, str], dict[str, Any]] = {}
+    meta_math_caps: dict[str, dict[str, Any]] = {}
     if summary_grid is not None:
         meta_caps.update(_extract_block_caps_from_summary(summary_grid, block_names))
+        meta_math_caps.update(_extract_math_caps_from_summary(summary_grid))
     if roster_grids:
         roster_caps = _extract_block_caps_from_rosters(roster_grids, block_names)
         for k, v in roster_caps.items():
             meta_caps.setdefault(k, v)
+        roster_math_caps = _extract_math_caps_from_rosters(roster_grids)
+        for k, v in roster_math_caps.items():
+            meta_math_caps.setdefault(k, v)
 
     # Canonicalize subject list (prefer preference-column order if present, keeping all offered subjects)
     offered_lower_set = {s_l for _, s_l in observed_blk_subj_counts} | {s_l for _, s_l in meta_caps}
@@ -4776,6 +5606,25 @@ def parse_round1_result(
     extra_cnt = sum(1 for st in students_out if st["external_4th"])
     f4_cnt = sum(1 for st in students_out if st.get("is_f4_repeater"))
 
+    m1_cap_parsed = (
+        int(meta_math_caps["M1"]["cap"])
+        if "M1" in meta_math_caps
+        else DEFAULT_MATH_MODULE_CAP
+    )
+    m2_cap_parsed = (
+        int(meta_math_caps["M2"]["cap"])
+        if "M2" in meta_math_caps
+        else DEFAULT_MATH_MODULE_CAP
+    )
+    init_math_summary: dict[str, Any] = {
+        "m1_cap": m1_cap_parsed,
+        "m2_cap": m2_cap_parsed,
+        "m1_cutoff_rank": meta_math_caps.get("M1", {}).get("cutoff_rank"),
+        "m1_cutoff_raw": meta_math_caps.get("M1", {}).get("cutoff_raw"),
+        "m2_cutoff_rank": meta_math_caps.get("M2", {}).get("cutoff_rank"),
+        "m2_cutoff_raw": meta_math_caps.get("M2", {}).get("cutoff_raw"),
+    }
+
     baseline: dict[str, Any] = {
         "source": "file_upload",
         "filename": filename,
@@ -4797,6 +5646,9 @@ def parse_round1_result(
         "block_classes": block_classes,
         "subject_caps": subject_caps,
         "subject_cutoffs": {},
+        "m1_cap": m1_cap_parsed,
+        "m2_cap": m2_cap_parsed,
+        "math_summary": init_math_summary,
         "students": students_out,
         "merit_active": any_merit_col,
         "merit_value_type": None,
@@ -4835,6 +5687,34 @@ def parse_round1_result(
                 "cutoff_raw": wr[1] if wr else None,
                 "value_type": None,
             }
+        # Refresh math_summary enrollment & cutoffs even when order file not yet attached
+        m1_enr_p = sum(1 for st in students_out if st.get("assigned_math_module") == "M1")
+        m2_enr_p = sum(1 for st in students_out if st.get("assigned_math_module") == "M2")
+        m1_adm_p = [(int(st["math_order_rank"]), st.get("math_raw_score")) for st in students_out if st.get("assigned_math_module") == "M1" and st.get("math_order_rank") is not None]
+        m2_adm_p = [(int(st["math_order_rank"]), st.get("math_raw_score")) for st in students_out if st.get("assigned_math_module") == "M2" and st.get("math_order_rank") is not None]
+        dm_p = summarize_math_demand(students_out, m1_cap=m1_cap_parsed, m2_cap=m2_cap_parsed)
+        any_m_ord_p = any(st.get("math_order_rank") is not None for st in students_out) or init_math_summary.get("m1_cutoff_rank") is not None or init_math_summary.get("m2_cutoff_rank") is not None
+        baseline["math_summary"] = {
+            "m1_cap": m1_cap_parsed,
+            "m2_cap": m2_cap_parsed,
+            "m1_enrolled": m1_enr_p,
+            "m2_enrolled": m2_enr_p,
+            "m1_vacancies": max(0, m1_cap_parsed - m1_enr_p),
+            "m2_vacancies": max(0, m2_cap_parsed - m2_enr_p),
+            "m1_1st_demand": dm_p["m1_1st"],
+            "m2_1st_demand": dm_p["m2_1st"],
+            "m1_backup_demand": dm_p["m1_backup"],
+            "m2_backup_demand": dm_p["m2_backup"],
+            "total_applicants": dm_p["total_applicants"],
+            "m1_cutoff_rank": max(m1_adm_p, key=lambda x: x[0])[0] if m1_adm_p else init_math_summary.get("m1_cutoff_rank"),
+            "m1_cutoff_raw": max(m1_adm_p, key=lambda x: x[0])[1] if m1_adm_p else init_math_summary.get("m1_cutoff_raw"),
+            "m2_cutoff_rank": max(m2_adm_p, key=lambda x: x[0])[0] if m2_adm_p else init_math_summary.get("m2_cutoff_rank"),
+            "m2_cutoff_raw": max(m2_adm_p, key=lambda x: x[0])[1] if m2_adm_p else init_math_summary.get("m2_cutoff_raw"),
+            "has_math_order": any_m_ord_p,
+            "math_value_type": None,
+            "priority_source": "Math result" if any_m_ord_p else "Preferences only",
+            "has_math_data": dm_p["total_applicants"] > 0 or m1_enr_p > 0 or m2_enr_p > 0,
+        }
     else:
         _recompute_baseline_cutoffs(baseline)
 
@@ -4886,9 +5766,13 @@ def attach_choices_to_baseline(baseline: dict[str, Any], choices_data: dict[str,
             shift = sum(1 for u in unoffered_c_indices if orig_ranks[u] < rv)
             shifted.append(max(1, min(m_off, rv - shift)))
         st["ranks"] = shifted
-        c_math = _clean_str(c_students[c_i].get("math_module"))[:120]
-        if c_math and not _clean_str(st.get("math_module")):
-            st["math_module"] = c_math
+        c_math = normalize_math_module_choice(
+            c_students[c_i].get("math_module_choice")
+            if c_students[c_i].get("math_module_choice") not in (None, "")
+            else c_students[c_i].get("math_module")
+        )
+        if c_math and not _clean_str(st.get("math_module_choice")):
+            st["math_module_choice"] = c_math
         for a in st["round1_assignments"]:
             if not a["is_external"]:
                 s_pos = b_subjects.index(a["subject"]) if a["subject"] in b_subjects else -1
@@ -4927,6 +5811,13 @@ APPEAL_BACKUP_HEADERS = {"backup_add", "backup add", "backup", "alt_add", "alt a
 APPEAL_DROP2_HEADERS = {"drop 2", "drop_2", "drop2", "drop_subject_2", "drop subject 2", "second_drop", "second drop"}
 APPEAL_ADD2_HEADERS = {"add 2", "add_2", "add2", "add_subject_2", "add subject 2", "second_add", "second add"}
 APPEAL_OVERRIDE_HEADERS = {"override", "action", "decision", "force", "priority_override", "priority override", "rule"}
+APPEAL_MATH_HEADERS = {
+    "math_appeal", "math appeal", "math-appeal", "mathappeal",
+    "math_change", "math change", "math module appeal", "math_module_appeal",
+    "mathematics module appeal", "m1/m2 appeal", "m1/m2_appeal", "m1/m2 change",
+    "math_request", "math request",
+}
+APPEAL_MATH_OVERRIDE_HEADERS = {"math_override", "math override"}
 APPEAL_NOTE_HEADERS = {"reason", "note", "notes", "remarks", "remark", "comment", "comments"}
 
 
@@ -4995,6 +5886,7 @@ def validate_appeals(
     warnings: list[dict[str, Any]] = []
     valid_appeals: list[dict[str, Any]] = []
     seen_pairs_by_student: dict[str, set[tuple[str, str]]] = {}
+    seen_math_by_student: set[str] = set()
 
     for idx, item in enumerate(raw_appeals, start=1):
         row_num = int(item.get("row") or idx)
@@ -5053,23 +5945,46 @@ def validate_appeals(
         r1_set = set(r1_in_school)
         free_slots = n_blocks - len(r1_in_school)
 
+        r1_math = normalize_assigned_math_module(
+            st.get("assigned_math_module") if "assigned_math_module" in st else st.get("math_module")
+        )
+        raw_math_ap = (
+            item.get("math_appeal")
+            if item.get("math_appeal") not in (None, "")
+            else item.get("mathAppeal")
+        )
+        math_appeal, err_math = normalize_math_appeal(raw_math_ap, current_module=r1_math)
+
         drop1, err_d1 = _normalize_subject_token(item.get("drop_subject"), offered_subjects, "drop")
         add1, err_a1 = _normalize_subject_token(item.get("add_subject"), offered_subjects, "add")
         backup1, err_b1 = _normalize_subject_token(item.get("backup_add"), offered_subjects, "backup")
         drop2, err_d2 = _normalize_subject_token(item.get("drop_subject_2"), offered_subjects, "drop")
         add2, err_a2 = _normalize_subject_token(item.get("add_subject_2"), offered_subjects, "add")
         override, warn_ov = _normalize_override(item.get("override"))
+        raw_math_ov = item.get("math_override") if "math_override" in item else item.get("mathOverride")
+        if raw_math_ov not in (None, ""):
+            math_override, warn_mov = _normalize_override(raw_math_ov)
+        else:
+            math_override, warn_mov = override, None
         note = _clean_str(item.get("note"))
 
+        has_any_elec_input = bool(
+            drop1 or add1 or err_d1 or err_a1 or backup1 or err_b1 or drop2 or add2 or err_d2 or err_a2
+        )
+        has_math_input = bool(math_appeal)
+
         row_errs: list[str] = []
+        if err_math:
+            row_errs.append(f"Math module: {err_math}")
         if err_d1:
             row_errs.append(f"Drop: {err_d1}")
         if err_a1:
             row_errs.append(f"Add: {err_a1}")
-        if not drop1 and not err_d1:
-            row_errs.append("Missing Drop subject.")
-        if not add1 and not err_a1:
-            row_errs.append("Missing Add subject.")
+        if has_any_elec_input or (not has_math_input and not err_math):
+            if not drop1 and not err_d1:
+                row_errs.append("Missing Drop subject.")
+            if not add1 and not err_a1:
+                row_errs.append("Missing Add subject.")
 
         def _check_pair(d_val: str | None, a_val: str | None, tag: str) -> list[str]:
             errs: list[str] = []
@@ -5103,7 +6018,10 @@ def validate_appeals(
             warnings.append({"row": row_num, "student": stu_label, "message": f"Ignored invalid Backup Add: {err_b1}"})
             backup1 = None
         elif backup1:
-            if backup1 == add1 or backup1 == drop1:
+            if not drop1 or not add1:
+                warnings.append({"row": row_num, "student": stu_label, "message": "Ignored Backup Add without primary Drop/Add pair."})
+                backup1 = None
+            elif backup1 == add1 or backup1 == drop1:
                 warnings.append(
                     {
                         "row": row_num,
@@ -5127,19 +6045,22 @@ def validate_appeals(
             if err_a2:
                 row_errs.append(f"Add 2: {err_a2}")
             if drop2 and add2:
-                row_errs.extend(_check_pair(drop2, add2, "Pair 2: "))
-                if drop2 == drop1 and not (drop1 == DROP_NONE and free_slots >= 2):
-                    row_errs.append(f"Pair 2 cannot drop the same subject '{format_appeal_subject_display(drop2)}' as Pair 1.")
-                if add2 == add1 and add1 != ADD_EXTERNAL_3RD:
-                    row_errs.append(f"Pair 2 cannot add the same subject '{format_appeal_subject_display(add2)}' as Pair 1.")
-                # Ensure resulting in-school load stays in 1..n_blocks
-                delta1 = (0 if add1 == ADD_EXTERNAL_3RD else 1) - (0 if drop1 == DROP_NONE else 1)
-                delta2 = (0 if add2 == ADD_EXTERNAL_3RD else 1) - (0 if drop2 == DROP_NONE else 1)
-                new_load = len(r1_in_school) + delta1 + delta2
-                if not (1 <= new_load <= n_blocks):
-                    row_errs.append(
-                        f"Combined Pair 1 + Pair 2 would leave {new_load} in-school subjects (must be 1..{n_blocks})."
-                    )
+                if not drop1 or not add1:
+                    row_errs.append("Second pair requires a primary Drop and Add pair.")
+                else:
+                    row_errs.extend(_check_pair(drop2, add2, "Pair 2: "))
+                    if drop2 == drop1 and not (drop1 == DROP_NONE and free_slots >= 2):
+                        row_errs.append(f"Pair 2 cannot drop the same subject '{format_appeal_subject_display(drop2)}' as Pair 1.")
+                    if add2 == add1 and add1 != ADD_EXTERNAL_3RD:
+                        row_errs.append(f"Pair 2 cannot add the same subject '{format_appeal_subject_display(add2)}' as Pair 1.")
+                    # Ensure resulting in-school load stays in 1..n_blocks
+                    delta1 = (0 if add1 == ADD_EXTERNAL_3RD else 1) - (0 if drop1 == DROP_NONE else 1)
+                    delta2 = (0 if add2 == ADD_EXTERNAL_3RD else 1) - (0 if drop2 == DROP_NONE else 1)
+                    new_load = len(r1_in_school) + delta1 + delta2
+                    if not (1 <= new_load <= n_blocks):
+                        row_errs.append(
+                            f"Combined Pair 1 + Pair 2 would leave {new_load} in-school subjects (must be 1..{n_blocks})."
+                        )
 
         if row_errs:
             errors.append({"row": row_num, "student": stu_label, "message": " ".join(row_errs)})
@@ -5147,22 +6068,57 @@ def validate_appeals(
 
         if warn_ov:
             warnings.append({"row": row_num, "student": stu_label, "message": warn_ov})
+        if warn_mov:
+            warnings.append({"row": row_num, "student": stu_label, "message": f"Math override: {warn_mov}"})
 
-        # Deduplicate exact duplicate (student, drop1, add1)
-        stu_seen = seen_pairs_by_student.setdefault(st["id_str"], set())
-        pair_key = (str(drop1), str(add1))
-        if pair_key in stu_seen:
-            warnings.append(
-                {
-                    "row": row_num,
-                    "student": stu_label,
-                    "message": f"Duplicate appeal {format_appeal_subject_display(drop1)} -> {format_appeal_subject_display(add1)} skipped.",
-                }
-            )
-            continue
-        stu_seen.add(pair_key)
-        if drop2 and add2:
-            stu_seen.add((str(drop2), str(add2)))
+        # Deduplicate exact duplicate (student, drop1, add1) and duplicate math_appeal per student
+        eff_drop1 = str(drop1) if (drop1 and add1) else ""
+        eff_add1 = str(add1) if (drop1 and add1) else ""
+        if eff_drop1 and eff_add1:
+            stu_seen = seen_pairs_by_student.setdefault(st["id_str"], set())
+            pair_key = (eff_drop1, eff_add1)
+            if pair_key in stu_seen:
+                if not math_appeal or st["id_str"] in seen_math_by_student:
+                    warnings.append(
+                        {
+                            "row": row_num,
+                            "student": stu_label,
+                            "message": f"Duplicate appeal {format_appeal_subject_display(eff_drop1)} -> {format_appeal_subject_display(eff_add1)} skipped.",
+                        }
+                    )
+                    continue
+                # Keep only the non-duplicate math appeal portion
+                eff_drop1 = ""
+                eff_add1 = ""
+                backup1 = None
+                drop2 = None
+                add2 = None
+            else:
+                stu_seen.add(pair_key)
+                if drop2 and add2:
+                    stu_seen.add((str(drop2), str(add2)))
+
+        if math_appeal:
+            if st["id_str"] in seen_math_by_student:
+                if not (eff_drop1 and eff_add1):
+                    warnings.append(
+                        {
+                            "row": row_num,
+                            "student": stu_label,
+                            "message": f"Duplicate Math module appeal ({format_math_appeal_display(math_appeal, r1_math)}) skipped.",
+                        }
+                    )
+                    continue
+                warnings.append(
+                    {
+                        "row": row_num,
+                        "student": stu_label,
+                        "message": f"Duplicate Math module appeal ({format_math_appeal_display(math_appeal, r1_math)}) ignored on combined row.",
+                    }
+                )
+                math_appeal = ""
+            else:
+                seen_math_by_student.add(st["id_str"])
 
         appeal_id = _clean_str(item.get("appeal_id")) or f"AP-{len(valid_appeals) + 1:03d}"
         valid_appeals.append(
@@ -5173,12 +6129,16 @@ def validate_appeals(
                 "num": st["num"],
                 "name": st["name"],
                 "chi_name": st["chi_name"],
-                "drop_subject": str(drop1),
-                "add_subject": str(add1),
+                "drop_subject": eff_drop1,
+                "add_subject": eff_add1,
                 "backup_add": backup1,
                 "drop_subject_2": drop2,
                 "add_subject_2": add2,
+                "math_appeal": math_appeal,
+                "math_appeal_display": format_math_appeal_display(math_appeal, r1_math) if math_appeal else "",
+                "round1_math_module": r1_math,
                 "override": override,
+                "math_override": math_override,
                 "note": note,
             }
         )
@@ -5219,7 +6179,8 @@ def parse_appeals(
             norms = [_norm_header(c) for c in row]
             has_drop = any(h in APPEAL_DROP1_HEADERS for h in norms)
             has_add = any(h in APPEAL_ADD1_HEADERS for h in norms)
-            if has_drop and has_add:
+            has_math_ap = any(h in APPEAL_MATH_HEADERS for h in norms)
+            if (has_drop and has_add) or has_math_ap:
                 header_idx = r_idx
                 break
         if header_idx < 0:
@@ -5251,6 +6212,10 @@ def parse_appeals(
                 cols["drop2"] = c_idx
             elif hn in APPEAL_ADD2_HEADERS and "add2" not in cols:
                 cols["add2"] = c_idx
+            elif hn in APPEAL_MATH_HEADERS and "math_appeal" not in cols:
+                cols["math_appeal"] = c_idx
+            elif hn in APPEAL_MATH_OVERRIDE_HEADERS and "math_override" not in cols:
+                cols["math_override"] = c_idx
             elif hn in APPEAL_OVERRIDE_HEADERS and "override" not in cols:
                 cols["override"] = c_idx
             elif hn in APPEAL_NOTE_HEADERS and "note" not in cols:
@@ -5279,6 +6244,8 @@ def parse_appeals(
                     "backup_add": _cell("backup1"),
                     "drop_subject_2": _cell("drop2"),
                     "add_subject_2": _cell("add2"),
+                    "math_appeal": _cell("math_appeal"),
+                    "math_override": _cell("math_override"),
                     "override": _cell("override"),
                     "note": _cell("note"),
                 }
@@ -5287,7 +6254,7 @@ def parse_appeals(
     if not parsed_any_sheet:
         raise ValueError(
             "Could not detect appeal columns. Include headers such as ID (or Class, #), Drop, and Add "
-            "(plus optional Backup_Add, Drop 2, Add 2, Override, Note)."
+            "(or Math_Appeal, plus optional Backup_Add, Drop 2, Add 2, Override, Note)."
         )
 
     res = validate_appeals(raw_appeals, baseline)

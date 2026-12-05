@@ -197,6 +197,8 @@ def _run_stage2_appeals_cli(args: argparse.Namespace) -> int:
             block_swap_mode=block_swap_mode,
             appeal_priority_mode=args.appeal_priority,
             class_caps_override=caps_override or None,
+            m1_cap=args.m1_cap,
+            m2_cap=args.m2_cap,
         )
     except AppealConflictError as exc:
         print(f"Conflict error: {exc}", file=sys.stderr)
@@ -343,6 +345,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--blocks", default="X1,X2,X3", help="Comma-separated block names (2 to 5, default: X1,X2,X3)")
     parser.add_argument("--cap", type=int, default=32, help="Default max class size (default: 32)")
+    parser.add_argument("--m1-cap", type=int, default=None, help="Max capacity for Mathematics M1 (default: 36; 0 = closed)")
+    parser.add_argument("--m2-cap", type=int, default=None, help="Max capacity for Mathematics M2 (default: 36; 0 = closed)")
     parser.add_argument(
         "--classes",
         action="append",
@@ -481,6 +485,10 @@ def main(argv: list[str] | None = None) -> int:
         "excluded_reasons": excluded_reasons,
         "f4_repeaters": f4_repeaters,
     }
+    if args.m1_cap is not None:
+        config["m1_cap"] = args.m1_cap
+    if args.m2_cap is not None:
+        config["m2_cap"] = args.m2_cap
     if parsed_rank_weights is not None:
         config["rank_weights"] = parsed_rank_weights
     try:

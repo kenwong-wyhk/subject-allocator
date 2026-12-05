@@ -170,6 +170,7 @@
                 </div>
                 <span id="choicesPreviewFilterCount" class="filter-bar__count" aria-live="polite"></span>
               </div>
+              <div id="choicesPreviewMathMeta" class="file-meta" aria-live="polite" hidden></div>
               <div class="table-wrap choices-preview-wrap">
                 <table class="data-table">
                   <thead>
@@ -181,6 +182,7 @@
                       <th scope="col">Primary</th>
                       <th scope="col">Backups</th>
                       <th scope="col">External</th>
+                      <th scope="col">Math</th>
                     </tr>
                   </thead>
                   <tbody id="choicesPreviewBody"></tbody>
@@ -214,6 +216,16 @@
                     <input id="defaultCapInput" class="input input--num" type="number" min="1" max="200" value="32" inputmode="numeric">
                     <button id="btnApplyDefaultCap" type="button" class="btn">Apply all</button>
                   </div>
+                </div>
+
+                <div class="field">
+                  <label class="field__label" for="m1CapInput" title="Max capacity for Mathematics M1 outside X1–X3 blocks (0 closes module)">M1 cap</label>
+                  <input id="m1CapInput" class="input input--num" type="number" min="0" max="500" value="36" inputmode="numeric">
+                </div>
+
+                <div class="field">
+                  <label class="field__label" for="m2CapInput" title="Max capacity for Mathematics M2 outside X1–X3 blocks (0 closes module)">M2 cap</label>
+                  <input id="m2CapInput" class="input input--num" type="number" min="0" max="500" value="36" inputmode="numeric">
                 </div>
               </div>
 
@@ -380,6 +392,16 @@
                         <label class="field__label" for="f4Ext4Input" title="Keeps all in-school blocks">External 4th</label>
                         <input id="f4Ext4Input" class="input" type="text" placeholder="e.g. PE">
                       </div>
+                      <div class="field">
+                        <label class="field__label" for="f4MathModuleSelect">Math module</label>
+                        <select id="f4MathModuleSelect" class="select">
+                          <option value="">None (Core Math)</option>
+                          <option value="M1">M1 only</option>
+                          <option value="M2">M2 only</option>
+                          <option value="M1>M2">1st: M1, backup: M2</option>
+                          <option value="M2>M1">1st: M2, backup: M1</option>
+                        </select>
+                      </div>
                     </div>
 
                     <div class="field">
@@ -420,6 +442,7 @@
                           <th scope="col">Student</th>
                           <th scope="col">Top choices</th>
                           <th scope="col">External</th>
+                          <th scope="col">Math</th>
                           <th scope="col">Actions</th>
                         </tr>
                       </thead>
@@ -529,6 +552,29 @@
           <div class="sub-panel">
             <h3>Block timetable</h3>
             <div id="blocksGrid" class="blocks-grid"></div>
+          </div>
+
+          <div id="mathSummaryPanel" class="sub-panel" hidden>
+            <div class="s2-builder-head">
+              <h3>Extended mathematics (M1 / M2)</h3>
+              <div id="mathSummaryMeta" class="file-meta"></div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Module</th>
+                    <th scope="col" class="num">Enrolled</th>
+                    <th scope="col" class="num">Cap</th>
+                    <th scope="col" class="num">1st demand</th>
+                    <th scope="col" class="num">Backup</th>
+                    <th scope="col">Status</th>
+                    <th scope="col" class="num">Math cut-off</th>
+                  </tr>
+                </thead>
+                <tbody id="mathSummaryBody"></tbody>
+              </table>
+            </div>
           </div>
 
           <div class="sub-panel">
@@ -799,6 +845,17 @@
                 </div>
               </div>
 
+              <div class="inline-controls">
+                <div class="field">
+                  <label class="field__label" for="s2M1CapInput" title="Max capacity for Mathematics M1 (0 closes module)">M1 cap</label>
+                  <input id="s2M1CapInput" class="input input--num" type="number" min="0" max="500" value="36" inputmode="numeric">
+                </div>
+                <div class="field">
+                  <label class="field__label" for="s2M2CapInput" title="Max capacity for Mathematics M2 (0 closes module)">M2 cap</label>
+                  <input id="s2M2CapInput" class="input input--num" type="number" min="0" max="500" value="36" inputmode="numeric">
+                </div>
+              </div>
+
               <details id="s2CapsDisclosure" class="disclosure" hidden>
                 <summary>Edit class caps</summary>
                 <div class="disclosure__body">
@@ -858,6 +915,12 @@
                   <select id="s2BackupSelect" class="select"></select>
                 </div>
                 <div class="field">
+                  <label class="field__label" for="s2MathAppealSelect">Math module</label>
+                  <select id="s2MathAppealSelect" class="select">
+                    <option value="">No change</option>
+                  </select>
+                </div>
+                <div class="field">
                   <label class="field__label" for="s2OverrideSelect">Override</label>
                   <select id="s2OverrideSelect" class="select">
                     <option value="auto">Auto</option>
@@ -912,7 +975,7 @@
                 </label>
 
                 <label class="field__label" for="s2AppealsPasteInput">Or paste CSV / TSV</label>
-                <textarea id="s2AppealsPasteInput" class="textarea" placeholder="ID,Drop,Add,Backup_Add,Override,Note&#10;260001,Hist,Econ,BAFS,Auto,Career plan"></textarea>
+                <textarea id="s2AppealsPasteInput" class="textarea" placeholder="ID,Drop,Add,Backup_Add,Math_Appeal,Override,Note&#10;260001,Hist,Econ,BAFS,Add M2,Auto,Career plan"></textarea>
                 <div class="inline-controls">
                   <button id="btnS2ImportPaste" type="button" class="btn btn--sm">Import</button>
                   <label class="check-option">
@@ -1080,6 +1143,31 @@
             <div id="s2BlocksGrid" class="blocks-grid"></div>
           </div>
 
+          <div id="s2MathSummaryPanel" class="sub-panel" hidden>
+            <div class="s2-builder-head">
+              <h3>Extended mathematics (M1 / M2)</h3>
+              <div id="s2MathSummaryMeta" class="file-meta"></div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Module</th>
+                    <th scope="col" class="num">Round 1</th>
+                    <th scope="col" class="num">Final</th>
+                    <th scope="col" class="num">Delta</th>
+                    <th scope="col" class="num">Cap</th>
+                    <th scope="col" class="num">Open</th>
+                    <th scope="col" class="num">Fill</th>
+                    <th scope="col" class="num">R1 cut-off</th>
+                    <th scope="col" class="num">Final cut-off</th>
+                  </tr>
+                </thead>
+                <tbody id="s2MathSummaryBody"></tbody>
+              </table>
+            </div>
+          </div>
+
           <div class="sub-panel">
             <h3>Enrollment delta</h3>
             <div class="table-wrap">
@@ -1119,6 +1207,7 @@
                   <option value="all">All students</option>
                   <option value="changed">Any change</option>
                   <option value="Appeal Changed">Subject changes</option>
+                  <option value="Math Module Changed">Math module changes</option>
                   <option value="Silent Block Re-slot">Block moves</option>
                   <option value="Unchanged">Unchanged</option>
                 </select>
@@ -1247,6 +1336,14 @@
             <input id="portalAskMathCheck" type="checkbox" checked>
             <span>Math module (M1/M2)</span>
           </label>
+          <div class="field">
+            <label class="field__label" for="portalM1CapInput">M1 cap</label>
+            <input id="portalM1CapInput" class="input input--num" type="number" min="0" max="500" value="36" inputmode="numeric">
+          </div>
+          <div class="field">
+            <label class="field__label" for="portalM2CapInput">M2 cap</label>
+            <input id="portalM2CapInput" class="input input--num" type="number" min="0" max="500" value="36" inputmode="numeric">
+          </div>
           <button id="btnPortalPushConfigOnly" type="button" class="btn">Update stage</button>
         </div>
 

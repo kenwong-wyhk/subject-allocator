@@ -1068,6 +1068,14 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             config["rank_weights"] = body["rank_weights"]
         if "custom_weights_shift_ext3" in body and "custom_weights_shift_ext3" not in config:
             config["custom_weights_shift_ext3"] = body["custom_weights_shift_ext3"]
+        if "m1_cap" in body and "m1_cap" not in config:
+            config["m1_cap"] = body["m1_cap"]
+        elif "m1Cap" in body and "m1_cap" not in config and "m1Cap" not in config:
+            config["m1_cap"] = body["m1Cap"]
+        if "m2_cap" in body and "m2_cap" not in config:
+            config["m2_cap"] = body["m2_cap"]
+        elif "m2Cap" in body and "m2_cap" not in config and "m2Cap" not in config:
+            config["m2_cap"] = body["m2Cap"]
 
         result = solve_scenarios(
             students=students,
@@ -1259,12 +1267,16 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         block_swap_mode = str(body.get("block_swap_mode") or "allow_block_swaps")
         appeal_priority_mode = str(body.get("appeal_priority_mode") or "max_appeals")
         class_caps_override = body.get("class_caps_override")
+        raw_m1_cap = body.get("m1_cap") if "m1_cap" in body else body.get("m1Cap")
+        raw_m2_cap = body.get("m2_cap") if "m2_cap" in body else body.get("m2Cap")
         result = solve_appeals(
             baseline=baseline,
             appeals=appeals,
             block_swap_mode=block_swap_mode,
             appeal_priority_mode=appeal_priority_mode,
             class_caps_override=class_caps_override,
+            m1_cap=raw_m1_cap,
+            m2_cap=raw_m2_cap,
         )
         run_id = _store_stage2_run(result)
         result["run_id"] = run_id
@@ -1589,7 +1601,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             push_roster(store, students, domain=DEFAULT_SCHOOL_DOMAIN)
             active = [s for s in students if not s.get("excluded")]
             n_submit = max(1, int(round(len(active) * count_ratio)))
-            math_cycle = ["Neither", "M1", "M2", "Prefer M1", "Prefer M2"]
+            math_cycle = ["", "M1", "M2", "M1>M2", "M2>M1"]
             for idx, st in enumerate(active[:n_submit]):
                 raw_ranks = [int(r) for r in st["ranks"]]
                 if len(raw_ranks) != len(offered):
@@ -1599,11 +1611,13 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                     raw_ranks = remapped
                 ext3 = st["external_3rd"][0] if st.get("external_3rd") else ""
                 ext4 = st["external_4th"][0] if st.get("external_4th") else ""
+                raw_st_math = str(st.get("math_module_choice") or st.get("math_module") or "").strip()
+                math_choice = raw_st_math if raw_st_math in math_cycle else math_cycle[idx % len(math_cycle)]
                 store.student_submit_stage1(
                     st["id_str"],
                     {
                         "ranks": raw_ranks,
-                        "mathModule": math_cycle[idx % len(math_cycle)],
+                        "mathModule": math_choice,
                         "external3rd": ext3,
                         "external4th": ext4,
                         "parentDiscussed": True,
@@ -1651,6 +1665,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                             "backupAdd": ap.get("backup_add"),
                             "dropSubject2": ap.get("drop_subject_2"),
                             "addSubject2": ap.get("add_subject_2"),
+                            "mathAppeal": ap.get("math_appeal") or "",
                             "note": ap.get("note") or "",
                             "parentDiscussed": True,
                         },
