@@ -1428,17 +1428,752 @@ MASTER_MARKSHEET_DIRECT_CANON: dict[str, str] = {
 }
 
 MASTER_MARKSHEET_FORMULA_DESC: dict[str, str] = {
-    "Econ": "Eng. (Total) + Maths. (Total)",
-    "BAFS": "Eng. (Total) + Maths. (Total)",
-    "ICT": "4 × Computer Literacy + Eng. (Total) + Maths. (Total)",
-    "Phy": "Physics",
-    "Chem": "Chemistry",
-    "Bio": "Biology",
-    "Geog": "Geography",
-    "Hist": "History",
-    "C.Hist": "Chinese History",
-    "VA": "Visual Arts",
+    "Econ": "ENG + MATH",
+    "BAFS": "ENG + MATH",
+    "ICT": "4 * CL + ENG + MATH",
+    "Phy": "PHY",
+    "Chem": "CHEM",
+    "Bio": "BIO",
+    "Geog": "GEOG",
+    "Hist": "HIST",
+    "C.Hist": "C.HIST",
+    "VA": "VA",
 }
+
+MASTER_MARKSHEET_DIRECT_TOKENS: dict[str, str] = {
+    "Phy": "PHY",
+    "Chem": "CHEM",
+    "Bio": "BIO",
+    "Geog": "GEOG",
+    "Hist": "HIST",
+    "C.Hist": "C.HIST",
+    "VA": "VA",
+}
+
+MASTER_MARKSHEET_CANON_ORDER: tuple[str, ...] = (
+    "CHIN",
+    "ENG",
+    "MATH",
+    "CL",
+    "PHY",
+    "CHEM",
+    "BIO",
+    "GEOG",
+    "HIST",
+    "C.HIST",
+    "VA",
+)
+
+MASTER_MARKSHEET_EXTRA_SHORT_ALIASES: dict[str, str] = {
+    "physical education": "PE",
+    "ethics and religious studies": "ERS",
+    "ethics & religious studies": "ERS",
+    "religious education": "RE",
+    "putonghua": "PTH",
+    "integrated science": "IS",
+    "life and society": "LS",
+    "life & society": "LS",
+    "citizenship and social development": "CSD",
+    "design and technology": "DT",
+    "design & technology": "DT",
+    "home economics": "HE",
+    "music": "MUSIC",
+    "grand total": "TOTAL",
+    "overall total": "TOTAL",
+    "overall score": "OVERALL",
+}
+
+MASTER_MARKSHEET_FUNCTIONS = frozenset({"MAX", "MIN", "AVG"})
+MASTER_MARKSHEET_RESERVED_TOKENS = frozenset({"MAX", "MIN", "NONE"})
+_MAX_FORMULA_LENGTH = 500
+_MAX_FORMULA_DEPTH = 64
+
+
+def _make_unique_column_token(header: str, used_upper: set[str]) -> str:
+    """Derive a clean, unambiguous uppercase identifier token from a spreadsheet header."""
+    hn = _norm_header(header)
+    base_no_tag = WEIGHT_TAG_RE.sub("", hn).strip()
+    base_clean = re.sub(r"[.\(\)]+", " ", base_no_tag)
+    base_clean = re.sub(r"\s+", " ", base_clean).strip()
+
+    candidate = MASTER_MARKSHEET_EXTRA_SHORT_ALIASES.get(base_clean, "")
+    if not candidate:
+        raw_base = WEIGHT_TAG_RE.sub("", header).strip() or header.strip()
+        words = re.findall(r"[A-Za-z0-9]+", raw_base)
+        if words:
+            candidate = "_".join(w.upper() for w in words)
+        else:
+            candidate = "COL"
+    if not candidate[0].isalpha():
+        candidate = f"COL_{candidate}"
+    candidate = re.sub(r"_+", "_", candidate).strip("_") or "COL"
+
+    if candidate not in used_upper and candidate not in MASTER_MARKSHEET_RESERVED_TOKENS and candidate != "AVG":
+        used_upper.add(candidate)
+        return candidate
+    suffix = 2
+    while f"{candidate}_{suffix}" in used_upper or f"{candidate}_{suffix}" in MASTER_MARKSHEET_RESERVED_TOKENS:
+        suffix += 1
+    tok = f"{candidate}_{suffix}"
+    used_upper.add(tok)
+    return tok
+
+
+def _read_balanced_bracket(expr: str, start: int, prefix: str) -> tuple[str, int]:
+    """Read a balanced '[...]' column reference starting at `start`, returning (inner_text, next_pos)."""
+    depth = 0
+    pos = start
+    n = len(expr)
+    while pos < n:
+        ch = expr[pos]
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                inner = expr[start + 1 : pos].strip()
+                if not inner:
+                    raise ValueError(f"{prefix}Empty column reference '[]' at position {start + 1}.")
+                return inner, pos + 1
+        pos += 1
+    raise ValueError(f"{prefix}Unclosed '[' in column reference starting at position {start + 1}.")
+
+
+def _tokenize_marksheet_formula(expr: str, prefix: str = "") -> list[tuple[str, str, int]]:
+    """Deterministically tokenize a Master Marksheet arithmetic formula without eval/ast."""
+    if not isinstance(expr, str):
+        raise ValueError(f"{prefix}Formula must be a text string.")
+    if len(expr) > _MAX_FORMULA_LENGTH:
+        raise ValueError(f"{prefix}Formula exceeds maximum length ({_MAX_FORMULA_LENGTH} characters).")
+
+    tokens: list[tuple[str, str, int]] = []
+    pos = 0
+    n = len(expr)
+    while pos < n:
+        ch = expr[pos]
+        if ch in " \t\r\n":
+            pos += 1
+            continue
+        if ch == "[":
+            inner, next_pos = _read_balanced_bracket(expr, pos, prefix)
+            tokens.append(("BRACKET", inner, pos))
+            pos = next_pos
+            continue
+        if ch == "]":
+            raise ValueError(f"{prefix}Unexpected ']' at position {pos + 1}.")
+        if ch in "+-*/":
+            tokens.append(("OP", ch, pos))
+            pos += 1
+            continue
+        if ch == "(":
+            tokens.append(("LPAREN", ch, pos))
+            pos += 1
+            continue
+        if ch == ")":
+            tokens.append(("RPAREN", ch, pos))
+            pos += 1
+            continue
+        if ch == ",":
+            tokens.append(("COMMA", ch, pos))
+            pos += 1
+            continue
+        if ch.isdigit() or (ch == "." and pos + 1 < n and expr[pos + 1].isdigit()):
+            start = pos
+            dot_count = 0
+            while pos < n and (expr[pos].isdigit() or expr[pos] == "."):
+                if expr[pos] == ".":
+                    dot_count += 1
+                    if dot_count > 1:
+                        raise ValueError(f"{prefix}Malformed number near position {start + 1}.")
+                pos += 1
+            raw_num = expr[start:pos]
+            if raw_num.endswith("."):
+                raise ValueError(f"{prefix}Malformed number '{raw_num}' at position {start + 1}.")
+            if pos < n and (expr[pos].isalpha() or expr[pos] == "_"):
+                raise ValueError(
+                    f"{prefix}Unexpected character '{expr[pos]}' right after number '{raw_num}' at position {pos + 1} (missing '*' operator?)."
+                )
+            try:
+                fv = float(raw_num)
+            except ValueError as exc:
+                raise ValueError(f"{prefix}Invalid number '{raw_num}' at position {start + 1}.") from exc
+            if not math.isfinite(fv):
+                raise ValueError(f"{prefix}Number '{raw_num}' is out of range at position {start + 1}.")
+            tokens.append(("NUM", raw_num, start))
+            continue
+        if ch.isascii() and ch.isalpha():
+            start = pos
+            pos += 1
+            while pos < n and expr[pos].isascii() and (expr[pos].isalnum() or expr[pos] in "_."):
+                pos += 1
+            ident = expr[start:pos]
+            if ident.endswith(".") or ".." in ident or "__" in ident or "._" in ident or "_." in ident:
+                raise ValueError(f"{prefix}Invalid identifier '{ident}' at position {start + 1}.")
+            tokens.append(("IDENT", ident, start))
+            continue
+        raise ValueError(f"{prefix}Invalid character '{ch}' at position {pos + 1}.")
+
+    tokens.append(("EOF", "", n))
+    return tokens
+
+
+def _lookup_bracket_column(inner: str, col_catalog: dict[str, Any]) -> dict[str, Any] | None:
+    low = inner.strip().lower()
+    entry = col_catalog["bracket_to_entry"].get(low)
+    if entry is not None:
+        return entry
+    compact = re.sub(r"\s+", " ", low).strip()
+    entry = col_catalog["bracket_to_entry"].get(compact)
+    if entry is not None:
+        return entry
+    return col_catalog["bracket_base_to_entry"].get(compact)
+
+
+def _format_available_tokens(col_catalog: dict[str, Any]) -> str:
+    toks = [c["token"] for c in col_catalog.get("available_columns") or []]
+    return ", ".join(toks) if toks else "(none detected)"
+
+
+def _try_eval_const_ast(node: tuple[Any, ...], expr_clean: str, prefix: str) -> tuple[bool, float]:
+    """Check all constant sub-expressions for division by zero or overflow at compile time."""
+    kind = node[0]
+    if kind == "num":
+        return True, float(node[1])
+    if kind == "col":
+        return False, 0.0
+    if kind == "unary":
+        op, child = node[1], node[2]
+        is_c, val = _try_eval_const_ast(child, expr_clean, prefix)
+        if not is_c:
+            return False, 0.0
+        return True, -val if op == "-" else val
+    if kind == "bin":
+        op, left, right = node[1], node[2], node[3]
+        lc, lv = _try_eval_const_ast(left, expr_clean, prefix)
+        rc, rv = _try_eval_const_ast(right, expr_clean, prefix)
+        if op == "/" and rc and rv == 0.0:
+            raise ValueError(f"{prefix}Division by zero in formula '{expr_clean}'.")
+        if not (lc and rc):
+            return False, 0.0
+        if op == "+":
+            res = lv + rv
+        elif op == "-":
+            res = lv - rv
+        elif op == "*":
+            res = lv * rv
+        else:
+            res = lv / rv
+        if not math.isfinite(res):
+            raise ValueError(f"{prefix}Numeric overflow in formula '{expr_clean}'.")
+        return True, res
+    if kind == "fn":
+        fn_name, args = node[1], node[2]
+        vals: list[float] = []
+        all_c = True
+        for arg in args:
+            ac, av = _try_eval_const_ast(arg, expr_clean, prefix)
+            if ac:
+                vals.append(av)
+            else:
+                all_c = False
+        if not all_c:
+            return False, 0.0
+        if fn_name == "MAX":
+            res = max(vals)
+        elif fn_name == "MIN":
+            res = min(vals)
+        else:
+            res = sum(vals) / len(vals)
+        if not math.isfinite(res):
+            raise ValueError(f"{prefix}Numeric overflow in formula '{expr_clean}'.")
+        return True, res
+    return False, 0.0
+
+
+def compile_marksheet_formula(
+    expr: str,
+    col_catalog: dict[str, Any],
+    subject: str = "",
+) -> dict[str, Any]:
+    """Safely parse and validate a Master Marksheet formula via recursive descent (zero eval)."""
+    prefix = f"{subject}: " if subject else ""
+    if not isinstance(expr, str):
+        raise ValueError(f"{prefix}Formula must be a text string.")
+    expr_clean = expr.strip()
+    if not expr_clean:
+        raise ValueError(f"{prefix}Formula cannot be empty.")
+
+    tokens = _tokenize_marksheet_formula(expr_clean, prefix=prefix)
+    state_idx = 0
+    source_columns: list[str] = []
+    seen_headers: set[str] = set()
+    referenced_tokens: list[str] = []
+    seen_tokens: set[str] = set()
+    avail_str = _format_available_tokens(col_catalog)
+
+    def _peek(offset: int = 0) -> tuple[str, str, int]:
+        idx = state_idx + offset
+        return tokens[idx] if idx < len(tokens) else tokens[-1]
+
+    def _advance() -> tuple[str, str, int]:
+        nonlocal state_idx
+        tok = tokens[state_idx]
+        state_idx += 1
+        return tok
+
+    def _record_col(entry: dict[str, Any]) -> tuple[Any, ...]:
+        hdr = entry["header"]
+        tok_name = entry["token"]
+        if hdr and hdr not in seen_headers:
+            seen_headers.add(hdr)
+            source_columns.append(hdr)
+        if tok_name not in seen_tokens:
+            seen_tokens.add(tok_name)
+            referenced_tokens.append(tok_name)
+        return ("col", tok_name, entry["col_idx"], hdr)
+
+    def _parse_add(depth: int) -> tuple[Any, ...]:
+        if depth > _MAX_FORMULA_DEPTH:
+            raise ValueError(f"{prefix}Formula nesting is too deep.")
+        node = _parse_mul(depth + 1)
+        while _peek()[0] == "OP" and _peek()[1] in ("+", "-"):
+            op = _advance()[1]
+            rhs = _parse_mul(depth + 1)
+            node = ("bin", op, node, rhs)
+        return node
+
+    def _parse_mul(depth: int) -> tuple[Any, ...]:
+        if depth > _MAX_FORMULA_DEPTH:
+            raise ValueError(f"{prefix}Formula nesting is too deep.")
+        node = _parse_unary(depth + 1)
+        while _peek()[0] == "OP" and _peek()[1] in ("*", "/"):
+            op = _advance()[1]
+            rhs = _parse_unary(depth + 1)
+            node = ("bin", op, node, rhs)
+        return node
+
+    def _parse_unary(depth: int) -> tuple[Any, ...]:
+        if depth > _MAX_FORMULA_DEPTH:
+            raise ValueError(f"{prefix}Formula nesting is too deep.")
+        if _peek()[0] == "OP" and _peek()[1] in ("+", "-"):
+            op = _advance()[1]
+            operand = _parse_unary(depth + 1)
+            return ("unary", op, operand)
+        return _parse_primary(depth + 1)
+
+    def _parse_primary(depth: int) -> tuple[Any, ...]:
+        if depth > _MAX_FORMULA_DEPTH:
+            raise ValueError(f"{prefix}Formula nesting is too deep.")
+        kind, text, pos = _peek()
+        if kind == "NUM":
+            _advance()
+            return ("num", float(text))
+        if kind == "BRACKET":
+            _advance()
+            entry = _lookup_bracket_column(text, col_catalog)
+            if entry is None:
+                raise ValueError(f"{prefix}Unknown column '[{text}]'. Available columns: {avail_str}.")
+            return _record_col(entry)
+        if kind == "IDENT":
+            _advance()
+            upper = text.upper()
+            if _peek()[0] == "LPAREN":
+                if upper not in MASTER_MARKSHEET_FUNCTIONS:
+                    raise ValueError(
+                        f"{prefix}Unknown function '{text}()'. Supported functions: MAX, MIN, AVG."
+                    )
+                _advance()  # consume '('
+                args: list[tuple[Any, ...]] = []
+                if _peek()[0] == "RPAREN":
+                    raise ValueError(f"{prefix}Function {upper}() requires at least 2 arguments.")
+                while True:
+                    args.append(_parse_add(depth + 1))
+                    nxt_kind, nxt_text, nxt_pos = _peek()
+                    if nxt_kind == "COMMA":
+                        _advance()
+                        if _peek()[0] == "RPAREN":
+                            raise ValueError(
+                                f"{prefix}Trailing comma in {upper}() at position {nxt_pos + 1}."
+                            )
+                        continue
+                    if nxt_kind == "RPAREN":
+                        _advance()
+                        break
+                    raise ValueError(
+                        f"{prefix}Expected ',' or ')' in {upper}() at position {nxt_pos + 1} (got '{nxt_text or 'end of formula'}')."
+                    )
+                if len(args) < 2:
+                    raise ValueError(
+                        f"{prefix}Function {upper}() requires at least 2 arguments (got {len(args)})."
+                    )
+                return ("fn", upper, tuple(args))
+            entry = col_catalog["alias_to_entry"].get(upper)
+            if entry is None:
+                raise ValueError(f"{prefix}Unknown column '{text}'. Available columns: {avail_str}.")
+            return _record_col(entry)
+        if kind == "LPAREN":
+            _advance()
+            if _peek()[0] == "RPAREN":
+                raise ValueError(f"{prefix}Empty parentheses '()' at position {pos + 1}.")
+            inner = _parse_add(depth + 1)
+            if _peek()[0] != "RPAREN":
+                nxt_kind, nxt_text, nxt_pos = _peek()
+                if nxt_kind == "EOF":
+                    raise ValueError(f"{prefix}Missing closing ')' for '(' at position {pos + 1}.")
+                raise ValueError(
+                    f"{prefix}Expected ')' at position {nxt_pos + 1} (got '{nxt_text}')."
+                )
+            _advance()
+            return inner
+        if kind == "EOF":
+            raise ValueError(f"{prefix}Unexpected end of formula.")
+        raise ValueError(f"{prefix}Unexpected '{text}' at position {pos + 1}.")
+
+    ast_node = _parse_add(0)
+    end_kind, end_text, end_pos = _peek()
+    if end_kind != "EOF":
+        raise ValueError(f"{prefix}Unexpected '{end_text}' at position {end_pos + 1}.")
+
+    _try_eval_const_ast(ast_node, expr_clean, prefix)
+    return {
+        "expr": expr_clean,
+        "ast": ast_node,
+        "source_columns": source_columns,
+        "referenced_tokens": referenced_tokens,
+        "subject": subject,
+    }
+
+
+def evaluate_compiled_marksheet_formula(
+    compiled: dict[str, Any],
+    row: list[Any],
+    row_cache: dict[int, float | None] | None = None,
+    missing_sentinel: float | None = None,
+) -> float | None:
+    """Evaluate a compiled marksheet formula AST against one row, propagating missing marks."""
+    subject = compiled.get("subject") or ""
+    prefix = f"{subject}: " if subject else ""
+    expr_clean = compiled.get("expr") or ""
+    cache = row_cache if row_cache is not None else {}
+
+    def _eval(node: tuple[Any, ...]) -> float | None:
+        kind = node[0]
+        if kind == "num":
+            return float(node[1])
+        if kind == "col":
+            c_idx = node[2]
+            if c_idx not in cache:
+                cache[c_idx] = parse_float_value(row[c_idx]) if c_idx < len(row) else None
+            return cache[c_idx]
+        if kind == "unary":
+            val = _eval(node[2])
+            if val is None:
+                return None
+            return -val if node[1] == "-" else val
+        if kind == "bin":
+            op = node[1]
+            lv = _eval(node[2])
+            rv = _eval(node[3])
+            if op == "/" and rv is not None and rv == 0.0:
+                raise ValueError(
+                    f"{prefix}Division by zero in formula '{expr_clean}' (denominator evaluated to 0)."
+                )
+            if lv is None or rv is None:
+                return None
+            if op == "+":
+                res = lv + rv
+            elif op == "-":
+                res = lv - rv
+            elif op == "*":
+                res = lv * rv
+            else:
+                res = lv / rv
+            if not math.isfinite(res):
+                raise ValueError(f"{prefix}Numeric overflow in formula '{expr_clean}'.")
+            return res
+        if kind == "fn":
+            fn_name, args = node[1], node[2]
+            vals: list[float] = []
+            for arg in args:
+                av = _eval(arg)
+                if av is None:
+                    return None
+                vals.append(av)
+            if fn_name == "MAX":
+                res = max(vals)
+            elif fn_name == "MIN":
+                res = min(vals)
+            else:
+                res = sum(vals) / len(vals)
+            if not math.isfinite(res):
+                raise ValueError(f"{prefix}Numeric overflow in formula '{expr_clean}'.")
+            return res
+        return None
+
+    out = _eval(compiled["ast"])
+    return missing_sentinel if out is None else out
+
+
+def _normalize_formula_signature(expr: str, col_catalog: dict[str, Any]) -> str:
+    """Return a whitespace/case/alias-normalized signature for comparing formula equality."""
+    clean = (expr or "").strip()
+    if not clean:
+        return ""
+    try:
+        toks = _tokenize_marksheet_formula(clean)
+    except ValueError:
+        return re.sub(r"\s+", " ", clean).strip().upper()
+    parts: list[str] = []
+    for i, (kind, text, _) in enumerate(toks):
+        if kind == "EOF":
+            break
+        if kind == "NUM":
+            fv = float(text)
+            parts.append(str(int(fv)) if fv.is_integer() else repr(fv))
+        elif kind == "IDENT":
+            nxt_kind = toks[i + 1][0] if i + 1 < len(toks) else "EOF"
+            upper = text.upper()
+            if nxt_kind == "LPAREN":
+                parts.append(upper)
+            else:
+                entry = col_catalog["alias_to_entry"].get(upper)
+                parts.append(entry["token"] if entry is not None else upper)
+        elif kind == "BRACKET":
+            entry = _lookup_bracket_column(text, col_catalog)
+            if entry is not None:
+                parts.append(entry["token"])
+            else:
+                norm_inner = re.sub(r"\s+", " ", text).strip().lower()
+                parts.append(f"[{norm_inner}]")
+        else:
+            parts.append(text)
+    return " ".join(parts)
+
+
+def resolve_marksheet_tie_breaker(
+    tie_breaker: str | None,
+    col_catalog: dict[str, Any],
+) -> tuple[str, int | None, str]:
+    """Resolve an optional Master Marksheet tie-breaker column token (or 'none')."""
+    if tie_breaker is None or not str(tie_breaker).strip():
+        avg_entry = col_catalog["alias_to_entry"].get("AVG")
+        if avg_entry is not None:
+            return avg_entry["token"], avg_entry["col_idx"], avg_entry["header"]
+        return "none", None, ""
+    if not isinstance(tie_breaker, str):
+        raise ValueError("Tie-breaker must be a column token string or 'none'.")
+    raw = tie_breaker.strip()
+    if raw.lower() == "none":
+        return "none", None, ""
+    entry: dict[str, Any] | None = None
+    if raw.startswith("[") and raw.endswith("]"):
+        inner, next_pos = _read_balanced_bracket(raw, 0, "Tie-breaker: ")
+        if next_pos == len(raw):
+            entry = _lookup_bracket_column(inner, col_catalog)
+    if entry is None:
+        entry = col_catalog["alias_to_entry"].get(raw.upper())
+    if entry is None:
+        entry = _lookup_bracket_column(raw, col_catalog)
+    if entry is None:
+        avail_str = _format_available_tokens(col_catalog)
+        raise ValueError(f"Tie-breaker: Unknown column '{raw}'. Use 'none' or one of: {avail_str}.")
+    return entry["token"], entry["col_idx"], entry["header"]
+
+
+def _build_master_marksheet_catalog(
+    header_row: list[Any],
+    data_rows: list[list[Any]],
+    mm: dict[str, Any],
+) -> dict[str, Any]:
+    """Build complete token/alias/header catalog for a Master Marksheet header + rows."""
+    skip_indices: set[int] = set()
+    for k in ("col_id", "col_cls", "col_num", "col_name"):
+        if mm.get(k) is not None:
+            skip_indices.add(int(mm[k]))
+
+    canon_entries: dict[str, dict[str, Any]] = {}
+    assigned_cols: set[int] = set()
+
+    def _add_canon(token: str, col_idx: int | None, header: str) -> None:
+        if col_idx is None or col_idx in assigned_cols:
+            return
+        canon_entries[token] = {"token": token, "header": header, "col_idx": col_idx}
+        assigned_cols.add(col_idx)
+
+    _add_canon("CHIN", mm.get("col_chin"), mm.get("col_chin_header", ""))
+    _add_canon("ENG", mm.get("col_eng"), mm.get("col_eng_header", ""))
+    _add_canon("MATH", mm.get("col_math"), mm.get("col_math_header", ""))
+    _add_canon("CL", mm.get("col_cl"), mm.get("col_cl_header", ""))
+    for subj_canon, tok_name in MASTER_MARKSHEET_DIRECT_TOKENS.items():
+        if subj_canon in mm["direct_cols"]:
+            _add_canon(tok_name, mm["direct_cols"][subj_canon], mm["direct_headers"][subj_canon])
+    avg_entry: dict[str, Any] | None = None
+    if mm.get("col_avg") is not None and mm["col_avg"] not in assigned_cols:
+        avg_entry = {"token": "AVG", "header": mm.get("col_avg_header", ""), "col_idx": mm["col_avg"]}
+        assigned_cols.add(mm["col_avg"])
+
+    used_upper: set[str] = set(canon_entries.keys())
+    if avg_entry is not None:
+        used_upper.add("AVG")
+    # Reserve core aliases so extra columns never collide with MATHS / CHIST
+    reserved_for_extras = set(used_upper) | {"MATHS", "CHIST"}
+
+    extra_direct_idx_set = {ci for ci, _ in (mm.get("extra_direct_cols") or {}).values()}
+    extra_entries: list[dict[str, Any]] = []
+    for c_idx, raw_h in enumerate(header_row):
+        if c_idx in skip_indices or c_idx in assigned_cols:
+            continue
+        h_str = _clean_str(raw_h)
+        if not h_str:
+            continue
+        hn = _norm_header(h_str)
+        if hn in CHI_NAME_HEADERS or hn in IGNORED_HEADERS:
+            continue
+        if re.search(r"\brank\b\s*$", hn):
+            continue
+
+        num_cnt = 0
+        txt_cnt = 0
+        for row in data_rows:
+            if c_idx >= len(row):
+                continue
+            cell = row[c_idx]
+            if cell is None:
+                continue
+            if isinstance(cell, str):
+                cs = cell.strip()
+                if not cs or cs.lower() in MISSING_NUMERIC_TOKENS:
+                    continue
+            fv = parse_float_value(cell)
+            if fv is not None:
+                num_cnt += 1
+            else:
+                txt_cnt += 1
+
+        is_numeric_col = (num_cnt > 0 and num_cnt >= txt_cnt) or (
+            c_idx in extra_direct_idx_set and txt_cnt == 0
+        )
+        if not is_numeric_col:
+            continue
+
+        tok = _make_unique_column_token(h_str, reserved_for_extras)
+        used_upper.add(tok)
+        assigned_cols.add(c_idx)
+        extra_entries.append({"token": tok, "header": h_str, "col_idx": c_idx})
+
+    ordered_entries: list[dict[str, Any]] = []
+    for tok in MASTER_MARKSHEET_CANON_ORDER:
+        if tok in canon_entries:
+            ordered_entries.append(canon_entries[tok])
+    ordered_entries.extend(extra_entries)
+    if avg_entry is not None:
+        ordered_entries.append(avg_entry)
+
+    alias_to_entry: dict[str, dict[str, Any]] = {}
+    for entry in ordered_entries:
+        alias_to_entry[entry["token"].upper()] = entry
+
+    # Standard aliases (MATHS -> MATH, CHIST -> C.HIST, plus safe secondary aliases)
+    if "MATH" in canon_entries:
+        alias_to_entry.setdefault("MATHS", canon_entries["MATH"])
+        alias_to_entry.setdefault("MATHEMATICS", canon_entries["MATH"])
+    if "C.HIST" in canon_entries:
+        alias_to_entry.setdefault("CHIST", canon_entries["C.HIST"])
+        alias_to_entry.setdefault("CHIS", canon_entries["C.HIST"])
+    if "GEOG" in canon_entries:
+        alias_to_entry.setdefault("GEO", canon_entries["GEOG"])
+    if "CHIN" in canon_entries:
+        alias_to_entry.setdefault("CHINESE", canon_entries["CHIN"])
+    if "ENG" in canon_entries:
+        alias_to_entry.setdefault("ENGLISH", canon_entries["ENG"])
+
+    bracket_to_entry: dict[str, dict[str, Any]] = {}
+    base_counts: dict[str, int] = {}
+    base_map: dict[str, dict[str, Any]] = {}
+    for entry in ordered_entries:
+        h_low = entry["header"].strip().lower()
+        h_compact = re.sub(r"\s+", " ", h_low).strip()
+        if h_low:
+            bracket_to_entry.setdefault(h_low, entry)
+        if h_compact:
+            bracket_to_entry.setdefault(h_compact, entry)
+        stripped_base = re.sub(r"\s+", " ", WEIGHT_TAG_RE.sub("", entry["header"]).strip().lower()).strip()
+        if stripped_base:
+            base_counts[stripped_base] = base_counts.get(stripped_base, 0) + 1
+            base_map[stripped_base] = entry
+
+    bracket_base_to_entry = {k: v for k, v in base_map.items() if base_counts.get(k) == 1}
+    col_idx_to_token = {entry["col_idx"]: entry["token"] for entry in ordered_entries}
+
+    return {
+        "entries": ordered_entries,
+        "available_columns": [{"token": e["token"], "header": e["header"]} for e in ordered_entries],
+        "alias_to_entry": alias_to_entry,
+        "bracket_to_entry": bracket_to_entry,
+        "bracket_base_to_entry": bracket_base_to_entry,
+        "col_idx_to_token": col_idx_to_token,
+    }
+
+
+def _resolve_formula_overrides(
+    formula_overrides: dict[str, str] | None,
+    subjects: list[str],
+) -> dict[str, str]:
+    """Validate and map subject override keys onto cohort subject names."""
+    if formula_overrides is None:
+        return {}
+    if not isinstance(formula_overrides, dict):
+        raise ValueError("formula_overrides must be an object mapping subject names to formula strings.")
+    subj_by_exact = {s: s for s in subjects}
+    subj_by_lower = {s.lower(): s for s in subjects}
+    subj_by_canon = {canonicalize_subject_name(s).lower(): s for s in subjects}
+
+    resolved: dict[str, str] = {}
+    for raw_key, raw_expr in formula_overrides.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raise ValueError("formula_overrides keys must be non-empty subject names.")
+        key = raw_key.strip()
+        target = (
+            subj_by_exact.get(key)
+            or subj_by_lower.get(key.lower())
+            or subj_by_canon.get(canonicalize_subject_name(key).lower())
+        )
+        if target is None:
+            raise ValueError(
+                f"Unknown subject '{key}' in formula_overrides. Available subjects: {', '.join(subjects)}."
+            )
+        if not isinstance(raw_expr, str):
+            raise ValueError(f"{target}: Formula must be a text string.")
+        expr_clean = raw_expr.strip()
+        if not expr_clean:
+            raise ValueError(f"{target}: Formula cannot be empty.")
+        resolved[target] = expr_clean
+    return resolved
+
+
+def _default_marksheet_formula_for_subject(
+    subj: str,
+    mm: dict[str, Any],
+    col_catalog: dict[str, Any],
+) -> tuple[str, list[str]]:
+    """Return canonical default formula expression and source column headers for `subj`."""
+    canon = canonicalize_subject_name(subj)
+    if canon in ("Econ", "BAFS"):
+        src_cols = [c for c in (mm["col_eng_header"], mm["col_math_header"]) if c]
+        return "ENG + MATH", src_cols
+    if canon == "ICT":
+        src_cols = [c for c in (mm["col_cl_header"], mm["col_eng_header"], mm["col_math_header"]) if c]
+        return "4 * CL + ENG + MATH", src_cols
+    if canon in mm["direct_cols"]:
+        tok = MASTER_MARKSHEET_DIRECT_TOKENS.get(canon) or col_catalog["col_idx_to_token"].get(mm["direct_cols"][canon], canon.upper())
+        return tok, [mm["direct_headers"][canon]]
+    if subj.lower() in mm["extra_direct_cols"]:
+        c_i, eh = mm["extra_direct_cols"][subj.lower()]
+        tok = col_catalog["col_idx_to_token"].get(c_i) or f"[{eh}]"
+        return tok, [eh]
+    if mm["col_avg"] is not None:
+        return "AVG", [mm["col_avg_header"]]
+    return "", []
 
 
 def _student_is_f4_priority(st: dict[str, Any]) -> bool:
@@ -1550,6 +2285,8 @@ def _detect_master_marksheet_columns(header_row: list[Any]) -> dict[str, Any]:
     col_cls: int | None = None
     col_num: int | None = None
     col_name: int | None = None
+    col_chin: int | None = None
+    col_chin_fallback: int | None = None
     col_eng: int | None = None
     col_eng_fallback: int | None = None
     col_math: int | None = None
@@ -1592,6 +2329,14 @@ def _detect_master_marksheet_columns(header_row: list[Any]) -> dict[str, Any]:
 
         if base_clean in {"econ", "economics", "bafs", "bads"} or base_clean.startswith(("econ ", "bafs ")):
             has_explicit_econ_or_bafs = True
+
+        # Chinese Total
+        if base_clean in {"chin total", "chinese total", "chinese language total"} and col_chin is None:
+            col_chin = c_idx
+            continue
+        if base_clean in {"chin", "chinese", "chinese language"} and col_chin_fallback is None:
+            col_chin_fallback = c_idx
+            continue
 
         # English Total
         if base_clean in {"eng total", "english total", "english language total"} and col_eng is None:
@@ -1637,6 +2382,7 @@ def _detect_master_marksheet_columns(header_row: list[Any]) -> dict[str, Any]:
         if base_clean and not any(tok in base_clean for tok in ("chin ", "ncs ", "eng ", "maths ", "math ", "late", "absence", "conduct", "star", "pass ", "fail ", "promotion", "ideea", "wamfo")):
             extra_direct_cols.setdefault(base_clean, (c_idx, h_str))
 
+    eff_chin = col_chin if col_chin is not None else col_chin_fallback
     eff_eng = col_eng if col_eng is not None else col_eng_fallback
     eff_math = col_math if col_math is not None else col_math_fallback
     eff_avg = col_avg if col_avg is not None else col_avg_fallback
@@ -1653,6 +2399,8 @@ def _detect_master_marksheet_columns(header_row: list[Any]) -> dict[str, Any]:
         "col_cls": col_cls,
         "col_num": col_num,
         "col_name": col_name,
+        "col_chin": eff_chin,
+        "col_chin_header": _clean_str(header_row[eff_chin]) if eff_chin is not None else "",
         "col_eng": eff_eng,
         "col_eng_header": _clean_str(header_row[eff_eng]) if eff_eng is not None else "",
         "col_math": eff_math,
@@ -1674,6 +2422,8 @@ def parse_allocation_order(
     subjects: list[str],
     format_hint: str = "auto",
     value_type: str = "rank",
+    formula_overrides: dict[str, str] | None = None,
+    tie_breaker: str | None = None,
 ) -> dict[str, Any]:
     """Parse per-subject student allocation order in Matrix, Ordered Lists, Master Marksheet, or Blank mode.
 
@@ -1684,6 +2434,8 @@ def parse_allocation_order(
         subjects: Subject names list.
         format_hint: 'auto' | 'master_marksheet' | 'matrix' | 'ordered_lists' | 'blank'
         value_type: For Matrix format: 'rank' (1 = highest) or 'mark' (higher = highest).
+        formula_overrides: Optional {subject: expr} formula overrides for Master Marksheet format.
+        tie_breaker: Optional tie-breaker column token (default 'AVG') or 'none' for Master Marksheet format.
     """
     if not data or not data.strip() or format_hint == "blank":
         return {
@@ -1704,6 +2456,12 @@ def parse_allocation_order(
             "f4_repeater_ids": [],
             "detected_priority_entrants": [],
             "formula_rules": [],
+            "available_columns": [],
+            "default_formulas": {},
+            "active_formulas": {},
+            "tie_breaker": "none",
+            "default_tie_breaker": "none",
+            "is_customized": False,
         }
 
     sheets = read_spreadsheet_sheets(data, filename or "order.csv")
@@ -1770,10 +2528,18 @@ def parse_allocation_order(
     unmatched_subjects: list[str] = []
     seen_unmatched_subj: set[str] = set()
     raw_values: dict[str, dict[int, float]] = {s: {} for s in subjects}
+    missing_score_cells: set[tuple[str, int]] = set()
     overall_values: dict[int, float] = {}
+    missing_overall_students: set[int] = set()
     row_order_idx: dict[int, int] = {}
     has_overall_fallback = False
     formula_rules: list[dict[str, Any]] = []
+    available_columns: list[dict[str, str]] = []
+    default_formulas: dict[str, str] = {}
+    active_formulas: dict[str, str] = {}
+    effective_tie_breaker = "none"
+    default_tie_breaker = "none"
+    is_customized = False
     detected_priority_entrants: list[dict[str, Any]] = []
     matched_row_students: set[int] = set()
     marksheet_rows_total = 0
@@ -1808,6 +2574,7 @@ def parse_allocation_order(
         return stu_idx, raw_ident
 
     if detected_kind == "master_marksheet":
+        resolved_overrides = _resolve_formula_overrides(formula_overrides, subjects)
         multi_sheet = len(usable_grids) > 1
         any_valid_mm = False
         global_row_counter = 0
@@ -1820,66 +2587,77 @@ def parse_allocation_order(
             col_num = mm["col_num"]
             col_eng = mm["col_eng"]
             col_math = mm["col_math"]
-            col_cl = mm["col_cl"]
-            col_avg = mm["col_avg"]
             direct_cols = mm["direct_cols"]
-            direct_headers = mm["direct_headers"]
-            extra_direct_cols = mm["extra_direct_cols"]
 
             if col_eng is None and col_math is None and not direct_cols:
                 continue
             any_valid_mm = True
-            if col_avg is not None:
+
+            data_rows = grid[header_idx + 1 :]
+            col_catalog = _build_master_marksheet_catalog(header_row, data_rows, mm)
+            sheet_default_tb = "AVG" if "AVG" in col_catalog["alias_to_entry"] else "none"
+            tb_token, tb_col_idx, _ = resolve_marksheet_tie_breaker(tie_breaker, col_catalog)
+            if tb_col_idx is not None:
                 has_overall_fallback = True
 
-            if not formula_rules:
-                for subj in subjects:
-                    canon = canonicalize_subject_name(subj)
-                    if canon in ("Econ", "BAFS"):
-                        src_cols = [c for c in (mm["col_eng_header"], mm["col_math_header"]) if c]
-                        formula_rules.append(
-                            {
-                                "subject": subj,
-                                "formula": MASTER_MARKSHEET_FORMULA_DESC[canon],
-                                "source_columns": src_cols,
-                            }
-                        )
-                    elif canon == "ICT":
-                        src_cols = [c for c in (mm["col_cl_header"], mm["col_eng_header"], mm["col_math_header"]) if c]
-                        formula_rules.append(
-                            {
-                                "subject": subj,
-                                "formula": MASTER_MARKSHEET_FORMULA_DESC["ICT"],
-                                "source_columns": src_cols,
-                            }
-                        )
-                    elif canon in direct_cols:
-                        formula_rules.append(
-                            {
-                                "subject": subj,
-                                "formula": MASTER_MARKSHEET_FORMULA_DESC.get(canon, direct_headers[canon]),
-                                "source_columns": [direct_headers[canon]],
-                            }
-                        )
-                    elif subj.lower() in extra_direct_cols:
-                        _, eh = extra_direct_cols[subj.lower()]
-                        formula_rules.append(
-                            {
-                                "subject": subj,
-                                "formula": eh,
-                                "source_columns": [eh],
-                            }
-                        )
-                    elif col_avg is not None:
-                        formula_rules.append(
-                            {
-                                "subject": subj,
-                                "formula": "Average Score (fallback)",
-                                "source_columns": [mm["col_avg_header"]],
-                            }
-                        )
+            compiled_by_subj: dict[str, dict[str, Any] | None] = {}
+            sheet_rules: list[dict[str, Any]] = []
+            sheet_defaults: dict[str, str] = {}
+            sheet_actives: dict[str, str] = {}
+            sheet_any_custom = tb_token != sheet_default_tb
 
-            for row in grid[header_idx + 1 :]:
+            for subj in subjects:
+                def_expr, def_src = _default_marksheet_formula_for_subject(subj, mm, col_catalog)
+                sheet_defaults[subj] = def_expr
+                is_overridden = subj in resolved_overrides
+                act_expr = resolved_overrides[subj] if is_overridden else def_expr
+
+                compiled_fn: dict[str, Any] | None = None
+                src_cols: list[str] = []
+                if is_overridden:
+                    compiled_fn = compile_marksheet_formula(act_expr, col_catalog, subject=subj)
+                    src_cols = compiled_fn["source_columns"]
+                elif def_expr:
+                    try:
+                        compiled_fn = compile_marksheet_formula(def_expr, col_catalog, subject=subj)
+                        src_cols = compiled_fn["source_columns"]
+                    except ValueError:
+                        # Un-overridden default referencing an absent optional column (e.g. CL missing):
+                        # preserve prior engine behavior by scoring missing (-1.0) without failing load.
+                        compiled_fn = None
+                        src_cols = def_src
+
+                is_custom_subj = bool(
+                    is_overridden
+                    and _normalize_formula_signature(act_expr, col_catalog)
+                    != _normalize_formula_signature(def_expr, col_catalog)
+                )
+                if is_custom_subj:
+                    sheet_any_custom = True
+
+                compiled_by_subj[subj] = compiled_fn
+                sheet_actives[subj] = act_expr
+                if act_expr or def_expr:
+                    sheet_rules.append(
+                        {
+                            "subject": subj,
+                            "formula": act_expr,
+                            "default_formula": def_expr,
+                            "is_custom": is_custom_subj,
+                            "source_columns": src_cols,
+                        }
+                    )
+
+            if not available_columns:
+                available_columns = col_catalog["available_columns"]
+                default_formulas = sheet_defaults
+                active_formulas = sheet_actives
+                formula_rules = sheet_rules
+                effective_tie_breaker = tb_token
+                default_tie_breaker = sheet_default_tb
+                is_customized = sheet_any_custom
+
+            for row in data_rows:
                 if not row or all(c is None or _clean_str(c) == "" for c in row):
                     continue
                 global_row_counter += 1
@@ -1894,39 +2672,38 @@ def parse_allocation_order(
                 marksheet_rows_total += 1
                 matched_row_students.add(stu_idx)
                 row_order_idx[stu_idx] = global_row_counter
+                row_cache: dict[int, float | None] = {}
 
-                eng_v = parse_float_value(row[col_eng]) if (col_eng is not None and col_eng < len(row)) else None
-                math_v = parse_float_value(row[col_math]) if (col_math is not None and col_math < len(row)) else None
-                cl_v = parse_float_value(row[col_cl]) if (col_cl is not None and col_cl < len(row)) else None
-                avg_v = parse_float_value(row[col_avg]) if (col_avg is not None and col_avg < len(row)) else None
-                overall_values[stu_idx] = avg_v if avg_v is not None else -1.0
+                if tb_col_idx is not None:
+                    tb_v = parse_float_value(row[tb_col_idx]) if tb_col_idx < len(row) else None
+                    row_cache[tb_col_idx] = tb_v
+                    if tb_v is None:
+                        overall_values[stu_idx] = -1.0
+                        missing_overall_students.add(stu_idx)
+                    else:
+                        overall_values[stu_idx] = tb_v
+                        missing_overall_students.discard(stu_idx)
 
                 for subj in subjects:
-                    canon = canonicalize_subject_name(subj)
-                    score: float | None = None
-                    if canon in ("Econ", "BAFS"):
-                        if eng_v is not None and math_v is not None:
-                            score = eng_v + math_v
-                        else:
-                            score = -1.0
-                    elif canon == "ICT":
-                        if cl_v is not None and eng_v is not None and math_v is not None:
-                            score = 4.0 * cl_v + eng_v + math_v
-                        else:
-                            score = -1.0
-                    elif canon in direct_cols:
-                        c_i = direct_cols[canon]
-                        v = parse_float_value(row[c_i]) if c_i < len(row) else None
-                        score = v if v is not None else -1.0
-                    elif subj.lower() in extra_direct_cols:
-                        c_i, _ = extra_direct_cols[subj.lower()]
-                        v = parse_float_value(row[c_i]) if c_i < len(row) else None
-                        score = v if v is not None else -1.0
-                    elif avg_v is not None:
-                        score = avg_v
+                    compiled_fn = compiled_by_subj.get(subj)
+                    if compiled_fn is None:
+                        raw_values[subj][stu_idx] = -1.0
+                        missing_score_cells.add((subj, stu_idx))
                     else:
-                        score = -1.0
-                    raw_values[subj][stu_idx] = score
+                        score_v = evaluate_compiled_marksheet_formula(
+                            compiled_fn,
+                            row,
+                            row_cache=row_cache,
+                            missing_sentinel=None,
+                        )
+                        if score_v is None:
+                            raw_values[subj][stu_idx] = -1.0
+                            missing_score_cells.add((subj, stu_idx))
+                        else:
+                            if score_v == 0.0:
+                                score_v = 0.0
+                            raw_values[subj][stu_idx] = score_v
+                            missing_score_cells.discard((subj, stu_idx))
 
         if not any_valid_mm:
             raise ValueError(
@@ -2128,15 +2905,19 @@ def parse_allocation_order(
             if val is None and idx in overall_values and detected_format != "master_marksheet":
                 val = overall_values[idx]
             is_matched_stu = (idx in matched_row_students) or (val is not None)
+            is_missing_mm = detected_format == "master_marksheet" and (subj, idx) in missing_score_cells
             if val is not None:
                 matched_count += 1
                 matched_students_set.add(idx)
-                primary = -val if higher_is_better else val
-                ov_val = overall_values.get(idx)
-                tie_ov = (-ov_val if higher_is_better else ov_val) if ov_val is not None else 1e12
+                primary = 1e11 if is_missing_mm else (-val if higher_is_better else val)
+                if detected_format == "master_marksheet" and idx in missing_overall_students:
+                    tie_ov = 1e11
+                else:
+                    ov_val = overall_values.get(idx)
+                    tie_ov = (-ov_val if higher_is_better else ov_val) if ov_val is not None else 1e12
                 r_tie = row_order_idx.get(idx, idx)
                 scored.append((0, primary, tie_ov, r_tie, idx))
-                if detected_format == "master_marksheet" and val < 0:
+                if is_missing_mm:
                     order_raw[students[idx]["id_str"]][subj] = None
                 else:
                     raw_clean: float | int = (
@@ -2201,6 +2982,12 @@ def parse_allocation_order(
         "f4_repeater_ids": [students[idx]["id_str"] for idx in f4_indices],
         "detected_priority_entrants": detected_priority_entrants,
         "formula_rules": formula_rules,
+        "available_columns": available_columns,
+        "default_formulas": default_formulas,
+        "active_formulas": active_formulas,
+        "tie_breaker": effective_tie_breaker,
+        "default_tie_breaker": default_tie_breaker,
+        "is_customized": is_customized,
     }
 
 

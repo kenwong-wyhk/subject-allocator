@@ -1907,6 +1907,19 @@ def solve_appeals(
         "n_students": n_students,
         "merit_active": merit_active,
         "merit_value_type": merit_value_type,
+        "merit_format": order_obj.get("detected_format") if (merit_active and order_obj) else None,
+        "formula_rules": list(order_obj.get("formula_rules") or [])
+        if (merit_active and order_obj and order_obj.get("detected_format") == "master_marksheet")
+        else [],
+        "active_formulas": dict(order_obj.get("active_formulas") or {})
+        if (merit_active and order_obj and order_obj.get("detected_format") == "master_marksheet")
+        else {},
+        "tie_breaker": order_obj.get("tie_breaker")
+        if (merit_active and order_obj and order_obj.get("detected_format") == "master_marksheet")
+        else None,
+        "formula_customized": bool(order_obj.get("is_customized"))
+        if (merit_active and order_obj and order_obj.get("detected_format") == "master_marksheet")
+        else False,
         "has_preference_ranks": has_pref_ranks,
         "has_external_electives": any_external_final or bool(baseline.get("has_external_electives")),
         "summary": {

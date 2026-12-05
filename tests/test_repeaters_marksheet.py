@@ -20,7 +20,11 @@ from allocator.exporter import (
     verify_xlsx_bytes,
 )
 from allocator.parsers import (
+    _build_master_marksheet_catalog,
+    _detect_master_marksheet_columns,
     baseline_from_stage1_scenario,
+    compile_marksheet_formula,
+    evaluate_compiled_marksheet_formula,
     parse_allocation_order,
     parse_f4_repeaters,
     parse_round1_result,
@@ -415,6 +419,317 @@ class TestRepeatersAndMarksheet(unittest.TestCase):
             self.assertEqual([a["merit_rank"] for a in f4_row["assignments"]], [1, 1, 1])
             self.assertEqual(f4_row["topk_hits"], 3)
             self.assertEqual(sorted(a["subject"] for a in f4_row["assignments"]), ["Bio", "Chem", "Phy"])
+
+    def test_marksheet_formula_defaults_custom_expressions_tiebreak_and_missing(self) -> None:
+        cohort = parse_student_choices(_build_synthetic_google_form_csv(), "form.csv")
+        mm_bytes = _build_synthetic_master_marksheet_xlsx()
+
+        # 1. Default metadata & exact parity
+        default_ord = parse_allocation_order(
+            mm_bytes, "mm.xlsx", cohort["students"], cohort["subjects"], format_hint="auto"
+        )
+        self.assertFalse(default_ord["is_customized"])
+        self.assertEqual(default_ord["tie_breaker"], "AVG")
+        self.assertEqual(default_ord["default_tie_breaker"], "AVG")
+        tokens = [c["token"] for c in default_ord["available_columns"]]
+        self.assertEqual(
+            tokens,
+            ["CHIN", "ENG", "MATH", "CL", "PHY", "CHEM", "BIO", "GEOG", "HIST", "C.HIST", "VA", "AVG"],
+        )
+        self.assertEqual(default_ord["default_formulas"]["Econ"], "ENG + MATH")
+        self.assertEqual(default_ord["default_formulas"]["BAFS"], "ENG + MATH")
+        self.assertEqual(default_ord["default_formulas"]["ICT"], "4 * CL + ENG + MATH")
+        self.assertEqual(default_ord["default_formulas"]["Phy"], "PHY")
+        self.assertEqual(default_ord["default_formulas"]["C.Hist"], "C.HIST")
+        self.assertEqual(default_ord["active_formulas"], default_ord["default_formulas"])
+        self.assertTrue(all(not r["is_custom"] for r in default_ord["formula_rules"]))
+
+        # Whitespace/case/alias equivalent overrides remain non-customized with identical ranks
+        equiv_ord = parse_allocation_order(
+            mm_bytes,
+            "mm.xlsx",
+            cohort["students"],
+            cohort["subjects"],
+            formula_overrides={"econ": "eng+maths", "C.Hist": "chist"},
+            tie_breaker="avg",
+        )
+        self.assertFalse(equiv_ord["is_customized"])
+        self.assertEqual(equiv_ord["order_ranks"], default_ord["order_ranks"])
+        self.assertEqual(equiv_ord["order_raw"], default_ord["order_raw"])
+
+        # 2. Custom weights, parentheses/division, MAX/MIN/AVG() + bare AVG column, unary +/- & negative score
+        custom_ord = parse_allocation_order(
+            mm_bytes,
+            "mm.xlsx",
+            cohort["students"],
+            cohort["subjects"],
+            formula_overrides={
+                "ICT": "2 * CL + ENG + MATH",
+                "Econ": "(CHIN + ENG) / 2 + MATH",
+                "BAFS": "MAX(CHIN, ENG) + MATH",
+                "Bio": "MIN(PHY, CHEM) + AVG(CHIN, ENG, MATH) / 10 + AVG",
+                "Hist": "ENG - MATH",
+                "C.Hist": "MAX(C.HIST, ENG)",
+            },
+            tie_breaker="AVG",
+        )
+        self.assertTrue(custom_ord["is_customized"])
+        # 90001: CL=40, ENG=160, MATH=170 -> 2*40+160+170 = 410
+        self.assertAlmostEqual(custom_ord["order_raw"]["90001"]["ICT"], 410)
+        # 90002: CL=45, ENG=150.5, MATH=150.5 -> 90+301 = 391
+        self.assertAlmostEqual(custom_ord["order_raw"]["90002"]["ICT"], 391)
+        # 90001: (140+160)/2 + 170 = 320; 90005: (145+150)/2 + 150 = 297.5; 90004: (110+150)/2 + 150 = 280
+        self.assertAlmostEqual(custom_ord["order_raw"]["90001"]["Econ"], 320)
+        self.assertAlmostEqual(custom_ord["order_raw"]["90005"]["Econ"], 297.5)
+        self.assertAlmostEqual(custom_ord["order_raw"]["90004"]["Econ"], 280)
+        # 90005(297.5) > 90002((120+150.5)/2+150.5=285.75) > 90004(280) -> rank flipped vs default!
+        self.assertEqual(custom_ord["order_ranks"]["90005"]["Econ"], 2)
+        self.assertEqual(custom_ord["order_ranks"]["90002"]["Econ"], 3)
+        self.assertEqual(custom_ord["order_ranks"]["90004"]["Econ"], 4)
+        # BAFS MAX(CHIN, ENG) + MATH: 90001 -> 160 + 170 = 330
+        self.assertAlmostEqual(custom_ord["order_raw"]["90001"]["BAFS"], 330)
+        # Bio mixes MIN, AVG(), and bare AVG column: 90001 -> min(90,88)=88 + avg(140,160,170)/10=15.6667 + 82.5 = 186.167
+        self.assertAlmostEqual(custom_ord["order_raw"]["90001"]["Bio"], round(88 + (470 / 3) / 10 + 82.5, 3))
+        # Valid negative custom score (90001: 160 - 170 = -10) stays numeric rather than becoming None!
+        self.assertEqual(custom_ord["order_raw"]["90001"]["Hist"], -10)
+        # Missing-mark propagation: 90002 has C.Hist=NULL -> MAX(C.HIST, ENG) is None & ranked last (6th)
+        self.assertIsNone(custom_ord["order_raw"]["90002"]["C.Hist"])
+        self.assertEqual(custom_ord["order_ranks"]["90002"]["C.Hist"], 6)
+        self.assertEqual(custom_ord["active_formulas"]["ICT"], "2 * CL + ENG + MATH")
+        ict_rule = next(r for r in custom_ord["formula_rules"] if r["subject"] == "ICT")
+        self.assertTrue(ict_rule["is_custom"])
+        self.assertEqual(ict_rule["formula"], "2 * CL + ENG + MATH")
+        self.assertEqual(ict_rule["default_formula"], "4 * CL + ENG + MATH")
+
+        # Direct sentinel verification (-1.0) on missing component
+        hdr = ["Adm No", "Eng. (Total) [200]", "Chinese History [100]", "Maths. (Total) [200]"]
+        row_missing = [90002, 150.5, "NULL", 150.5]
+        mm = _detect_master_marksheet_columns(hdr)
+        cat = _build_master_marksheet_catalog(hdr, [row_missing], mm)
+        compiled = compile_marksheet_formula("C.HIST + ENG", cat, subject="C.Hist")
+        self.assertEqual(evaluate_compiled_marksheet_formula(compiled, row_missing, missing_sentinel=-1.0), -1.0)
+
+        # 3. Tie-breaker variations on Econ exact tie (90004 & 90005 both have 150+150=300)
+        # Default AVG: 90005 (80) beats 90004 (75)
+        self.assertLess(default_ord["order_ranks"]["90005"]["Econ"], default_ord["order_ranks"]["90004"]["Econ"])
+        # tie_breaker='none': row order -> 90004 (earlier row) beats 90005!
+        tb_none = parse_allocation_order(
+            mm_bytes, "mm.xlsx", cohort["students"], cohort["subjects"], tie_breaker="none"
+        )
+        self.assertTrue(tb_none["is_customized"])
+        self.assertEqual(tb_none["tie_breaker"], "none")
+        self.assertFalse(tb_none["has_overall_fallback"])
+        self.assertLess(tb_none["order_ranks"]["90004"]["Econ"], tb_none["order_ranks"]["90005"]["Econ"])
+        # tie_breaker='PHY': 90004 (Phy=72) beats 90005 (Phy=68)!
+        tb_phy = parse_allocation_order(
+            mm_bytes, "mm.xlsx", cohort["students"], cohort["subjects"], tie_breaker="PHY"
+        )
+        self.assertTrue(tb_phy["is_customized"])
+        self.assertEqual(tb_phy["tie_breaker"], "PHY")
+        self.assertTrue(tb_phy["has_overall_fallback"])
+        self.assertLess(tb_phy["order_ranks"]["90004"]["Econ"], tb_phy["order_ranks"]["90005"]["Econ"])
+        # Bracket header syntax for tie-breaker
+        tb_bracket = parse_allocation_order(
+            mm_bytes, "mm.xlsx", cohort["students"], cohort["subjects"], tie_breaker="[Physics [100]]"
+        )
+        self.assertEqual(tb_bracket["tie_breaker"], "PHY")
+
+        # 4. Extra numeric columns, [Exact Header] nested-bracket syntax, and AVG fallback for subject without direct col
+        extra_csv = (
+            "Adm No,Class,Num,Name,Chin. (Total) [200],Eng. (Total) [200],Maths. (Total) [200],"
+            "Computer Literacy [50],Physics [100],STEAM Bonus [10],Conduct Grade,Zero Col,Average Score\n"
+            "90001,3A,1,Alpha One,140,160,170,40,90,2,A,0,82.5\n"
+            "90002,3A,2,Beta Two,120,150,150,45,85,10,A-,5,78.4\n"
+        ).encode("utf-8")
+        extra_ord = parse_allocation_order(
+            extra_csv,
+            "extra_mm.csv",
+            cohort["students"],
+            ["Phy", "Econ", "ERS"],
+            formula_overrides={
+                "Phy": "[Physics [100]] + 2 * [STEAM Bonus [10]]",
+                "Econ": "[Chin. (Total) [200]] + STEAM_BONUS",
+            },
+        )
+        extra_tokens = [c["token"] for c in extra_ord["available_columns"]]
+        self.assertIn("STEAM_BONUS", extra_tokens)
+        self.assertNotIn("CONDUCT_GRADE", extra_tokens)  # non-numeric text column excluded
+        self.assertEqual(extra_ord["default_formulas"]["ERS"], "AVG")
+        # 90002: 85 + 2*10 = 105 > 90001: 90 + 2*2 = 94
+        self.assertEqual(extra_ord["order_raw"]["90002"]["Phy"], 105)
+        self.assertEqual(extra_ord["order_raw"]["90001"]["Phy"], 94)
+        self.assertEqual(extra_ord["order_ranks"]["90002"]["Phy"], 1)
+        self.assertEqual(extra_ord["order_ranks"]["90001"]["Phy"], 2)
+        self.assertEqual(extra_ord["order_raw"]["90001"]["Econ"], 142)
+
+        # Runtime division by zero when student's column evaluates to 0
+        with self.assertRaises(ValueError) as div_ctx:
+            parse_allocation_order(
+                extra_csv,
+                "extra_mm.csv",
+                cohort["students"],
+                ["Phy", "Econ"],
+                formula_overrides={"Phy": "PHY / [Zero Col]"},
+            )
+        self.assertIn("Phy", str(div_ctx.exception))
+        self.assertIn("Division by zero", str(div_ctx.exception))
+
+    def test_marksheet_formula_rejects_errors_and_injection_attempts(self) -> None:
+        cohort = parse_student_choices(_build_synthetic_google_form_csv(), "form.csv")
+        mm_bytes = _build_synthetic_master_marksheet_xlsx()
+
+        bad_formulas = [
+            ("", "empty"),
+            ("   ", "empty"),
+            ("ENG +", "Unexpected"),
+            ("(ENG + MATH", "closing"),
+            ("ENG + MATH)", "Unexpected"),
+            ("()", "Empty parentheses"),
+            ("ENG MATH", "Unexpected"),
+            ("4CL + ENG", "missing '*'"),
+            ("1.2.3 + ENG", "Malformed number"),
+            ("[Chin. (Total)", "Unclosed"),
+            ("[]", "Empty column"),
+            ("FOO + ENG", "Unknown column"),
+            ("[No Such Header]", "Unknown column"),
+            ("MAX()", "at least 2"),
+            ("MAX(ENG)", "at least 2"),
+            ("MIN(PHY)", "at least 2"),
+            ("AVG(CHIN)", "at least 2"),
+            ("MAX(ENG, )", "Trailing comma"),
+            ("SUM(ENG, MATH)", "Unknown function"),
+            ("ENG / 0", "Division by zero"),
+            ("ENG / (2 - 2)", "Division by zero"),
+            ("ENG + (10 / 0)", "Division by zero"),
+            # Code / attribute injection attempts
+            ("__import__('os')", "Invalid character"),
+            ("__import__('os').system('id')", "Invalid character"),
+            ("(1).__class__", "Invalid character"),
+            ("(1).__class__.__base__", "Invalid character"),
+            ("ENG.__class__", "Invalid identifier"),
+            ("eval('1+1')", "Invalid character"),
+            ("exec('x=1')", "Invalid character"),
+            ("open('/etc/passwd')", "Invalid character"),
+            ("eval(ENG)", "Unknown function"),
+            ("exec(ENG)", "Unknown function"),
+            ("open(ENG)", "Unknown function"),
+            ("ENG; import os", "Invalid character"),
+        ]
+        for expr, expected_frag in bad_formulas:
+            with self.subTest(expr=expr):
+                with self.assertRaises(ValueError) as ctx:
+                    parse_allocation_order(
+                        mm_bytes,
+                        "mm.xlsx",
+                        cohort["students"],
+                        cohort["subjects"],
+                        formula_overrides={"ICT": expr},
+                    )
+                msg = str(ctx.exception)
+                self.assertIn("ICT", msg)
+                self.assertIn(expected_frag.lower(), msg.lower())
+
+        # Unknown tie-breaker rejected clearly
+        with self.assertRaises(ValueError) as tb_ctx:
+            parse_allocation_order(
+                mm_bytes,
+                "mm.xlsx",
+                cohort["students"],
+                cohort["subjects"],
+                tie_breaker="NO_SUCH_COL",
+            )
+        self.assertIn("Tie-breaker", str(tb_ctx.exception))
+        self.assertIn("AVG", str(tb_ctx.exception))
+
+        # Unknown subject key in formula_overrides rejected clearly
+        with self.assertRaises(ValueError) as subj_ctx:
+            parse_allocation_order(
+                mm_bytes,
+                "mm.xlsx",
+                cohort["students"],
+                cohort["subjects"],
+                formula_overrides={"Astrology": "ENG + MATH"},
+            )
+        self.assertIn("Astrology", str(subj_ctx.exception))
+
+    def test_marksheet_custom_formulas_cli_and_xlsx_export(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            form_p = td_p / "form.csv"
+            mm_p = td_p / "marksheet.xlsx"
+            out_dir = td_p / "out"
+            form_p.write_bytes(_build_synthetic_google_form_csv())
+            mm_p.write_bytes(_build_synthetic_master_marksheet_xlsx())
+
+            rc = cli.main(
+                [
+                    str(form_p),
+                    "--order",
+                    str(mm_p),
+                    "--formula",
+                    "ICT=2 * CL + ENG + MATH",
+                    "--formula",
+                    "Econ=(CHIN + ENG) / 2 + MATH",
+                    "--tie-breaker",
+                    "PHY",
+                    "--exclude-missing-order",
+                    "--mode",
+                    "strict_merit",
+                    "--cap",
+                    "5",
+                    "--classes",
+                    "Phy=1",
+                    "--classes",
+                    "Chem=1",
+                    "--classes",
+                    "Bio=1",
+                    "--classes",
+                    "Econ=1",
+                    "--classes",
+                    "BAFS=1",
+                    "--classes",
+                    "Geog=1",
+                    "--classes",
+                    "Hist=1",
+                    "--classes",
+                    "C.Hist=1",
+                    "--classes",
+                    "ICT=1",
+                    "--out-dir",
+                    str(out_dir),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(summary["effective_order"]["is_customized"])
+            self.assertEqual(summary["effective_order"]["tie_breaker"], "PHY")
+            self.assertEqual(summary["effective_order"]["active_formulas"]["ICT"], "2 * CL + ENG + MATH")
+
+            sc = summary["scenarios"][0]
+            self.assertTrue(sc["formula_customized"])
+            xlsx_path = out_dir / f"{sc['slug']}.xlsx"
+            xlsx_bytes = xlsx_path.read_bytes()
+            self.assertTrue(verify_xlsx_bytes(xlsx_bytes))
+            sheets = dict(read_xlsx_sheets(xlsx_bytes))
+            flat_summary = "\n".join(str(cell) for row in sheets["Summary"] for cell in row if cell is not None)
+            self.assertIn("Marksheet Formula Rules (Custom)", flat_summary)
+            self.assertIn("2 * CL + ENG + MATH", flat_summary)
+            self.assertIn("(CHIN + ENG) / 2 + MATH", flat_summary)
+            self.assertIn("PHY", flat_summary)
+
+            # Invalid CLI formula exits cleanly with code 1
+            bad_rc = cli.main(
+                [
+                    str(form_p),
+                    "--order",
+                    str(mm_p),
+                    "--formula",
+                    "ICT=__import__('os')",
+                    "--out-dir",
+                    str(td_p / "bad_out"),
+                ]
+            )
+            self.assertEqual(bad_rc, 1)
 
 
 if __name__ == "__main__":

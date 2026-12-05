@@ -142,9 +142,12 @@
                 <span class="tag">Preferences only</span>
               </div>
 
-              <details id="orderFormulaDisclosure" class="disclosure" hidden>
-                <summary>Marksheet formulas</summary>
-                <div id="orderFormulaBody" class="disclosure__body formula-list"></div>
+              <details id="orderFormulaDisclosure" class="disclosure formula-disclosure" hidden>
+                <summary class="formula-disclosure__summary">
+                  <span>Formula rules</span>
+                  <span id="orderFormulaStatus" class="tag">Default</span>
+                </summary>
+                <div id="orderFormulaBody" class="disclosure__body formula-editor"></div>
               </details>
             </div>
           </div>
@@ -397,7 +400,10 @@
       <section id="resultsSection" class="results-section" aria-labelledby="resultsHeading" hidden>
         <div class="results-topbar">
           <div>
-            <h2 id="resultsHeading">Results</h2>
+            <div class="results-heading-row">
+              <h2 id="resultsHeading">Results</h2>
+              <span id="resultsStaleTag" class="tag tag--backup" title="Allocation inputs changed — run allocation again" hidden>Outdated</span>
+            </div>
             <p id="optimalityNote" class="optimality-note"></p>
           </div>
           <div class="export-bar">
@@ -688,6 +694,14 @@
                   </div>
 
                   <div id="s2OrderMeta" class="file-meta" aria-live="polite"></div>
+
+                  <details id="s2OrderFormulaDisclosure" class="disclosure formula-disclosure" hidden>
+                    <summary class="formula-disclosure__summary">
+                      <span>Formula rules</span>
+                      <span id="s2OrderFormulaStatus" class="tag">Default</span>
+                    </summary>
+                    <div id="s2OrderFormulaBody" class="disclosure__body formula-editor"></div>
+                  </details>
                 </div>
               </details>
             </div>

@@ -6,11 +6,25 @@ const DROP_NONE = "__NONE__";
 const ADD_EXTERNAL_3RD = "__EXTERNAL_3RD__";
 const PORTAL_BROADCAST_CHANNEL = "subject-allocator-portal";
 
+function createEmptyFormulaDraft() {
+  return {
+    formulas: {},
+    tieBreaker: "AVG",
+    error: "",
+    errorSubject: "",
+    lastSubject: null,
+    selStart: null,
+    selEnd: null,
+    busy: false,
+  };
+}
+
 const state = {
   activeStage: "initial", // "initial" | "appeals"
   cohort: null,           // Parsed cohort from /api/parse or /api/sample
   order: null,            // Parsed allocation order from /api/parse-order or /api/sample
   orderRawFile: null,     // { filename, base64 } or { filename, text } so changing format/type re-parses cleanly
+  orderFormulaDraft: createEmptyFormulaDraft(),
   excludedMap: {},        // id_str -> { id_str, class, num, name, chi_name, reason, excluded: bool }
   f4Repeaters: [],        // Array of F4 repeater / Tier-1 priority entrant student objects
   editingF4Idx: null,
@@ -20,6 +34,7 @@ const state = {
   scoringTarget: "both",                 // "both" | "linear" | "flat_top3_linear"
   subjectsConfig: [],
   results: null,          // Response from /api/solve
+  resultsStale: false,
   activeScenarioSlug: null,
   activeTab: "summary",
   setupCollapsed: false,
@@ -27,6 +42,7 @@ const state = {
   stage2: {
     baseline: null,
     orderRawFile: null,
+    orderFormulaDraft: createEmptyFormulaDraft(),
     capsOverride: {},
     blockSwapMode: "allow_block_swaps", // "allow_block_swaps" | "strict_lock"
     appealPriorityMode: "max_appeals",  // "max_appeals" | "merit_priority"
@@ -383,9 +399,18 @@ function computeLiveDemand(studentsList, subjects) {
 function applyCohort(cohortData) {
   state.cohort = cohortData;
   state.results = null;
+  state.resultsStale = false;
   state.activeScenarioSlug = null;
   state.order = null;
   state.orderRawFile = null;
+  state.orderFormulaDraft = createEmptyFormulaDraft();
+  const staleTag = $("resultsStaleTag");
+  if (staleTag) staleTag.hidden = true;
+  const s1Disc = $("orderFormulaDisclosure");
+  if (s1Disc) {
+    s1Disc.hidden = true;
+    s1Disc.open = false;
+  }
   state.excludedMap = {};
   state.f4Repeaters = [];
   state.editingF4Idx = null;
@@ -532,8 +557,419 @@ function buildSuggestedSubjectsConfig(cohortData, nBlocks, defaultCap) {
   });
 }
 
-function applyOrder(orderData) {
+export function insertFormulaToken(currentValue, token, start, end) {
+  const val = String(currentValue ?? "");
+  const tok = String(token ?? "").trim();
+  const s = typeof start === "number" && start >= 0 && start <= val.length ? start : val.length;
+  const e = typeof end === "number" && end >= s && end <= val.length ? end : s;
+  const before = val.slice(0, s);
+  const after = val.slice(e);
+  const isLeadingUnary = (before === "-" || before === "+");
+  const needSpaceBefore = before.length > 0 && !isLeadingUnary && !/[\s([]$/.test(before);
+  const needSpaceAfter = after.length > 0 && !/^[\s),\]+\-*/]/.test(after);
+  const chunk = `${needSpaceBefore ? " " : ""}${tok}${needSpaceAfter ? " " : ""}`;
+  const nextVal = `${before}${chunk}${after}`;
+  const cursor = before.length + (needSpaceBefore ? 1 : 0) + tok.length;
+  return { value: nextVal, cursor };
+}
+
+function normalizeFormulaClient(expr) {
+  const raw = String(expr ?? "").trim();
+  if (!raw) return "";
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === "[") {
+      let depth = 0;
+      const start = i;
+      while (i < raw.length) {
+        if (raw[i] === "[") depth += 1;
+        else if (raw[i] === "]") {
+          depth -= 1;
+          if (depth === 0) {
+            i += 1;
+            break;
+          }
+        }
+        i += 1;
+      }
+      out += raw.slice(start, i).replace(/\s+/g, " ").trim().toLowerCase();
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    out += ch.toUpperCase();
+    i += 1;
+  }
+  return out;
+}
+
+function getStage1OffSubjectsSet() {
+  const off = new Set();
+  for (const sc of state.subjectsConfig || []) {
+    if (sc && Number(sc.max_classes) === 0) off.add(sc.subject);
+  }
+  return off;
+}
+
+function setStage1ResultsStale(isStale) {
+  state.resultsStale = Boolean(isStale && state.results);
+  const tag = $("resultsStaleTag");
+  if (tag) tag.hidden = !state.resultsStale;
+}
+
+function syncFormulaDraftFromOrder(draft, order) {
+  const nextFormulas = {};
+  if (order && order.detected_format === "master_marksheet") {
+    const rules = order.formula_rules || [];
+    const actives = order.active_formulas || {};
+    const defaults = order.default_formulas || {};
+    const keys = rules.length > 0 ? rules.map((r) => r.subject) : Object.keys(defaults);
+    for (const subj of keys) {
+      nextFormulas[subj] = actives[subj] !== undefined ? String(actives[subj]) : String(defaults[subj] ?? "");
+    }
+    draft.formulas = nextFormulas;
+    draft.tieBreaker = String(order.tie_breaker || order.default_tie_breaker || "none");
+  } else {
+    draft.formulas = {};
+    draft.tieBreaker = "AVG";
+    draft.lastSubject = null;
+    draft.selStart = null;
+    draft.selEnd = null;
+  }
+  draft.error = "";
+  draft.errorSubject = "";
+}
+
+function getFormulaEditedCount(order) {
+  if (!order || order.detected_format !== "master_marksheet") return 0;
+  const rules = order.formula_rules || [];
+  let count = rules.filter((r) => Boolean(r.is_custom)).length;
+  const defTb = String(order.default_tie_breaker || ((order.available_columns || []).some((c) => c.token === "AVG") ? "AVG" : "none"));
+  const curTb = String(order.tie_breaker || defTb);
+  if (curTb !== defTb) count += 1;
+  return count;
+}
+
+function extractFormulaErrorSubject(message, subjects) {
+  const txt = String(message || "").trim();
+  const colonIdx = txt.indexOf(":");
+  if (colonIdx <= 0) return "";
+  const head = txt.slice(0, colonIdx).trim().toLowerCase();
+  const match = (subjects || []).find((s) => String(s).trim().toLowerCase() === head);
+  return match || "";
+}
+
+function buildFormulaOverridesPayload(order, draft) {
+  const rules = order.formula_rules || [];
+  const defaults = order.default_formulas || {};
+  const subjects = rules.length > 0 ? rules.map((r) => r.subject) : Object.keys(defaults);
+  const overrides = {};
+  for (const subj of subjects) {
+    const rawVal = String(draft.formulas[subj] ?? "").trim();
+    const defVal = String(defaults[subj] ?? "").trim();
+    if (!rawVal && defVal) {
+      overrides[subj] = "";
+    } else if (rawVal && normalizeFormulaClient(rawVal) !== normalizeFormulaClient(defVal)) {
+      overrides[subj] = rawVal;
+    }
+  }
+  const defTb = String(order.default_tie_breaker || "none");
+  const tieBreaker = String(draft.tieBreaker || defTb);
+  return { overrides, tieBreaker };
+}
+
+function isFormulaDraftAtDefaults(order, draft) {
+  const rules = order.formula_rules || [];
+  const defaults = order.default_formulas || {};
+  const subjects = rules.length > 0 ? rules.map((r) => r.subject) : Object.keys(defaults);
+  for (const subj of subjects) {
+    const rawVal = String(draft.formulas[subj] ?? "").trim();
+    const defVal = String(defaults[subj] ?? "").trim();
+    if (normalizeFormulaClient(rawVal) !== normalizeFormulaClient(defVal)) {
+      return false;
+    }
+  }
+  const defTb = String(order.default_tie_breaker || "none");
+  return String(draft.tieBreaker || defTb) === defTb;
+}
+
+function renderFormulaEditor({
+  scope,
+  disclosureEl,
+  statusEl,
+  bodyEl,
+  order,
+  draft,
+  canEdit,
+  offSubjects = new Set(),
+  preserveOpen = false,
+  onApply,
+  onReset,
+}) {
+  if (!disclosureEl || !bodyEl) return;
+  const rules = (order && order.formula_rules) || [];
+  const isMarksheet = Boolean(order && order.active && order.detected_format === "master_marksheet" && rules.length > 0);
+  if (!isMarksheet) {
+    disclosureEl.hidden = true;
+    disclosureEl.open = false;
+    bodyEl.innerHTML = "";
+    if (statusEl) {
+      statusEl.textContent = "Default";
+      statusEl.className = "tag";
+    }
+    return;
+  }
+
+  const wasHidden = disclosureEl.hidden;
+  disclosureEl.hidden = false;
+  if (wasHidden && !preserveOpen) {
+    disclosureEl.open = false;
+  }
+
+  const editedCount = getFormulaEditedCount(order);
+  if (statusEl) {
+    if (order.is_customized && editedCount > 0) {
+      statusEl.textContent = `${editedCount} edited`;
+      statusEl.className = "tag tag--accent";
+    } else if (order.is_customized) {
+      statusEl.textContent = "Custom";
+      statusEl.className = "tag tag--accent";
+    } else {
+      statusEl.textContent = "Default";
+      statusEl.className = "tag";
+    }
+  }
+
+  const availCols = order.available_columns || [];
+  const defaults = order.default_formulas || {};
+  const defTb = String(order.default_tie_breaker || (availCols.some((c) => c.token === "AVG") ? "AVG" : "none"));
+  const curDraftTb = String(draft.tieBreaker || order.tie_breaker || defTb);
+  const subjects = rules.map((r) => r.subject);
+
+  const chipsHtml = availCols.length > 0
+    ? `<div class="formula-chips" role="group" aria-label="Marksheet columns">
+        ${availCols
+          .map(
+            (col) =>
+              `<button type="button" class="formula-chip" data-formula-token="${escapeHtml(col.token)}" title="${escapeHtml(col.header || col.token)}" ${!canEdit || draft.busy ? "disabled" : ""}>${escapeHtml(col.token)}</button>`
+          )
+          .join("")}
+      </div>`
+    : "";
+
+  const rowsHtml = subjects
+    .map((subj, idx) => {
+      const inpId = `${scope}FormulaInput_${idx}`;
+      const defVal = String(defaults[subj] ?? "");
+      const curVal = draft.formulas[subj] !== undefined ? String(draft.formulas[subj]) : String((order.active_formulas || {})[subj] ?? defVal);
+      const isOff = offSubjects.has(subj);
+      const isEdited = normalizeFormulaClient(curVal) !== normalizeFormulaClient(defVal);
+      const isInvalid = Boolean(draft.errorSubject && draft.errorSubject === subj);
+      const offTag = isOff ? `<span class="tag tag--off">Off</span>` : "";
+      return `
+        <div class="formula-grid__row ${isOff ? "is-subject-off" : ""}" data-formula-subj="${escapeHtml(subj)}">
+          <label class="formula-grid__subj" for="${inpId}">
+            <span class="formula-grid__subj-name" title="${escapeHtml(subj)}">${escapeHtml(subj)}</span>
+            <span data-formula-off-slot="${escapeHtml(subj)}">${offTag}</span>
+          </label>
+          <input
+            id="${inpId}"
+            type="text"
+            class="input formula-grid__input ${isEdited ? "is-edited" : ""}"
+            data-formula-input="${escapeHtml(subj)}"
+            value="${escapeHtml(curVal)}"
+            placeholder="${escapeHtml(defVal || "AVG")}"
+            spellcheck="false"
+            autocomplete="off"
+            autocapitalize="off"
+            aria-invalid="${isInvalid ? "true" : "false"}"
+            ${!canEdit || draft.busy ? "disabled" : ""}
+          >
+        </div>
+      `;
+    })
+    .join("");
+
+  const tieOptions = [];
+  const hasAvg = availCols.some((c) => c.token === "AVG");
+  if (hasAvg) {
+    const avgCol = availCols.find((c) => c.token === "AVG");
+    tieOptions.push({ value: "AVG", label: "AVG", title: avgCol.header || "Average Score" });
+  }
+  tieOptions.push({ value: "none", label: "None", title: "Spreadsheet row order" });
+  for (const col of availCols) {
+    if (col.token === "AVG") continue;
+    tieOptions.push({ value: col.token, label: col.token, title: col.header || col.token });
+  }
+  const tieSelectId = `${scope}FormulaTieSelect`;
+  const tieSelectHtml = `
+    <select id="${tieSelectId}" class="select select--compact formula-footer__select" data-formula-tie ${!canEdit || draft.busy ? "disabled" : ""}>
+      ${tieOptions
+        .map(
+          (opt) =>
+            `<option value="${escapeHtml(opt.value)}" title="${escapeHtml(opt.title)}" ${curDraftTb === opt.value ? "selected" : ""}>${escapeHtml(opt.label)}</option>`
+        )
+        .join("")}
+    </select>
+  `;
+
+  const resetDisabled = !canEdit || draft.busy || (!order.is_customized && isFormulaDraftAtDefaults(order, draft));
+  const applyDisabled = !canEdit || draft.busy;
+  const errHidden = draft.error ? "" : "hidden";
+
+  bodyEl.innerHTML = `
+    ${chipsHtml}
+    <div class="formula-grid">${rowsHtml}</div>
+    <div class="formula-error" data-formula-error role="alert" ${errHidden}>${escapeHtml(draft.error || "")}</div>
+    <div class="formula-footer">
+      <div class="formula-footer__tie">
+        <label for="${tieSelectId}">Tie-break</label>
+        ${tieSelectHtml}
+      </div>
+      <div class="formula-footer__actions">
+        <button type="button" class="btn btn--sm" data-formula-reset ${resetDisabled ? "disabled" : ""}>Reset</button>
+        <button type="button" class="btn btn--sm btn--primary" data-formula-apply ${applyDisabled ? "disabled" : ""}>${draft.busy ? "Applying…" : "Apply"}</button>
+      </div>
+    </div>
+  `;
+
+  const resetBtn = bodyEl.querySelector("[data-formula-reset]");
+  const applyBtn = bodyEl.querySelector("[data-formula-apply]");
+  const errorBox = bodyEl.querySelector("[data-formula-error]");
+  const tieSel = bodyEl.querySelector("[data-formula-tie]");
+  const inputs = Array.from(bodyEl.querySelectorAll("input[data-formula-input]"));
+
+  const syncControlStates = () => {
+    if (resetBtn) {
+      resetBtn.disabled = !canEdit || draft.busy || (!order.is_customized && isFormulaDraftAtDefaults(order, draft));
+    }
+  };
+
+  const clearInlineError = () => {
+    if (!draft.error && !draft.errorSubject) return;
+    draft.error = "";
+    draft.errorSubject = "";
+    if (errorBox) {
+      errorBox.textContent = "";
+      errorBox.hidden = true;
+    }
+    inputs.forEach((inp) => inp.setAttribute("aria-invalid", "false"));
+  };
+
+  const trackSelection = (inp) => {
+    draft.lastSubject = inp.dataset.formulaInput;
+    draft.selStart = inp.selectionStart;
+    draft.selEnd = inp.selectionEnd;
+  };
+
+  const triggerApply = () => {
+    if (!canEdit || draft.busy || typeof onApply !== "function") return;
+    const { overrides, tieBreaker } = buildFormulaOverridesPayload(order, draft);
+    onApply(overrides, tieBreaker);
+  };
+
+  inputs.forEach((inp) => {
+    const subj = inp.dataset.formulaInput;
+    const defVal = String(defaults[subj] ?? "");
+    inp.addEventListener("focus", () => trackSelection(inp));
+    inp.addEventListener("click", () => trackSelection(inp));
+    inp.addEventListener("keyup", () => trackSelection(inp));
+    inp.addEventListener("select", () => trackSelection(inp));
+    inp.addEventListener("input", () => {
+      draft.formulas[subj] = inp.value;
+      trackSelection(inp);
+      inp.classList.toggle("is-edited", normalizeFormulaClient(inp.value) !== normalizeFormulaClient(defVal));
+      clearInlineError();
+      syncControlStates();
+    });
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        triggerApply();
+      }
+    });
+  });
+
+  bodyEl.querySelectorAll("button[data-formula-token]").forEach((chip) => {
+    chip.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+    });
+    chip.addEventListener("click", () => {
+      if (!canEdit || draft.busy) return;
+      const tok = chip.dataset.formulaToken;
+      let targetInp = inputs.find((inp) => inp.dataset.formulaInput === draft.lastSubject && !inp.disabled);
+      if (!targetInp) {
+        targetInp = inputs.find((inp) => !inp.disabled && !inp.closest(".is-subject-off")) || inputs.find((inp) => !inp.disabled);
+      }
+      if (!targetInp) return;
+      const subj = targetInp.dataset.formulaInput;
+      const isFocused = document.activeElement === targetInp;
+      const start = isFocused ? targetInp.selectionStart : (draft.lastSubject === subj ? draft.selStart : targetInp.value.length);
+      const end = isFocused ? targetInp.selectionEnd : (draft.lastSubject === subj ? draft.selEnd : targetInp.value.length);
+      const inserted = insertFormulaToken(targetInp.value, tok, start, end);
+      targetInp.value = inserted.value;
+      draft.formulas[subj] = inserted.value;
+      draft.lastSubject = subj;
+      draft.selStart = inserted.cursor;
+      draft.selEnd = inserted.cursor;
+      targetInp.focus();
+      try {
+        targetInp.setSelectionRange(inserted.cursor, inserted.cursor);
+      } catch (_) {
+        // Ignore selection range errors on unsupported inputs
+      }
+      const defVal = String(defaults[subj] ?? "");
+      targetInp.classList.toggle("is-edited", normalizeFormulaClient(inserted.value) !== normalizeFormulaClient(defVal));
+      clearInlineError();
+      syncControlStates();
+    });
+  });
+
+  if (tieSel) {
+    tieSel.addEventListener("change", () => {
+      draft.tieBreaker = tieSel.value;
+      clearInlineError();
+      syncControlStates();
+    });
+  }
+
+  if (applyBtn) {
+    applyBtn.addEventListener("click", triggerApply);
+  }
+
+  if (resetBtn) {
+    resetBtn.addEventListener("click", () => {
+      if (!canEdit || draft.busy || typeof onReset !== "function") return;
+      onReset();
+    });
+  }
+}
+
+function updateStage1FormulaOffStates() {
+  const bodyEl = $("orderFormulaBody");
+  if (!bodyEl) return;
+  const offSet = getStage1OffSubjectsSet();
+  bodyEl.querySelectorAll(".formula-grid__row[data-formula-subj]").forEach((row) => {
+    const subj = row.dataset.formulaSubj;
+    const isOff = offSet.has(subj);
+    row.classList.toggle("is-subject-off", isOff);
+    const slot = row.querySelector("[data-formula-off-slot]");
+    if (slot) {
+      slot.innerHTML = isOff ? `<span class="tag tag--off">Off</span>` : "";
+    }
+  });
+}
+
+function applyOrder(orderData, { preserveFormulaOpen = false, markStale = false } = {}) {
   state.order = orderData;
+  syncFormulaDraftFromOrder(state.orderFormulaDraft, orderData);
+  if (markStale) {
+    setStage1ResultsStale(true);
+  }
 
   // Automatically surface choices students absent from Master Marksheet / Allocation Order as excluded candidates
   let newlyFlagged = 0;
@@ -554,7 +990,7 @@ function applyOrder(orderData) {
     });
   }
 
-  renderOrderMeta();
+  renderOrderMeta({ preserveFormulaOpen });
   renderRepeatersUI();
   if (newlyFlagged > 0 || ((orderData && orderData.detected_priority_entrants) || []).some((p) => !p.in_choices)) {
     $("repeatersDisclosure").open = true;
@@ -564,16 +1000,97 @@ function applyOrder(orderData) {
   updateHeaderStatus();
 }
 
-function renderOrderMeta() {
+function renderStage1FormulaEditor({ preserveOpen = false } = {}) {
+  const canEdit = Boolean(state.orderRawFile || (state.order && state.order.order_source_id));
+  renderFormulaEditor({
+    scope: "s1",
+    disclosureEl: $("orderFormulaDisclosure"),
+    statusEl: $("orderFormulaStatus"),
+    bodyEl: $("orderFormulaBody"),
+    order: state.order,
+    draft: state.orderFormulaDraft,
+    canEdit,
+    offSubjects: getStage1OffSubjectsSet(),
+    preserveOpen,
+    onApply: handleApplyStage1Formulas,
+    onReset: handleResetStage1Formulas,
+  });
+}
+
+async function handleApplyStage1Formulas(formulaOverrides, tieBreaker) {
+  if (!state.cohort || !state.order) return;
+  const source = state.orderRawFile;
+  const sourceId = state.order.order_source_id;
+  if (!source && !sourceId) return;
+
+  state.orderFormulaDraft.busy = true;
+  state.orderFormulaDraft.error = "";
+  state.orderFormulaDraft.errorSubject = "";
+  renderStage1FormulaEditor({ preserveOpen: true });
+
+  try {
+    const payload = {
+      filename: (source && source.filename) || state.order.filename || "marksheet.xlsx",
+      students: state.cohort.students,
+      subjects: state.cohort.subjects,
+      format_hint: $("orderFormatSelect").value,
+      value_type: $("orderValueTypeSelect").value,
+      formula_overrides: formulaOverrides,
+      tie_breaker: tieBreaker,
+    };
+    if (source && source.base64) payload.content_base64 = source.base64;
+    else if (source && source.text !== undefined) payload.text = source.text;
+    else if (sourceId) payload.order_source_id = sourceId;
+
+    const data = await apiJson("/api/parse-order", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    state.orderFormulaDraft.busy = false;
+    applyOrder(data, { preserveFormulaOpen: true, markStale: true });
+    const disc = $("orderFormulaDisclosure");
+    if (disc) disc.open = true;
+  } catch (err) {
+    state.orderFormulaDraft.busy = false;
+    const msg = err && err.message ? err.message : "Invalid formula.";
+    state.orderFormulaDraft.error = msg;
+    state.orderFormulaDraft.errorSubject = extractFormulaErrorSubject(
+      msg,
+      (state.order.formula_rules || []).map((r) => r.subject)
+    );
+    renderStage1FormulaEditor({ preserveOpen: true });
+    const disc = $("orderFormulaDisclosure");
+    if (disc) disc.open = true;
+  }
+}
+
+async function handleResetStage1Formulas() {
+  if (!state.order) return;
+  const defTb = String(state.order.default_tie_breaker || "none");
+  if (state.order.is_customized) {
+    await handleApplyStage1Formulas({}, defTb);
+    return;
+  }
+  const defaults = state.order.default_formulas || {};
+  const next = {};
+  for (const r of state.order.formula_rules || []) {
+    next[r.subject] = String(defaults[r.subject] ?? "");
+  }
+  state.orderFormulaDraft.formulas = next;
+  state.orderFormulaDraft.tieBreaker = defTb;
+  state.orderFormulaDraft.error = "";
+  state.orderFormulaDraft.errorSubject = "";
+  renderStage1FormulaEditor({ preserveOpen: true });
+}
+
+function renderOrderMeta({ preserveFormulaOpen = false } = {}) {
   const el = $("orderMeta");
   const clearBtn = $("btnClearOrder");
-  const formulaDisc = $("orderFormulaDisclosure");
-  const formulaBody = $("orderFormulaBody");
 
   if (!state.order || !state.order.active) {
     el.innerHTML = `<span class="tag">Preferences only</span>`;
     clearBtn.disabled = true;
-    if (formulaDisc) formulaDisc.hidden = true;
+    renderStage1FormulaEditor({ preserveOpen: false });
     return;
   }
 
@@ -600,8 +1117,16 @@ function renderOrderMeta() {
   if (state.order.missing_from_order_ids && state.order.missing_from_order_ids.length > 0) {
     html += `<span class="tag tag--backup" title="Flagged under Repeaters & exclusions">${state.order.missing_from_order_ids.length} absent</span>`;
   }
-  if (state.order.has_overall_fallback) {
-    html += `<span class="tag">${state.order.detected_format === "master_marksheet" ? "Average tie-break" : "Overall fallback"}</span>`;
+  if (state.order.detected_format === "master_marksheet") {
+    if (state.order.is_customized) {
+      html += `<span class="tag tag--accent">Custom formulas</span>`;
+    }
+    const tb = state.order.tie_breaker;
+    if (tb && tb !== "none") {
+      html += `<span class="tag">Tie-break: ${escapeHtml(tb)}</span>`;
+    }
+  } else if (state.order.has_overall_fallback) {
+    html += `<span class="tag">Overall fallback</span>`;
   }
   if (state.order.unmatched_id_count > 0) {
     const preview = (state.order.unmatched_ids || []).slice(0, 5).join(", ");
@@ -609,25 +1134,7 @@ function renderOrderMeta() {
   }
   el.innerHTML = html;
 
-  // Formula rules summary when Master Marksheet is loaded
-  const rules = state.order.formula_rules || [];
-  if (formulaDisc && formulaBody && state.order.detected_format === "master_marksheet" && rules.length > 0) {
-    formulaDisc.hidden = false;
-    formulaBody.innerHTML =
-      rules
-        .map(
-          (r) => `
-            <div class="formula-row">
-              <strong>${escapeHtml(r.subject)}</strong>
-              <span class="formula-row__expr">${escapeHtml(r.formula)}</span>
-            </div>
-          `
-        )
-        .join("") +
-      `<div class="formula-row"><span>Tie-break order</span><span class="formula-row__expr">Subject score desc → Average Score desc → Row order</span></div>`;
-  } else if (formulaDisc) {
-    formulaDisc.hidden = true;
-  }
+  renderStage1FormulaEditor({ preserveOpen: preserveFormulaOpen });
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,7 +1623,7 @@ async function handleChoicesUpload(file) {
   }
 }
 
-async function parseOrderFromSource(source) {
+async function parseOrderFromSource(source, { resetFormulas = true } = {}) {
   if (!state.cohort) {
     showAlert("Load student choices first", "Upload a student choices file or load the sample cohort before applying an allocation order.");
     return;
@@ -1132,13 +1639,27 @@ async function parseOrderFromSource(source) {
     };
     if (source.base64) payload.content_base64 = source.base64;
     if (source.text !== undefined) payload.text = source.text;
+    if (
+      !resetFormulas
+      && state.order
+      && state.order.detected_format === "master_marksheet"
+      && state.order.is_customized
+      && (payload.format_hint === "auto" || payload.format_hint === "master_marksheet")
+    ) {
+      const { overrides, tieBreaker } = buildFormulaOverridesPayload(state.order, state.orderFormulaDraft);
+      payload.formula_overrides = overrides;
+      payload.tie_breaker = tieBreaker;
+    }
 
     const data = await apiJson("/api/parse-order", {
       method: "POST",
       body: JSON.stringify(payload),
     });
     state.orderRawFile = source;
-    applyOrder(data);
+    if (resetFormulas) {
+      state.orderFormulaDraft = createEmptyFormulaDraft();
+    }
+    applyOrder(data, { preserveFormulaOpen: !resetFormulas, markStale: Boolean(state.results) });
   } catch (err) {
     showAlert("Could not parse allocation order", err.message);
   }
@@ -1316,6 +1837,7 @@ function renderSubjectsConfigTable() {
     if (wasOff !== nowOff) {
       renderF4RanksGrid();
       renderF4Table();
+      updateStage1FormulaOffStates();
       scheduleLocalOfferedSubjectsSync({ immediate: false });
     }
   };
@@ -1471,6 +1993,7 @@ async function handleRunOptimize() {
     });
 
     state.results = result;
+    setStage1ResultsStale(false);
     const validSlugs = result.scenarios.map((s) => s.slug);
     if (!state.activeScenarioSlug || !validSlugs.includes(state.activeScenarioSlug)) {
       state.activeScenarioSlug = result.scenarios[0].slug;
@@ -2147,6 +2670,11 @@ async function proceedToStage2FromScenario(slug) {
         cohort: state.cohort,
       }),
     });
+    state.stage2.orderRawFile =
+      effectiveOrder && effectiveOrder.detected_format === "master_marksheet" && state.orderRawFile
+        ? { ...state.orderRawFile }
+        : null;
+    state.stage2.orderFormulaDraft = createEmptyFormulaDraft();
     applyStage2Baseline(data.baseline, []);
     setActiveStage("appeals", true);
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -2155,11 +2683,12 @@ async function proceedToStage2FromScenario(slug) {
   }
 }
 
-function applyStage2Baseline(baseline, initialAppeals = null) {
+function applyStage2Baseline(baseline, initialAppeals = null, { preserveFormulaOpen = false } = {}) {
   state.stage2.baseline = baseline;
   state.stage2.capsOverride = {};
   state.stage2.results = null;
   state.stage2.editingIdx = null;
+  syncFormulaDraftFromOrder(state.stage2.orderFormulaDraft, baseline ? baseline.order : null);
   if (initialAppeals !== null) {
     state.stage2.appeals = initialAppeals;
   }
@@ -2204,7 +2733,7 @@ function applyStage2Baseline(baseline, initialAppeals = null) {
     $("s2BaselineWarnings").hidden = true;
   }
 
-  renderS2OrderMeta();
+  renderS2OrderMeta({ preserveFormulaOpen });
   renderS2CapsTable();
   $("s2CapsDisclosure").hidden = false;
   $("s2AppealsBand").hidden = false;
@@ -2219,13 +2748,102 @@ function applyStage2Baseline(baseline, initialAppeals = null) {
   updateHeaderStatus();
 }
 
-function renderS2OrderMeta() {
+function renderStage2FormulaEditor({ preserveOpen = false } = {}) {
+  const b = state.stage2.baseline;
+  const ord = b && b.order ? b.order : null;
+  const canEdit = Boolean(state.stage2.orderRawFile || (ord && ord.order_source_id));
+  renderFormulaEditor({
+    scope: "s2",
+    disclosureEl: $("s2OrderFormulaDisclosure"),
+    statusEl: $("s2OrderFormulaStatus"),
+    bodyEl: $("s2OrderFormulaBody"),
+    order: ord,
+    draft: state.stage2.orderFormulaDraft,
+    canEdit,
+    offSubjects: new Set(),
+    preserveOpen,
+    onApply: handleApplyStage2Formulas,
+    onReset: handleResetStage2Formulas,
+  });
+}
+
+async function handleApplyStage2Formulas(formulaOverrides, tieBreaker) {
+  const b = state.stage2.baseline;
+  const ord = b && b.order ? b.order : null;
+  if (!b || !ord) return;
+  const source = state.stage2.orderRawFile;
+  const sourceId = ord.order_source_id;
+  if (!source && !sourceId) return;
+
+  state.stage2.orderFormulaDraft.busy = true;
+  state.stage2.orderFormulaDraft.error = "";
+  state.stage2.orderFormulaDraft.errorSubject = "";
+  renderStage2FormulaEditor({ preserveOpen: true });
+
+  try {
+    const payload = {
+      baseline: b,
+      filename: (source && source.filename) || ord.filename || "marksheet.xlsx",
+      format_hint: $("s2OrderFormatSelect").value,
+      value_type: $("s2OrderValueTypeSelect").value,
+      formula_overrides: formulaOverrides,
+      tie_breaker: tieBreaker,
+    };
+    if (source && source.base64) payload.content_base64 = source.base64;
+    else if (source && source.text !== undefined) payload.text = source.text;
+    else if (sourceId) payload.order_source_id = sourceId;
+
+    const data = await apiJson("/api/stage2/attach-order", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    state.stage2.orderFormulaDraft.busy = false;
+    applyStage2Baseline(data.baseline, null, { preserveFormulaOpen: true });
+    const disc = $("s2OrderFormulaDisclosure");
+    if (disc) disc.open = true;
+  } catch (err) {
+    state.stage2.orderFormulaDraft.busy = false;
+    const msg = err && err.message ? err.message : "Invalid formula.";
+    state.stage2.orderFormulaDraft.error = msg;
+    state.stage2.orderFormulaDraft.errorSubject = extractFormulaErrorSubject(
+      msg,
+      (ord.formula_rules || []).map((r) => r.subject)
+    );
+    renderStage2FormulaEditor({ preserveOpen: true });
+    const disc = $("s2OrderFormulaDisclosure");
+    if (disc) disc.open = true;
+  }
+}
+
+async function handleResetStage2Formulas() {
+  const b = state.stage2.baseline;
+  const ord = b && b.order ? b.order : null;
+  if (!b || !ord) return;
+  const defTb = String(ord.default_tie_breaker || "none");
+  if (ord.is_customized) {
+    await handleApplyStage2Formulas({}, defTb);
+    return;
+  }
+  const defaults = ord.default_formulas || {};
+  const next = {};
+  for (const r of ord.formula_rules || []) {
+    next[r.subject] = String(defaults[r.subject] ?? "");
+  }
+  state.stage2.orderFormulaDraft.formulas = next;
+  state.stage2.orderFormulaDraft.tieBreaker = defTb;
+  state.stage2.orderFormulaDraft.error = "";
+  state.stage2.orderFormulaDraft.errorSubject = "";
+  renderStage2FormulaEditor({ preserveOpen: true });
+}
+
+function renderS2OrderMeta({ preserveFormulaOpen = false } = {}) {
   const b = state.stage2.baseline;
   const el = $("s2OrderMeta");
   const clearBtn = $("btnS2ClearOrder");
   if (!b || !b.order || !b.order.active) {
     el.innerHTML = `<span class="tag">No order attached</span>`;
     clearBtn.disabled = true;
+    renderStage2FormulaEditor({ preserveOpen: false });
     return;
   }
   clearBtn.disabled = false;
@@ -2238,11 +2856,21 @@ function renderS2OrderMeta() {
     f4_priority_only: "F4 priority",
   };
   const fmtLabel = fmtNames[ord.detected_format] || ord.detected_format;
-  el.innerHTML = `
+  let html = `
     <span class="tag tag--accent">${escapeHtml(ord.filename || "Allocation order")}</span>
     <span class="tag">${escapeHtml(fmtLabel)}</span>
     <span class="tag">${ord.total_matched_students}/${b.total_students} matched</span>
   `;
+  if (ord.detected_format === "master_marksheet") {
+    if (ord.is_customized) {
+      html += `<span class="tag tag--accent">Custom formulas</span>`;
+    }
+    if (ord.tie_breaker && ord.tie_breaker !== "none") {
+      html += `<span class="tag">Tie-break: ${escapeHtml(ord.tie_breaker)}</span>`;
+    }
+  }
+  el.innerHTML = html;
+  renderStage2FormulaEditor({ preserveOpen: preserveFormulaOpen });
 }
 
 function renderS2CapsTable() {
@@ -2630,6 +3258,8 @@ async function handleS2Round1Upload(file) {
       method: "POST",
       body: JSON.stringify({ filename: file.name, content_base64: b64 }),
     });
+    state.stage2.orderRawFile = null;
+    state.stage2.orderFormulaDraft = createEmptyFormulaDraft();
     applyStage2Baseline(data.baseline, []);
   } catch (err) {
     showAlert("Could not parse Round 1 result file", err.message);
@@ -2654,7 +3284,7 @@ async function handleS2ChoicesUpload(file) {
   }
 }
 
-async function parseS2OrderFromSource(source) {
+async function parseS2OrderFromSource(source, { resetFormulas = true } = {}) {
   if (!state.stage2.baseline) {
     showAlert("Load Round 1 baseline first", "Upload a Round 1 result file or proceed from Stage 1 before attaching allocation order.");
     return;
@@ -2669,12 +3299,27 @@ async function parseS2OrderFromSource(source) {
     };
     if (source.base64) payload.content_base64 = source.base64;
     if (source.text !== undefined) payload.text = source.text;
+    const prevOrd = state.stage2.baseline.order;
+    if (
+      !resetFormulas
+      && prevOrd
+      && prevOrd.detected_format === "master_marksheet"
+      && prevOrd.is_customized
+      && (payload.format_hint === "auto" || payload.format_hint === "master_marksheet")
+    ) {
+      const { overrides, tieBreaker } = buildFormulaOverridesPayload(prevOrd, state.stage2.orderFormulaDraft);
+      payload.formula_overrides = overrides;
+      payload.tie_breaker = tieBreaker;
+    }
     const data = await apiJson("/api/stage2/attach-order", {
       method: "POST",
       body: JSON.stringify(payload),
     });
     state.stage2.orderRawFile = source;
-    applyStage2Baseline(data.baseline, null);
+    if (resetFormulas) {
+      state.stage2.orderFormulaDraft = createEmptyFormulaDraft();
+    }
+    applyStage2Baseline(data.baseline, null, { preserveFormulaOpen: !resetFormulas });
   } catch (err) {
     showAlert("Could not attach allocation order", err.message);
   }
@@ -2757,6 +3402,8 @@ async function handleS2LoadSample() {
   btn.innerHTML = `<span class="btn__spinner" aria-hidden="true"></span>Loading sample...`;
   try {
     const data = await apiJson("/api/stage2/sample");
+    state.stage2.orderRawFile = null;
+    state.stage2.orderFormulaDraft = createEmptyFormulaDraft();
     setActiveStage("appeals", true);
     applyStage2Baseline(data.baseline, data.appeals || []);
   } catch (err) {
@@ -4036,10 +4683,10 @@ function init() {
   $("f4Ext3Input").addEventListener("input", updateF4RankHighlights);
 
   $("orderFormatSelect").addEventListener("change", () => {
-    if (state.orderRawFile) parseOrderFromSource(state.orderRawFile);
+    if (state.orderRawFile) parseOrderFromSource(state.orderRawFile, { resetFormulas: false });
   });
   $("orderValueTypeSelect").addEventListener("change", () => {
-    if (state.orderRawFile) parseOrderFromSource(state.orderRawFile);
+    if (state.orderRawFile) parseOrderFromSource(state.orderRawFile, { resetFormulas: false });
   });
   $("btnApplyPasteOrder").addEventListener("click", () => {
     const text = $("orderPasteInput").value.trim();
@@ -4048,12 +4695,14 @@ function init() {
       return;
     }
     $("orderPasteHelper").textContent = "";
-    parseOrderFromSource({ filename: "pasted_order.csv", text });
+    parseOrderFromSource({ filename: "pasted_order.csv", text }, { resetFormulas: true });
   });
   $("btnClearOrder").addEventListener("click", () => {
     state.order = null;
     state.orderRawFile = null;
+    state.orderFormulaDraft = createEmptyFormulaDraft();
     $("orderPasteInput").value = "";
+    setStage1ResultsStale(Boolean(state.results));
     renderOrderMeta();
     renderOrderPriorityHint();
   });
@@ -4074,6 +4723,7 @@ function init() {
     renderSubjectsConfigTable();
     renderF4RanksGrid();
     renderF4Table();
+    updateStage1FormulaOffStates();
     updateCapacitySummary();
     scheduleLocalOfferedSubjectsSync({ immediate: true });
   });
@@ -4122,14 +4772,15 @@ function init() {
   });
 
   $("s2OrderFormatSelect").addEventListener("change", () => {
-    if (state.stage2.orderRawFile) parseS2OrderFromSource(state.stage2.orderRawFile);
+    if (state.stage2.orderRawFile) parseS2OrderFromSource(state.stage2.orderRawFile, { resetFormulas: false });
   });
   $("s2OrderValueTypeSelect").addEventListener("change", () => {
-    if (state.stage2.orderRawFile) parseS2OrderFromSource(state.stage2.orderRawFile);
+    if (state.stage2.orderRawFile) parseS2OrderFromSource(state.stage2.orderRawFile, { resetFormulas: false });
   });
   $("btnS2ClearOrder").addEventListener("click", async () => {
     if (!state.stage2.baseline) return;
     state.stage2.orderRawFile = null;
+    state.stage2.orderFormulaDraft = createEmptyFormulaDraft();
     try {
       const data = await apiJson("/api/stage2/attach-order", {
         method: "POST",

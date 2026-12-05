@@ -66,6 +66,28 @@ def _parse_block_cap_override(spec: str) -> tuple[str, int]:
     return lhs, cap_v
 
 
+def _parse_formula_override(spec: str) -> tuple[str, str]:
+    """Parse 'ICT=2 * CL + ENG + MATH' into (subject, expr)."""
+    if "=" not in spec:
+        raise ValueError(f"Invalid --formula override '{spec}'. Expected Subject=Expression.")
+    subj, expr = spec.split("=", 1)
+    subj = subj.strip()
+    expr = expr.strip()
+    if not subj or not expr:
+        raise ValueError(f"Invalid --formula override '{spec}'. Both subject and expression are required.")
+    return subj, expr
+
+
+def _collect_formula_overrides(specs: list[str]) -> dict[str, str] | None:
+    if not specs:
+        return None
+    out: dict[str, str] = {}
+    for spec in specs:
+        subj, expr = _parse_formula_override(spec)
+        out[subj] = expr
+    return out
+
+
 def _run_stage2_appeals_cli(args: argparse.Namespace) -> int:
     if not args.round1:
         print("Error: --round1 <file> is required when running Stage 2 appeals.", file=sys.stderr)
@@ -96,20 +118,31 @@ def _run_stage2_appeals_cli(args: argparse.Namespace) -> int:
         if not ord_path.is_file():
             print(f"Error: Allocation order file not found: {ord_path}", file=sys.stderr)
             return 1
-        order_data = parse_allocation_order(
-            ord_path.read_bytes(),
-            ord_path.name,
-            baseline["students"],
-            baseline["subjects"],
-            format_hint=args.order_format,
-            value_type=args.order_type,
-        )
+        try:
+            formula_overrides = _collect_formula_overrides(args.formula)
+            order_data = parse_allocation_order(
+                ord_path.read_bytes(),
+                ord_path.name,
+                baseline["students"],
+                baseline["subjects"],
+                format_hint=args.order_format,
+                value_type=args.order_type,
+                formula_overrides=formula_overrides,
+                tie_breaker=args.tie_breaker,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         from allocator.parsers import attach_order_to_baseline
 
         attach_order_to_baseline(baseline, order_data)
+        custom_note = ""
+        if order_data.get("is_customized"):
+            n_cust = sum(1 for r in (order_data.get("formula_rules") or []) if r.get("is_custom"))
+            custom_note = f" [custom formulas: {n_cust} edited, tie-break={order_data.get('tie_breaker')}]"
         print(
             f"Loaded allocation order ({order_data['detected_format']}): "
-            f"{order_data['total_matched_students']}/{baseline['total_students']} students matched."
+            f"{order_data['total_matched_students']}/{baseline['total_students']} students matched.{custom_note}"
         )
 
     appeals_list: list[dict[str, Any]] = []
@@ -231,6 +264,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Allocation order file format (default: auto; supports master_marksheet, matrix, ordered_lists)",
     )
     parser.add_argument(
+        "--formula",
+        action="append",
+        default=[],
+        help="Override Master Marksheet formula for a subject, e.g. --formula 'ICT=2 * CL + ENG + MATH'",
+    )
+    parser.add_argument(
+        "--tie-breaker",
+        default=None,
+        help="Master Marksheet tie-breaker column token (default: AVG), e.g. AVG, CHIN, or none",
+    )
+    parser.add_argument(
         "--exclude-missing-order",
         action="store_true",
         help="Automatically exclude F3 students present in choices but absent from the Master Marksheet / Order file",
@@ -336,17 +380,28 @@ def main(argv: list[str] | None = None) -> int:
         if not ord_path.is_file():
             print(f"Error: Allocation order file not found: {ord_path}", file=sys.stderr)
             return 1
-        order_data = parse_allocation_order(
-            ord_path.read_bytes(),
-            ord_path.name,
-            parsed["students"],
-            parsed["subjects"],
-            format_hint=args.order_format,
-            value_type=args.order_type,
-        )
+        try:
+            formula_overrides = _collect_formula_overrides(args.formula)
+            order_data = parse_allocation_order(
+                ord_path.read_bytes(),
+                ord_path.name,
+                parsed["students"],
+                parsed["subjects"],
+                format_hint=args.order_format,
+                value_type=args.order_type,
+                formula_overrides=formula_overrides,
+                tie_breaker=args.tie_breaker,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        custom_note = ""
+        if order_data.get("is_customized"):
+            n_cust = sum(1 for r in (order_data.get("formula_rules") or []) if r.get("is_custom"))
+            custom_note = f" [custom formulas: {n_cust} edited, tie-break={order_data.get('tie_breaker')}]"
         print(
             f"Loaded allocation order ({order_data['detected_format']}): "
-            f"{order_data['total_matched_students']}/{parsed['total_students']} students matched."
+            f"{order_data['total_matched_students']}/{parsed['total_students']} students matched.{custom_note}"
         )
 
     excluded_ids: list[str] = []

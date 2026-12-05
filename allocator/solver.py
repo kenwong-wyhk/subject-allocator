@@ -1437,6 +1437,11 @@ def package_scenario_result(
     excluded_subjects: list[str] | None = None,
     excluded_students: list[dict[str, Any]] | None = None,
     f4_repeaters_count: int = 0,
+    merit_format: str | None = None,
+    formula_rules: list[dict[str, Any]] | None = None,
+    active_formulas: dict[str, str] | None = None,
+    tie_breaker: str | None = None,
+    formula_customized: bool = False,
 ) -> dict[str, Any]:
     """Assemble full structured dashboard & export payload for one solved scenario."""
     n_blocks = len(block_names)
@@ -1772,6 +1777,11 @@ def package_scenario_result(
         "rank_counts": {k: v for k, v in rank_counts.items() if v > 0},
         "merit_active": merit_active,
         "merit_value_type": merit_value_type if merit_active else None,
+        "merit_format": merit_format if merit_active else None,
+        "formula_rules": list(formula_rules or []) if (merit_active and formula_rules) else [],
+        "active_formulas": dict(active_formulas or {}) if (merit_active and active_formulas) else {},
+        "tie_breaker": tie_breaker if (merit_active and formula_rules) else None,
+        "formula_customized": bool(formula_customized) if (merit_active and formula_rules) else False,
         "justified_envy_count": len(envy_list),
         "justified_envy_details": envy_summary,
         "subject_cutoffs": subject_cutoffs,
@@ -1926,6 +1936,12 @@ def solve_scenarios(
     order_ranks = order_data.get("order_ranks") if order_data and order_data.get("active") else None
     order_raw = order_data.get("order_raw") if order_data and order_data.get("active") else None
     merit_value_type = (order_data.get("value_type") or "rank") if order_data else "rank"
+    merit_format = order_data.get("detected_format") if (order_data and order_data.get("active")) else None
+    is_mm_order = bool(order_data and order_data.get("active") and merit_format == "master_marksheet")
+    mm_formula_rules = list(order_data.get("formula_rules") or []) if is_mm_order else []
+    mm_active_formulas = dict(order_data.get("active_formulas") or {}) if is_mm_order else {}
+    mm_tie_breaker = order_data.get("tie_breaker") if is_mm_order else None
+    mm_formula_customized = bool(order_data.get("is_customized")) if is_mm_order else False
     merit_mat, merit_active = _build_merit_matrix(students, subjects, order_ranks)
 
     scenarios: list[dict[str, Any]] = []
@@ -2212,6 +2228,11 @@ def solve_scenarios(
                         excluded_subjects=excluded_subjects,
                         excluded_students=excluded_students_list,
                         f4_repeaters_count=f4_repeaters_count,
+                        merit_format=merit_format,
+                        formula_rules=mm_formula_rules,
+                        active_formulas=mm_active_formulas,
+                        tie_breaker=mm_tie_breaker,
+                        formula_customized=mm_formula_customized,
                     )
                 )
         else:
@@ -2303,6 +2324,11 @@ def solve_scenarios(
                     excluded_subjects=excluded_subjects,
                     excluded_students=excluded_students_list,
                     f4_repeaters_count=f4_repeaters_count,
+                    merit_format=merit_format,
+                    formula_rules=mm_formula_rules,
+                    active_formulas=mm_active_formulas,
+                    tie_breaker=mm_tie_breaker,
+                    formula_customized=mm_formula_customized,
                 )
             )
 

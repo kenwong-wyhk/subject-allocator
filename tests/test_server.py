@@ -389,6 +389,225 @@ class TestHttpServer(unittest.TestCase):
         self.assertEqual(sc["justified_envy_count"], 0)
         self.assertEqual(solved["effective_order"]["order_ranks"]["7801"]["Phy"], 1)
 
+    def test_marksheet_custom_formulas_http_roundtrip_and_stage2_handoff(self) -> None:
+        from allocator.exporter import verify_xlsx_bytes
+        from allocator.parsers import read_xlsx_sheets
+        from tests.test_repeaters_marksheet import (
+            _build_synthetic_google_form_csv,
+            _build_synthetic_master_marksheet_xlsx,
+        )
+
+        # 1. Load choices (7 students; 90007 missing from marksheet)
+        status, body, _ = self._post_json(
+            "/api/parse",
+            {
+                "filename": "google_form.csv",
+                "content_base64": base64.b64encode(_build_synthetic_google_form_csv()).decode("ascii"),
+            },
+        )
+        self.assertEqual(status, 200)
+        cohort = json.loads(body)
+        mm_b64 = base64.b64encode(_build_synthetic_master_marksheet_xlsx()).decode("ascii")
+
+        # 2. Invalid formula & injection attempts return HTTP 400 naming subject
+        for bad_expr in ("UNKNOWN_COL + ENG", "ENG / 0", "__import__('os')", "(1).__class__"):
+            with self.assertRaises(urllib.error.HTTPError) as http_err:
+                self._post_json(
+                    "/api/parse-order",
+                    {
+                        "filename": "mm.xlsx",
+                        "content_base64": mm_b64,
+                        "students": cohort["students"],
+                        "subjects": cohort["subjects"],
+                        "formula_overrides": {"Econ": bad_expr},
+                    },
+                )
+            try:
+                self.assertEqual(http_err.exception.code, 400)
+                err_payload = json.loads(http_err.exception.read().decode("utf-8"))
+                self.assertIn("Econ", err_payload["error"])
+            finally:
+                http_err.exception.close()
+
+        # 3. Default /api/parse-order (Econ tie: 90004 & 90005 both 300; AVG breaks tie -> 90005 #3, 90004 #4)
+        status, body, _ = self._post_json(
+            "/api/parse-order",
+            {
+                "filename": "mm.xlsx",
+                "content_base64": mm_b64,
+                "students": cohort["students"],
+                "subjects": cohort["subjects"],
+            },
+        )
+        self.assertEqual(status, 200)
+        def_order = json.loads(body)
+        self.assertFalse(def_order["is_customized"])
+        self.assertEqual(def_order["tie_breaker"], "AVG")
+        self.assertIn("CHIN", [c["token"] for c in def_order["available_columns"]])
+        self.assertLess(def_order["order_ranks"]["90005"]["Econ"], def_order["order_ranks"]["90004"]["Econ"])
+
+        # 4. Solve Stage 1 with fixed block layout (Phy/Econ/Geog in X1, Chem/BAFS/Hist in X2, Bio/ICT/C.Hist in X3)
+        # and Econ cap=1 so ONLY 90004 and 90005 (both rank Econ 1st, tied at 300) compete for the Econ seat!
+        # With default AVG tie-break, 90005 (Avg=80) wins over 90004 (Avg=75).
+        block_slot = {
+            "Phy": [0], "Econ": [0], "Geog": [0],
+            "Chem": [1], "BAFS": [1], "Hist": [1],
+            "Bio": [2], "ICT": [2], "C.Hist": [2],
+        }
+        cfg = {
+            "block_names": ["X1", "X2", "X3"],
+            "allocation_mode": "strict_merit",
+            "scoring_target": "linear",
+            "subjects_config": [
+                {
+                    "subject": s,
+                    "min_classes": 1,
+                    "max_classes": 1,
+                    "max_class_size": 1 if s == "Econ" else 6,
+                    "block_rule": "any",
+                    "allowed_blocks": block_slot[s],
+                }
+                for s in cohort["subjects"]
+            ],
+            "excluded_ids": def_order["missing_from_order_ids"],
+        }
+        status, body, _ = self._post_json(
+            "/api/solve",
+            {"students": cohort["students"], "subjects": cohort["subjects"], "config": cfg, "order": def_order},
+        )
+        self.assertEqual(status, 200)
+        def_solved = json.loads(body)
+        def_econ_winners = sorted(
+            st["id_str"]
+            for st in def_solved["scenarios"][0]["students"]
+            if any(a["subject"] == "Econ" for a in st["assignments"])
+        )
+        self.assertEqual(def_econ_winners, ["90005"])
+
+        # 5. Now re-solve with formula_overrides directly on /api/solve (re-parsing via cached order_source_id):
+        # Econ = PHY -> 90004 (Phy=72) beats 90005 (Phy=68), flipping the Econ seat & cut-off!
+        status, body, _ = self._post_json(
+            "/api/solve",
+            {
+                "students": cohort["students"],
+                "subjects": cohort["subjects"],
+                "config": cfg,
+                "order": def_order,
+                "formula_overrides": {"Econ": "PHY", "ICT": "2 * CL + ENG + MATH"},
+                "tie_breaker": "none",
+            },
+        )
+        self.assertEqual(status, 200)
+        cust_solved = json.loads(body)
+        cust_sc = cust_solved["scenarios"][0]
+        self.assertTrue(cust_sc["formula_customized"])
+        self.assertEqual(cust_sc["tie_breaker"], "none")
+        self.assertEqual(cust_sc["active_formulas"]["Econ"], "PHY")
+        cust_econ_winners = sorted(
+            st["id_str"]
+            for st in cust_sc["students"]
+            if any(a["subject"] == "Econ" for a in st["assignments"])
+        )
+        self.assertEqual(cust_econ_winners, ["90004"])
+        econ_cut = next(c for c in cust_sc["subject_cutoffs"] if c["subject"] == "Econ")
+        self.assertEqual(econ_cut["cutoff_raw"], 72)
+
+        # Invalid formula_overrides on /api/solve returns 400
+        with self.assertRaises(urllib.error.HTTPError) as solve_err:
+            self._post_json(
+                "/api/solve",
+                {
+                    "students": cohort["students"],
+                    "subjects": cohort["subjects"],
+                    "config": cfg,
+                    "order": def_order,
+                    "formula_overrides": {"Econ": "BAD_TOKEN + 1"},
+                },
+            )
+        try:
+            self.assertEqual(solve_err.exception.code, 400)
+        finally:
+            solve_err.exception.close()
+
+        # 6. Export Stage 1 .xlsx via GET run_id and verify custom formulas recorded in Summary sheet
+        status, xlsx_bytes, _ = self._get(f"/api/export/xlsx?run_id={cust_solved['run_id']}&scenario={cust_sc['slug']}")
+        self.assertEqual(status, 200)
+        self.assertTrue(verify_xlsx_bytes(xlsx_bytes))
+        sheets = dict(read_xlsx_sheets(xlsx_bytes))
+        flat_sum = "\n".join(str(c) for row in sheets["Summary"] for c in row if c is not None)
+        self.assertIn("Marksheet Formula Rules (Custom)", flat_sum)
+        self.assertIn("2 * CL + ENG + MATH", flat_sum)
+        self.assertIn("None (row order)", flat_sum)
+
+        # POST /api/export/xlsx with new formula_overrides also works & updates Summary
+        status, xlsx_override, _ = self._post_json(
+            "/api/export/xlsx",
+            {
+                "run_id": cust_solved["run_id"],
+                "scenario": cust_sc["slug"],
+                "formula_overrides": {"ICT": "AVG(CL, ENG) + MATH"},
+            },
+        )
+        self.assertEqual(status, 200)
+        sheets_ov = dict(read_xlsx_sheets(xlsx_override))
+        flat_ov = "\n".join(str(c) for row in sheets_ov["Summary"] for c in row if c is not None)
+        self.assertIn("AVG(CL, ENG) + MATH", flat_ov)
+
+        # 7. Stage 1 -> Stage 2 live handoff retains custom priority ranks & formulas automatically
+        status, body, _ = self._post_json(
+            "/api/stage2/baseline-from-scenario",
+            {"scenario": cust_sc, "order": cust_solved["effective_order"], "cohort": cohort},
+        )
+        self.assertEqual(status, 200)
+        baseline = json.loads(body)["baseline"]
+        self.assertTrue(baseline["merit_active"])
+        self.assertTrue(baseline["order"]["is_customized"])
+        self.assertEqual(baseline["order"]["active_formulas"]["Econ"], "PHY")
+        self.assertLess(baseline["order"]["order_ranks"]["90004"]["Econ"], baseline["order"]["order_ranks"]["90005"]["Econ"])
+
+        # 8. Stage 2 standalone /api/stage2/attach-order with custom formula & /api/stage2/solve
+        status, body, _ = self._post_json(
+            "/api/stage2/attach-order",
+            {
+                "baseline": baseline,
+                "filename": "mm.xlsx",
+                "content_base64": mm_b64,
+                "formula_overrides": {"Econ": "CHIN"},
+                "tie_breaker": "AVG",
+            },
+        )
+        self.assertEqual(status, 200)
+        s2_att = json.loads(body)
+        self.assertTrue(s2_att["order"]["is_customized"])
+        self.assertEqual(s2_att["order"]["active_formulas"]["Econ"], "CHIN")
+        # With Econ = CHIN, 90005 (Chin=145) is rank #1!
+        self.assertEqual(s2_att["order"]["order_ranks"]["90005"]["Econ"], 1)
+
+        # Stage 2 /api/stage2/solve with formula_overrides updates Stage 2 merit & exports formulas
+        status, body, _ = self._post_json(
+            "/api/stage2/solve",
+            {
+                "baseline": s2_att["baseline"],
+                "appeals": [],
+                "appeal_priority_mode": "merit_priority",
+                "formula_overrides": {"ICT": "3 * CL + ENG"},
+                "tie_breaker": "CHIN",
+            },
+        )
+        self.assertEqual(status, 200)
+        s2_res = json.loads(body)
+        self.assertTrue(s2_res["formula_customized"])
+        self.assertEqual(s2_res["tie_breaker"], "CHIN")
+        self.assertEqual(s2_res["active_formulas"]["ICT"], "3 * CL + ENG")
+
+        status, s2_xlsx, _ = self._get(f"/api/stage2/export/xlsx?run_id={s2_res['run_id']}")
+        self.assertEqual(status, 200)
+        self.assertTrue(verify_xlsx_bytes(s2_xlsx))
+        s2_sheets = dict(read_xlsx_sheets(s2_xlsx))
+        flat_s2 = "\n".join(str(c) for row in s2_sheets["Appeal_Summary"] for c in row if c is not None)
+        self.assertIn("Marksheet Formula Rules (Custom)", flat_s2)
+        self.assertIn("3 * CL + ENG", flat_s2)
+
 
 if __name__ == "__main__":
     unittest.main()

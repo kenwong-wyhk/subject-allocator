@@ -123,6 +123,51 @@ def build_styles_xml() -> str:
     )
 
 
+def _format_tie_breaker_label(tie_breaker: str | None) -> str:
+    tb = str(tie_breaker or "").strip()
+    if not tb or tb.lower() == "none":
+        return "None (row order)"
+    return tb
+
+
+def _append_formula_rules_section(
+    rows: list[list[Any]],
+    header_rows: set[int],
+    bold_rows: set[int],
+    formula_rules: list[dict[str, Any]],
+    tie_breaker: str | None,
+    formula_customized: bool,
+) -> None:
+    if not formula_rules:
+        return
+    rows.append([])
+    bold_rows.add(len(rows) + 1)
+    status_label = "Custom" if formula_customized else "Default"
+    rows.append([f"Marksheet Formula Rules ({status_label})"])
+    header_rows.add(len(rows) + 1)
+    rows.append(["Subject", "Formula", "Status", "Source Columns"])
+    for rule in formula_rules:
+        is_c = bool(rule.get("is_custom"))
+        src = ", ".join(str(c) for c in (rule.get("source_columns") or []) if c)
+        rows.append(
+            [
+                rule.get("subject", ""),
+                rule.get("formula", ""),
+                "Custom" if is_c else "Default",
+                src,
+            ]
+        )
+    tb_is_custom = bool(formula_customized and str(tie_breaker or "").upper() != "AVG")
+    rows.append(
+        [
+            "Tie-breaker",
+            _format_tie_breaker_label(tie_breaker),
+            "Custom" if tb_is_custom else "Default",
+            "Secondary sort before row order",
+        ]
+    )
+
+
 def _format_order_val(merit_rank: int | None, merit_raw: Any, value_type: str | None) -> str:
     if merit_rank is None:
         return ""
@@ -250,6 +295,21 @@ def _build_summary_rows(
                 "F4 Repeaters / Priority Entrants",
                 r_f4,
                 f"Placed at top priority ranks 1..{r_f4} across every subject ahead of all F3 students",
+            ]
+        )
+    formula_rules = scenario.get("formula_rules") or []
+    if formula_rules:
+        tb_label = _format_tie_breaker_label(scenario.get("tie_breaker"))
+        custom_cnt = sum(1 for r in formula_rules if r.get("is_custom"))
+        is_cust = bool(scenario.get("formula_customized")) or custom_cnt > 0
+        detail_bits = [f"Tie-break: {tb_label}"]
+        if custom_cnt > 0:
+            detail_bits.append(f"{custom_cnt} custom subject formula(s)")
+        rows.append(
+            [
+                "Marksheet Formulas",
+                "Custom" if is_cust else "Default",
+                "; ".join(detail_bits),
             ]
         )
     excl_students = scenario.get("excluded_students") or []
@@ -409,6 +469,16 @@ def _build_summary_rows(
                     0,
                 ]
             )
+
+    if formula_rules:
+        _append_formula_rules_section(
+            rows,
+            header_rows,
+            bold_rows,
+            formula_rules,
+            scenario.get("tie_breaker"),
+            bool(scenario.get("formula_customized")),
+        )
 
     return rows, header_rows, bold_rows
 
@@ -933,6 +1003,23 @@ def _build_stage2_summary_rows(result: dict[str, Any]) -> tuple[list[list[Any]],
         [],
     ]
 
+    s2_formula_rules = result.get("formula_rules") or []
+    if s2_formula_rules:
+        tb_label = _format_tie_breaker_label(result.get("tie_breaker"))
+        custom_cnt = sum(1 for r in s2_formula_rules if r.get("is_custom"))
+        is_cust = bool(result.get("formula_customized")) or custom_cnt > 0
+        detail_bits = [f"Tie-break: {tb_label}"]
+        if custom_cnt > 0:
+            detail_bits.append(f"{custom_cnt} custom subject formula(s)")
+        rows.insert(
+            5,
+            [
+                "Marksheet Formulas",
+                "Custom" if is_cust else "Default",
+                "; ".join(detail_bits),
+            ],
+        )
+
     header_rows = {1, 3}
     bold_rows: set[int] = set()
     bold_rows.add(len(rows) + 1)
@@ -960,6 +1047,16 @@ def _build_stage2_summary_rows(result: dict[str, Any]) -> tuple[list[list[Any]],
         header_rows.add(len(rows) + 1)
         rows.append(ex_h)
         rows.extend(ex_rows)
+
+    if s2_formula_rules:
+        _append_formula_rules_section(
+            rows,
+            header_rows,
+            bold_rows,
+            s2_formula_rules,
+            result.get("tie_breaker"),
+            bool(result.get("formula_customized")),
+        )
 
     return rows, header_rows, bold_rows
 

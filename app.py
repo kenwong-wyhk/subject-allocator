@@ -84,11 +84,212 @@ PORTAL_BACKUPS_DIR = APP_DIR / "portal_backups"
 # Thread-safe LRU cache of recent solve runs so GET download links work cleanly
 _RUN_CACHE_LOCK = threading.Lock()
 _RUN_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_RUN_INPUT_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _STAGE2_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_ORDER_SOURCE_CACHE: OrderedDict[str, tuple[str, bytes, str, str]] = OrderedDict()
 _PORTAL_BACKUP_CACHE: OrderedDict[str, tuple[str, bytes]] = OrderedDict()
 _MAX_CACHED_RUNS = 12
+_MAX_CACHED_ORDER_SOURCES = 16
 _DEFAULT_LOCAL_PORTAL = LocalPortalStore()
 _SIM_SEED_LOCK = threading.Lock()
+
+
+def _store_order_source(filename: str, raw: bytes, format_hint: str, value_type: str, existing_id: str | None = None) -> str:
+    source_id = existing_id or uuid.uuid4().hex[:12]
+    with _RUN_CACHE_LOCK:
+        _ORDER_SOURCE_CACHE[source_id] = (filename, raw, format_hint, value_type)
+        _ORDER_SOURCE_CACHE.move_to_end(source_id)
+        while len(_ORDER_SOURCE_CACHE) > _MAX_CACHED_ORDER_SOURCES:
+            _ORDER_SOURCE_CACHE.popitem(last=False)
+    return source_id
+
+
+def _get_order_source(source_id: str | None) -> tuple[str, bytes, str, str] | None:
+    if not source_id:
+        return None
+    with _RUN_CACHE_LOCK:
+        item = _ORDER_SOURCE_CACHE.get(str(source_id))
+        if item is not None:
+            _ORDER_SOURCE_CACHE.move_to_end(str(source_id))
+        return item
+
+
+def _store_run_inputs(run_id: str, payload: dict[str, Any]) -> None:
+    with _RUN_CACHE_LOCK:
+        _RUN_INPUT_CACHE[run_id] = payload
+        _RUN_INPUT_CACHE.move_to_end(run_id)
+        while len(_RUN_INPUT_CACHE) > _MAX_CACHED_RUNS:
+            _RUN_INPUT_CACHE.popitem(last=False)
+
+
+def _get_run_inputs(run_id: str) -> dict[str, Any] | None:
+    with _RUN_CACHE_LOCK:
+        return _RUN_INPUT_CACHE.get(run_id)
+
+
+def _extract_formula_params(
+    body: dict[str, Any],
+    fallback: dict[str, Any] | None = None,
+) -> tuple[dict[str, str] | None, str | None, bool]:
+    """Extract and validate optional formula_overrides and tie_breaker from a request payload."""
+    fb = fallback if isinstance(fallback, dict) else {}
+    has_overrides = "formula_overrides" in body or "formula_overrides" in fb
+    has_tie = "tie_breaker" in body or "tie_breaker" in fb
+    raw_ov = body["formula_overrides"] if "formula_overrides" in body else fb.get("formula_overrides")
+    raw_tb = body["tie_breaker"] if "tie_breaker" in body else fb.get("tie_breaker")
+
+    overrides: dict[str, str] | None = None
+    if raw_ov is not None:
+        if not isinstance(raw_ov, dict):
+            raise ValueError("formula_overrides must be an object mapping subject names to formula expressions.")
+        overrides = {}
+        for k, v in raw_ov.items():
+            if not isinstance(k, str) or not k.strip():
+                raise ValueError("formula_overrides keys must be non-empty subject names.")
+            if not isinstance(v, str):
+                raise ValueError(f"{k.strip()}: Formula must be a text string.")
+            overrides[k] = v
+
+    tie_breaker: str | None = None
+    if raw_tb is not None:
+        if not isinstance(raw_tb, str):
+            raise ValueError("tie_breaker must be a column token string or 'none'.")
+        tie_breaker = raw_tb
+
+    has_explicit = bool((has_overrides and raw_ov is not None) or (has_tie and raw_tb is not None))
+    return overrides, tie_breaker, has_explicit
+
+
+def _extract_raw_order_source(
+    body: dict[str, Any],
+    order_data: dict[str, Any] | None,
+) -> tuple[bytes | None, str, str, str, str | None]:
+    """Return (raw_bytes, filename, format_hint, value_type, cached_source_id) when available."""
+    order_file = body.get("order_file") if isinstance(body.get("order_file"), dict) else None
+    if order_file:
+        fname = str(order_file.get("filename") or "order.csv")
+        fmt = str(order_file.get("format_hint") or body.get("order_format") or "auto")
+        vtype = str(order_file.get("value_type") or body.get("order_value_type") or "rank")
+        if order_file.get("content_base64"):
+            return base64.b64decode(order_file["content_base64"]), fname, fmt, vtype, None
+        if order_file.get("text") is not None:
+            return str(order_file["text"]).encode("utf-8"), fname, fmt, vtype, None
+
+    if body.get("order_content_base64"):
+        return (
+            base64.b64decode(body["order_content_base64"]),
+            str(body.get("order_filename") or (order_data.get("filename") if isinstance(order_data, dict) else "") or "order.csv"),
+            str(body.get("order_format") or "auto"),
+            str(body.get("order_value_type") or "rank"),
+            None,
+        )
+    if body.get("order_text") is not None:
+        return (
+            str(body["order_text"]).encode("utf-8"),
+            str(body.get("order_filename") or (order_data.get("filename") if isinstance(order_data, dict) else "") or "order.csv"),
+            str(body.get("order_format") or "auto"),
+            str(body.get("order_value_type") or "rank"),
+            None,
+        )
+    if isinstance(order_data, dict):
+        if order_data.get("content_base64"):
+            return (
+                base64.b64decode(order_data["content_base64"]),
+                str(order_data.get("filename") or "order.csv"),
+                str(order_data.get("format_hint") or "auto"),
+                str(order_data.get("value_type") or "rank"),
+                None,
+            )
+        if order_data.get("text") is not None:
+            return (
+                str(order_data["text"]).encode("utf-8"),
+                str(order_data.get("filename") or "order.csv"),
+                str(order_data.get("format_hint") or "auto"),
+                str(order_data.get("value_type") or "rank"),
+                None,
+            )
+
+    source_id = body.get("order_source_id") or (order_data.get("order_source_id") if isinstance(order_data, dict) else None)
+    cached = _get_order_source(str(source_id)) if source_id else None
+    if cached is not None:
+        c_fname, c_raw, c_fmt, c_vtype = cached
+        return c_raw, c_fname, c_fmt, c_vtype, str(source_id)
+    return None, "order.csv", "auto", "rank", None
+
+
+def _formula_params_match_existing(
+    existing_active: dict[str, Any] | None,
+    existing_tie: str | None,
+    formula_overrides: dict[str, str] | None,
+    tie_breaker: str | None,
+) -> bool:
+    act = existing_active or {}
+    if formula_overrides:
+        for k, v in formula_overrides.items():
+            if not v.strip():
+                return False
+            if str(act.get(k, "")).strip() != v.strip():
+                return False
+    if tie_breaker is not None and tie_breaker.strip():
+        if str(existing_tie or "none").strip().lower() != tie_breaker.strip().lower():
+            return False
+    return True
+
+
+def _resolve_order_with_formulas(
+    body: dict[str, Any],
+    students: list[dict[str, Any]],
+    subjects: list[str],
+    order_data: dict[str, Any] | None,
+    fallback_params: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Re-parse a Master Marksheet order when raw bytes or formula overrides are provided."""
+    formula_overrides, tie_breaker, has_explicit = _extract_formula_params(body, fallback=fallback_params)
+    has_inline_raw = bool(
+        isinstance(body.get("order_file"), dict)
+        or body.get("order_content_base64")
+        or body.get("order_text") is not None
+        or (isinstance(order_data, dict) and (order_data.get("content_base64") or order_data.get("text") is not None))
+    )
+    if not has_inline_raw and not has_explicit:
+        return order_data
+
+    raw, fname, fmt, vtype, cached_id = _extract_raw_order_source(body, order_data)
+    if raw is not None:
+        eff_fmt = "master_marksheet" if (
+            isinstance(order_data, dict) and order_data.get("detected_format") == "master_marksheet" and fmt == "auto"
+        ) else fmt
+        parsed = parse_allocation_order(
+            data=raw,
+            filename=fname,
+            students=students,
+            subjects=subjects,
+            format_hint=eff_fmt,
+            value_type=vtype,
+            formula_overrides=formula_overrides,
+            tie_breaker=tie_breaker,
+        )
+        if parsed.get("detected_format") == "master_marksheet":
+            parsed["order_source_id"] = _store_order_source(fname, raw, fmt, vtype, existing_id=cached_id)
+        return parsed
+
+    if has_explicit:
+        if formula_overrides:
+            for k, v in formula_overrides.items():
+                if not v.strip():
+                    raise ValueError(f"{k.strip()}: Formula cannot be empty.")
+        if isinstance(order_data, dict) and order_data.get("detected_format") == "master_marksheet":
+            if _formula_params_match_existing(
+                order_data.get("active_formulas"),
+                order_data.get("tie_breaker"),
+                formula_overrides,
+                tie_breaker,
+            ):
+                return order_data
+            raise ValueError(
+                "Cannot recompute Master Marksheet formulas without the source file; pass order_content_base64/order_text or re-parse via /api/parse-order."
+            )
+    return order_data
 
 
 def _store_portal_backup(filename: str, raw: bytes) -> str:
@@ -537,13 +738,60 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                     raise ValueError("Missing 'run_id' or 'result' in Stage 2 export request.")
             elif path in ("/api/export/xlsx", "/api/export/csv", "/api/export/zip"):
                 body = self._read_json_body()
+                formula_overrides, tie_breaker, has_explicit_f = _extract_formula_params(body)
                 if "run_id" in body and body["run_id"]:
-                    cached = _get_run(str(body["run_id"]))
+                    run_id_s = str(body["run_id"])
+                    cached = _get_run(run_id_s)
                     if cached is None:
                         raise ValueError("Run expired or not found.")
+                    if has_explicit_f:
+                        cached_inputs = _get_run_inputs(run_id_s)
+                        if cached_inputs is not None:
+                            updated_order = _resolve_order_with_formulas(
+                                body,
+                                cached_inputs["students"],
+                                cached_inputs["subjects"],
+                                cached_inputs["order_data"],
+                            )
+                            cached = solve_scenarios(
+                                students=cached_inputs["students"],
+                                subjects=cached_inputs["subjects"],
+                                config=cached_inputs["config"],
+                                order_data=updated_order,
+                            )
+                        else:
+                            first_sc = (cached.get("scenarios") or [{}])[0]
+                            if not _formula_params_match_existing(
+                                first_sc.get("active_formulas"),
+                                first_sc.get("tie_breaker"),
+                                formula_overrides,
+                                tie_breaker,
+                            ):
+                                raise ValueError("Run inputs expired; re-run allocation with updated formula_overrides before exporting.")
                     self._dispatch_export(
                         path,
                         cached,
+                        str(body.get("scenario", "")),
+                        str(body.get("kind", "students")),
+                    )
+                elif has_explicit_f and body.get("students") and body.get("subjects"):
+                    cfg_exp = dict(body.get("config") or {})
+                    ord_exp = _resolve_order_with_formulas(
+                        body,
+                        body["students"],
+                        body["subjects"],
+                        body.get("order"),
+                        fallback_params=cfg_exp,
+                    )
+                    solved_exp = solve_scenarios(
+                        students=body["students"],
+                        subjects=body["subjects"],
+                        config=cfg_exp,
+                        order_data=ord_exp,
+                    )
+                    self._dispatch_export(
+                        path,
+                        solved_exp,
                         str(body.get("scenario", "")),
                         str(body.get("kind", "students")),
                     )
@@ -556,6 +804,15 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                         scenario = all_scenarios[0]
                     if not scenario:
                         raise ValueError("Missing 'scenario' or 'run_id' in export request.")
+                    if has_explicit_f and not _formula_params_match_existing(
+                        scenario.get("active_formulas"),
+                        scenario.get("tie_breaker"),
+                        formula_overrides,
+                        tie_breaker,
+                    ):
+                        raise ValueError(
+                            "Cannot apply new formula_overrides during stateless scenario export; pass run_id or students/subjects/order."
+                        )
                     payload = {"subjects": subjects, "scenarios": all_scenarios}
                     self._dispatch_export(
                         path,
@@ -610,12 +867,25 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         format_hint = str(body.get("format_hint") or "auto")
         value_type = str(body.get("value_type") or "rank")
         filename = str(body.get("filename") or "order.csv")
+        formula_overrides, tie_breaker, _ = _extract_formula_params(body)
 
         raw: bytes | None = None
+        existing_source_id: str | None = None
         if body.get("content_base64"):
             raw = base64.b64decode(body["content_base64"])
         elif body.get("text"):
             raw = str(body["text"]).encode("utf-8")
+        elif body.get("order_source_id") and format_hint != "blank":
+            cached = _get_order_source(str(body["order_source_id"]))
+            if cached is None:
+                raise ValueError("Cached allocation order file expired. Please upload the marksheet again.")
+            c_fname, raw, c_fmt, c_vtype = cached
+            filename = str(body.get("filename") or c_fname)
+            if "format_hint" not in body:
+                format_hint = c_fmt
+            if "value_type" not in body:
+                value_type = c_vtype
+            existing_source_id = str(body["order_source_id"])
 
         result = parse_allocation_order(
             data=raw,
@@ -624,7 +894,13 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             subjects=subjects,
             format_hint=format_hint,
             value_type=value_type,
+            formula_overrides=formula_overrides,
+            tie_breaker=tie_breaker,
         )
+        if raw is not None and result.get("detected_format") == "master_marksheet":
+            result["order_source_id"] = _store_order_source(
+                filename, raw, format_hint, value_type, existing_id=existing_source_id
+            )
         self._send_json(result)
 
     def _handle_parse_repeaters(self) -> None:
@@ -641,7 +917,13 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         students = body.get("students") or []
         subjects = body.get("subjects") or []
         config = dict(body.get("config") or {})
-        order_data = body.get("order")
+        order_data = _resolve_order_with_formulas(
+            body,
+            students,
+            subjects,
+            body.get("order"),
+            fallback_params=config,
+        )
         if "excluded_ids" in body and "excluded_ids" not in config:
             config["excluded_ids"] = body["excluded_ids"]
         if "excluded_reasons" in body and "excluded_reasons" not in config:
@@ -656,6 +938,15 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             order_data=order_data,
         )
         run_id = _store_run(result)
+        _store_run_inputs(
+            run_id,
+            {
+                "students": students,
+                "subjects": subjects,
+                "config": config,
+                "order_data": order_data,
+            },
+        )
         result["run_id"] = run_id
         self._send_json(result)
 
@@ -746,12 +1037,31 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         format_hint = str(body.get("format_hint") or "auto")
         value_type = str(body.get("value_type") or "rank")
         filename = str(body.get("filename") or "order.csv")
+        formula_overrides, tie_breaker, _ = _extract_formula_params(body)
         raw: bytes | None = None
+        existing_source_id: str | None = None
         if format_hint != "blank":
             if body.get("content_base64"):
                 raw = base64.b64decode(body["content_base64"])
             elif body.get("text"):
                 raw = str(body["text"]).encode("utf-8")
+            else:
+                src_id = body.get("order_source_id") or (
+                    (baseline.get("order") or {}).get("order_source_id")
+                    if isinstance(baseline.get("order"), dict)
+                    else None
+                )
+                if src_id:
+                    cached = _get_order_source(str(src_id))
+                    if cached is None:
+                        raise ValueError("Cached allocation order file expired. Please upload the marksheet again.")
+                    c_fname, raw, c_fmt, c_vtype = cached
+                    filename = str(body.get("filename") or c_fname)
+                    if "format_hint" not in body:
+                        format_hint = c_fmt
+                    if "value_type" not in body:
+                        value_type = c_vtype
+                    existing_source_id = str(src_id)
         order_info = parse_allocation_order(
             data=raw,
             filename=filename,
@@ -759,7 +1069,13 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             subjects=baseline["subjects"],
             format_hint=format_hint,
             value_type=value_type,
+            formula_overrides=formula_overrides,
+            tie_breaker=tie_breaker,
         )
+        if raw is not None and order_info.get("detected_format") == "master_marksheet":
+            order_info["order_source_id"] = _store_order_source(
+                filename, raw, format_hint, value_type, existing_id=existing_source_id
+            )
         updated = attach_order_to_baseline(baseline, order_info)
         self._send_json({"baseline": updated, "order": order_info})
 
@@ -786,6 +1102,21 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         baseline = body.get("baseline")
         if not baseline:
             raise ValueError("Load a Round 1 baseline before running Stage 2 appeal optimization.")
+        _, _, has_explicit_f = _extract_formula_params(body)
+        has_inline_raw = bool(
+            isinstance(body.get("order_file"), dict)
+            or body.get("order_content_base64")
+            or body.get("order_text") is not None
+        )
+        if has_explicit_f or has_inline_raw:
+            baseline = dict(baseline)
+            updated_order = _resolve_order_with_formulas(
+                body,
+                baseline["students"],
+                baseline["subjects"],
+                body.get("order") if "order" in body else baseline.get("order"),
+            )
+            baseline = attach_order_to_baseline(baseline, updated_order)
         appeals = body.get("appeals") or []
         block_swap_mode = str(body.get("block_swap_mode") or "allow_block_swaps")
         appeal_priority_mode = str(body.get("appeal_priority_mode") or "max_appeals")
