@@ -130,6 +130,151 @@ def subset_cost_tail_penalty(ranks: list[int], subj_tuple: tuple[int | None, ...
     return 10_000 * tail_units + rank_sum
 
 
+CUSTOM_WEIGHT_MIN = -10_000.0
+CUSTOM_WEIGHT_MAX = 10_000.0
+_CUSTOM_WEIGHT_MIN_X100 = -1_000_000
+_CUSTOM_WEIGHT_MAX_X100 = 1_000_000
+
+
+def _format_hundredths(val_x100: int) -> int | float:
+    """Format an integer count of hundredths as int when whole, else 2-decimal float."""
+    if val_x100 % 100 == 0:
+        return val_x100 // 100
+    return round(val_x100 / 100.0, 2)
+
+
+def parse_bool_flag(
+    raw: Any,
+    default: bool = True,
+    field_name: str = "custom_weights_shift_ext3",
+) -> bool:
+    """Parse an optional boolean configuration flag, raising ValueError on invalid values."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    raise ValueError(f"{field_name} must be a boolean.")
+
+
+def validate_rank_weights(raw_weights: Any) -> list[int | float]:
+    """Validate and normalize custom per-rank point weights to [-10000, 10000] (exact hundredths)."""
+    if not isinstance(raw_weights, (list, tuple)):
+        raise ValueError("rank_weights must be a non-empty list of finite numbers.")
+    if len(raw_weights) == 0:
+        raise ValueError("rank_weights cannot be empty.")
+
+    out: list[int | float] = []
+    for idx, item in enumerate(raw_weights):
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise ValueError(f"rank_weights[{idx}] ({rank_ordinal(idx + 1)} choice) must be a finite number.")
+        val = float(item)
+        if not math.isfinite(val):
+            raise ValueError(f"rank_weights[{idx}] ({rank_ordinal(idx + 1)} choice) must be finite (no NaN or Infinity).")
+        if val < CUSTOM_WEIGHT_MIN or val > CUSTOM_WEIGHT_MAX:
+            raise ValueError(
+                f"rank_weights[{idx}] ({rank_ordinal(idx + 1)} choice = {item}) must be between -10000 and 10000."
+            )
+        q = int(round(100.0 * val))
+        out.append(_format_hundredths(q))
+    return out
+
+
+def align_rank_weights(weights: list[int | float], m_offered: int) -> list[int | float]:
+    """Return a fresh list of length m_offered by slicing or extending with the trailing step."""
+    if m_offered <= 0:
+        return []
+    q_vals = [int(round(100.0 * float(w))) for w in weights]
+    if len(q_vals) >= m_offered:
+        return [_format_hundredths(q) for q in q_vals[:m_offered]]
+    step = (q_vals[-1] - q_vals[-2]) if len(q_vals) >= 2 else -100
+    last_q = q_vals[-1]
+    while len(q_vals) < m_offered:
+        last_q = max(_CUSTOM_WEIGHT_MIN_X100, min(_CUSTOM_WEIGHT_MAX_X100, last_q + step))
+        q_vals.append(last_q)
+    return [_format_hundredths(q) for q in q_vals]
+
+
+def _effective_weight_rank(
+    r: int,
+    k_target: int,
+    n_blocks: int,
+    m_offered: int,
+    shift_ext3: bool,
+) -> int:
+    """Map raw student rank r to effective custom-weight slot (shifting External-3rd backups when enabled)."""
+    if shift_ext3 and k_target < n_blocks and r > k_target:
+        r_eff = n_blocks + (r - k_target)
+    else:
+        r_eff = r
+    if r_eff < 1:
+        return 1
+    if r_eff > m_offered:
+        return m_offered
+    return r_eff
+
+
+def custom_weights_lag_scale(weights: list[int | float]) -> float:
+    """Compute dynamic Lagrangian subgradient initial step scale for custom per-rank weights."""
+    clean = validate_rank_weights(weights)
+    w_q = [int(round(100.0 * float(w))) for w in clean]
+    max_step = max(max(w_q) - min(w_q), 1)
+    return min(1e8, max(10_000.0, float(max_step * 100) * 3.0))
+
+
+def make_custom_weights_cost_fn(
+    weights: list[int | float],
+    n_blocks: int,
+    shift_ext3: bool = True,
+):
+    """Build exact non-negative minimization cost function from per-rank point weights.
+
+    Quantizes weights to exact hundredths W[idx] = int(round(100 * w)) and returns
+    100 * sum(W_max - W[r_eff - 1]) + sum(r), staying safely below solve_lp_cg's big_m = 10**11.
+    """
+    clean = validate_rank_weights(weights)
+    w_q = [int(round(100.0 * float(w))) for w in clean]
+    m_offered = len(w_q)
+    w_max = max(w_q)
+    max_step = max(w_max - min(w_q), 1)
+    lag_scale = min(1e8, max(10_000.0, float(max_step * 100) * 3.0))
+    is_monotone = all(w_q[i] >= w_q[i + 1] for i in range(m_offered - 1))
+    do_shift = bool(shift_ext3)
+
+    def subset_cost_custom_weights(
+        ranks: list[int],
+        subj_tuple: tuple[int | None, ...],
+        k_target: int,
+    ) -> int:
+        loss = 0
+        rank_sum = 0
+        for s in subj_tuple:
+            if s is not None:
+                r = ranks[s]
+                rank_sum += r
+                if do_shift and k_target < n_blocks and r > k_target:
+                    r_eff = n_blocks + (r - k_target)
+                else:
+                    r_eff = r
+                if r_eff < 1:
+                    r_eff = 1
+                elif r_eff > m_offered:
+                    r_eff = m_offered
+                loss += w_max - w_q[r_eff - 1]
+        return 100 * loss + rank_sum
+
+    subset_cost_custom_weights.lag_scale = lag_scale  # type: ignore[attr-defined]
+    subset_cost_custom_weights.is_monotone = is_monotone  # type: ignore[attr-defined]
+    return subset_cost_custom_weights
+
+
 def subset_cost_option_a(ranks: list[int], subj_tuple: tuple[int | None, ...], k_target: int) -> int:
     """Legacy Option A (Max Top-k Hits): primary misses, secondary >= (k+3), (k+2), multi-misses, sum."""
     rs = sorted(ranks[s] for s in subj_tuple if s is not None)
@@ -504,12 +649,16 @@ def build_layout_tuples(
     else:
         # For large 4-5 block instances, generate per-student best tuples via priority pruning
         keep_limit = max_tuples_per_student or 350
+        is_monotone = bool(getattr(cost_fn, "is_monotone", True))
         stu_opts = []
         for i, st in enumerate(students):
             ranks = st["ranks"]
             k_i = k_list[i]
             mr = merit_ranks[i] if merit_ranks is not None else None
-            sorted_b = [sorted(block_subjs[b], key=lambda s: ranks[s]) for b in range(n_blocks)]
+            sorted_b = [
+                sorted(block_subjs[b], key=(lambda s: ranks[s]) if is_monotone else (lambda s: cost_fn(ranks, (s,), k_i)))
+                for b in range(n_blocks)
+            ]
             cap_sorted_b = [
                 sorted(block_subjs[b], key=lambda s: cls_caps[cls_idx[(b, s)]], reverse=True)
                 for b in range(n_blocks)
@@ -991,6 +1140,7 @@ def fast_conflict_lower_bound(
                 return 10**18
 
         total = 0
+        is_monotone = bool(getattr(cost_fn, "is_monotone", True))
         block_sets = [set(bs) for bs in block_subjs]
         block_combos_by_k = {
             k_val: list(itertools.combinations(range(n_blocks), k_val)) for k_val in unique_ks
@@ -999,9 +1149,9 @@ def fast_conflict_lower_bound(
         for i, st in enumerate(students):
             ranks = st["ranks"]
             k_i = k_list[i]
-            # Quick check for zero-miss exact top-k_i match (common for ~85% of students!)
-            top_k_subjs = [s for s, r in enumerate(ranks) if r <= k_i]
-            if len(top_k_subjs) == k_i:
+            # Quick check for zero-miss exact top-k_i match (valid when cost is non-decreasing with rank)
+            top_k_subjs = [s for s, r in enumerate(ranks) if r <= k_i] if is_monotone else []
+            if is_monotone and len(top_k_subjs) == k_i:
                 matched = False
                 if k_i == 3 and n_blocks == 3:
                     a, b, c = top_k_subjs
@@ -1042,11 +1192,15 @@ def fast_conflict_lower_bound(
     # Fallback for large 4-5 block instances: per-student top max(4, k_i) per block
     # (by pigeonhole, choosing k_i distinct subjects never needs beyond rank k_i in a block)
     total = 0
+    is_monotone = bool(getattr(cost_fn, "is_monotone", True))
     for i, st in enumerate(students):
         ranks = st["ranks"]
         k_i = k_list[i]
         keep_n = max(4, k_i)
-        pruned = [sorted(bs, key=lambda s: ranks[s])[:keep_n] for bs in block_subjs]
+        pruned = [
+            sorted(bs, key=(lambda s: ranks[s]) if is_monotone else (lambda s: cost_fn(ranks, (s,), k_i)))[:keep_n]
+            for bs in block_subjs
+        ]
         best_c = 10**18
 
         for active_blocks in itertools.combinations(range(n_blocks), k_i):
@@ -1487,6 +1641,8 @@ def package_scenario_result(
     active_formulas: dict[str, str] | None = None,
     tie_breaker: str | None = None,
     formula_customized: bool = False,
+    rank_weights: list[int | float] | None = None,
+    custom_weights_shift_ext3: bool = True,
 ) -> dict[str, Any]:
     """Assemble full structured dashboard & export payload for one solved scenario."""
     n_blocks = len(block_names)
@@ -1519,6 +1675,14 @@ def package_scenario_result(
     linear_points_max = 0
     flat_top_points = 0
     flat_top_points_max = 0
+    aligned_weights = (
+        align_rank_weights(validate_rank_weights(rank_weights), m_offered)
+        if rank_weights is not None
+        else None
+    )
+    custom_w_q = [int(round(100.0 * float(w))) for w in aligned_weights] if aligned_weights is not None else None
+    custom_points_x100 = 0
+    custom_points_max_x100 = 0
     tail_penalty_units = 0
     multi_miss_students = 0
     miss_1_seats = 0
@@ -1540,6 +1704,8 @@ def package_scenario_result(
         total_seats += k_i
         linear_points_max += sum(max(1, m_offered + 1 - r) for r in range(1, k_i + 1))
         flat_top_points_max += k_i * flat_top_val_i
+        if custom_w_q is not None:
+            custom_points_max_x100 += sum(custom_w_q[:k_i])
 
         ext_3rd = list(st.get("external_3rd") or [])
         ext_4th = list(st.get("external_4th") or [])
@@ -1578,6 +1744,11 @@ def package_scenario_result(
                 penalty_gt3 += max(0, r_val - 3)
                 linear_points += max(1, m_offered + 1 - r_val)
                 flat_top_points += flat_top_val_i if r_val <= k_i else max(1, m_offered + 1 - r_val)
+                if custom_w_q is not None:
+                    r_eff = _effective_weight_rank(
+                        r_val, k_i, n_blocks, m_offered, bool(custom_weights_shift_ext3)
+                    )
+                    custom_points_x100 += custom_w_q[r_eff - 1]
                 subj_name = subjects[s_idx]
                 m_rank = merit_ranks[i][s_idx] if (merit_active and merit_ranks is not None) else None
                 m_raw = merit_raw.get(st["id_str"], {}).get(subj_name) if (merit_active and merit_raw) else None
@@ -1785,12 +1956,21 @@ def package_scenario_result(
     rank_k2 = rank_counts.get(str(n_blocks + 2), 0)
     rank_k3_plus = sum(rank_counts.get(str(r), 0) for r in range(n_blocks + 3, n_subj + 1))
     top3_seats = sum(rank_counts.get(str(r), 0) for r in range(1, min(4, n_subj + 1)))
+    custom_points: int | float | None = (
+        _format_hundredths(custom_points_x100) if custom_w_q is not None else None
+    )
+    custom_points_max: int | float | None = (
+        _format_hundredths(custom_points_max_x100) if custom_w_q is not None else None
+    )
     if scoring_target == "linear":
-        scoring_points: int | None = linear_points
-        scoring_points_max: int | None = linear_points_max
+        scoring_points: int | float | None = linear_points
+        scoring_points_max: int | float | None = linear_points_max
     elif scoring_target == "flat_top3_linear":
         scoring_points = flat_top_points
         scoring_points_max = flat_top_points_max
+    elif scoring_target == "custom_weights":
+        scoring_points = custom_points
+        scoring_points_max = custom_points_max
     else:
         scoring_points = None
         scoring_points_max = None
@@ -1863,6 +2043,12 @@ def package_scenario_result(
         "linear_points_max": linear_points_max,
         "flat_top_points": flat_top_points,
         "flat_top_points_max": flat_top_points_max,
+        "custom_points": custom_points,
+        "custom_points_max": custom_points_max,
+        "rank_weights": list(aligned_weights) if (aligned_weights is not None and scoring_target == "custom_weights") else None,
+        "custom_weights_shift_ext3": (
+            bool(custom_weights_shift_ext3) if (aligned_weights is not None and scoring_target == "custom_weights") else None
+        ),
         "scoring_points": scoring_points,
         "scoring_points_max": scoring_points_max,
         "total_rank_sum": total_rank_sum,
@@ -1924,12 +2110,17 @@ def solve_scenarios(
     subjects: list[str],
     config: dict[str, Any],
     order_data: dict[str, Any] | None = None,
+    rank_weights: list[float] | None = None,
+    custom_weights_shift_ext3: bool | None = None,
 ) -> dict[str, Any]:
     """Run full multi-scenario optimization according to user configuration.
 
     config keys:
       - block_names: list[str] (length 2..5, e.g. ["X1", "X2", "X3"])
       - allocation_mode: "cohort_satisfaction" (Mode 1) | "strict_merit" (Mode 2)
+      - scoring_target: "all" | "tail_penalty" | "flat_top3_linear" | "linear" | "custom_weights" | "both"
+      - rank_weights: optional list[float] (per-rank point weights in [-10000, 10000], up to 2 decimals)
+      - custom_weights_shift_ext3: bool (default True; shift External-3rd backups to 4th+ slots)
       - subjects_config: list of dicts with:
             subject, min_classes, max_classes, max_class_size, block_rule, allowed_blocks
       - time_budget_seconds: optional float (default 25.0)
@@ -1967,11 +2158,22 @@ def solve_scenarios(
         scoring_target = "linear" if config.get("include_option_b") is False else "both"
     else:
         scoring_target = str(raw_scoring_target).strip().lower()
-    if scoring_target not in ("all", "tail_penalty", "flat_top3_linear", "linear", "both"):
+    if scoring_target not in ("all", "tail_penalty", "flat_top3_linear", "linear", "custom_weights", "both"):
         raise ValueError(
             f"Unsupported scoring_target: {scoring_target}. "
-            "Expected 'all', 'tail_penalty', 'flat_top3_linear', 'linear', or 'both'."
+            "Expected 'all', 'tail_penalty', 'flat_top3_linear', 'linear', 'custom_weights', or 'both'."
         )
+
+    raw_rank_weights = rank_weights if rank_weights is not None else config.get("rank_weights")
+    normalized_rank_weights = validate_rank_weights(raw_rank_weights) if raw_rank_weights is not None else None
+    raw_shift_ext3 = (
+        custom_weights_shift_ext3
+        if custom_weights_shift_ext3 is not None
+        else config.get("custom_weights_shift_ext3")
+    )
+    shift_ext3 = parse_bool_flag(raw_shift_ext3, default=True, field_name="custom_weights_shift_ext3")
+    if scoring_target == "custom_weights" and normalized_rank_weights is None:
+        raise ValueError("rank_weights is required when scoring_target is 'custom_weights'.")
 
     exhaustive = bool(config.get("exhaustive", False))
     time_budget = float(config.get("time_budget_seconds", 25.0))
@@ -2113,13 +2315,39 @@ def solve_scenarios(
             else ""
         )
 
+        combo_weights = (
+            align_rank_weights(normalized_rank_weights, len(combo_subjects))
+            if normalized_rank_weights is not None
+            else None
+        )
+        custom_cost_fn = (
+            make_custom_weights_cost_fn(combo_weights, n_blocks=n_blocks, shift_ext3=shift_ext3)
+            if combo_weights is not None
+            else None
+        )
+        custom_lag_scale = (
+            custom_weights_lag_scale(combo_weights)
+            if combo_weights is not None
+            else 60_000.0
+        )
+
         if allocation_mode == "cohort_satisfaction":
             option_specs: list[tuple[str, str, Any, str, float]] = []
             if scoring_target == "all":
+                if custom_cost_fn is not None:
+                    option_specs.append(
+                        ("custom_weights", "Custom weights", custom_cost_fn, "custom_weights", custom_lag_scale)
+                    )
+                option_specs.extend(
+                    [
+                        ("tail_penalty", "Tail penalty", subset_cost_tail_penalty, "tail_penalty", 80_000.0),
+                        ("flat_top3_linear", "Top choices", subset_cost_flat_top3_linear, "flat_top3_linear", 60_000.0),
+                        ("linear", "Linear", subset_cost_linear, "linear", 60_000.0),
+                    ]
+                )
+            elif scoring_target == "custom_weights":
                 option_specs = [
-                    ("tail_penalty", "Tail penalty", subset_cost_tail_penalty, "tail_penalty", 80_000.0),
-                    ("flat_top3_linear", "Top choices", subset_cost_flat_top3_linear, "flat_top3_linear", 60_000.0),
-                    ("linear", "Linear", subset_cost_linear, "linear", 60_000.0),
+                    ("custom_weights", "Custom weights", custom_cost_fn, "custom_weights", custom_lag_scale),
                 ]
             elif scoring_target == "tail_penalty":
                 option_specs = [
@@ -2347,12 +2575,18 @@ def solve_scenarios(
                         active_formulas=mm_active_formulas,
                         tie_breaker=mm_tie_breaker,
                         formula_customized=mm_formula_customized,
+                        rank_weights=combo_weights,
+                        custom_weights_shift_ext3=shift_ext3,
                     )
                 )
         else:
             # Mode 2: Strict Per-Subject Merit Priority (No Justified Envy)
             t_m2 = time.time()
-            if scoring_target in ("all", "tail_penalty"):
+            if scoring_target == "custom_weights" or (scoring_target == "all" and custom_cost_fn is not None):
+                m2_target = "custom_weights"
+                m2_cost_fn = custom_cost_fn
+                m2_target_label = "Custom weights"
+            elif scoring_target in ("all", "tail_penalty"):
                 m2_target = "tail_penalty"
                 m2_cost_fn = subset_cost_tail_penalty
                 m2_target_label = "Tail penalty"
@@ -2450,6 +2684,8 @@ def solve_scenarios(
                     active_formulas=mm_active_formulas,
                     tie_breaker=mm_tie_breaker,
                     formula_customized=mm_formula_customized,
+                    rank_weights=combo_weights,
+                    custom_weights_shift_ext3=shift_ext3,
                 )
             )
 
@@ -2460,6 +2696,8 @@ def solve_scenarios(
     return {
         "allocation_mode": allocation_mode,
         "scoring_target": scoring_target,
+        "rank_weights": list(normalized_rank_weights) if normalized_rank_weights is not None else None,
+        "custom_weights_shift_ext3": shift_ext3,
         "block_names": block_names,
         "n_blocks": n_blocks,
         "subjects": subjects,

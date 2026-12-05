@@ -26,7 +26,7 @@ from allocator.parsers import (
     parse_student_choices,
     suggest_subject_config,
 )
-from allocator.solver import solve_scenarios
+from allocator.solver import solve_scenarios, validate_rank_weights
 
 
 def _parse_class_override(spec: str) -> tuple[str, int, int]:
@@ -86,6 +86,25 @@ def _collect_formula_overrides(specs: list[str]) -> dict[str, str] | None:
         subj, expr = _parse_formula_override(spec)
         out[subj] = expr
     return out
+
+
+def _parse_rank_weights_arg(raw: str) -> list[int | float]:
+    """Parse --rank-weights '10,9,8,5,1,-5' or JSON array '[10, 9, 8]'."""
+    txt = str(raw).strip()
+    if not txt:
+        raise ValueError("--rank-weights cannot be empty.")
+    if txt.startswith("["):
+        return validate_rank_weights(json.loads(txt))
+    vals: list[float] = []
+    for idx, tok in enumerate(txt.split(",")):
+        part = tok.strip()
+        if not part:
+            raise ValueError(f"Empty value at position {idx + 1} in --rank-weights.")
+        try:
+            vals.append(float(part))
+        except ValueError as exc:
+            raise ValueError(f"Invalid weight '{part}' at position {idx + 1} in --rank-weights.") from exc
+    return validate_rank_weights(vals)
 
 
 def _run_stage2_appeals_cli(args: argparse.Namespace) -> int:
@@ -303,11 +322,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--scoring",
+        "--scoring-target",
         "--target",
         dest="scoring",
-        choices=["all", "tail_penalty", "flat_top3_linear", "linear", "both"],
+        choices=["all", "tail_penalty", "flat_top3_linear", "linear", "custom_weights", "both"],
         default="all",
-        help="Satisfaction scoring target: 'all' (tail_penalty, flat_top3_linear, linear), 'tail_penalty', 'flat_top3_linear', 'linear', or 'both' (default: all)",
+        help="Satisfaction scoring target: 'all', 'tail_penalty', 'flat_top3_linear', 'linear', 'custom_weights', or 'both' (default: all)",
+    )
+    parser.add_argument(
+        "--rank-weights",
+        default=None,
+        help="Comma-separated per-rank point weights for 1st..Mth choices, e.g. '10,9,8,5,1,-5,-15,-35,-75'",
+    )
+    parser.add_argument(
+        "--no-shift-ext3-weights",
+        dest="custom_weights_shift_ext3",
+        action="store_false",
+        default=True,
+        help="Disable shifting External-3rd backup choices to 4th+ custom weight slots",
     )
     parser.add_argument("--blocks", default="X1,X2,X3", help="Comma-separated block names (2 to 5, default: X1,X2,X3)")
     parser.add_argument("--cap", type=int, default=32, help="Default max class size (default: 32)")
@@ -429,18 +461,33 @@ def main(argv: list[str] | None = None) -> int:
         f4_repeaters = parsed_f4["repeaters"]
         print(f"Loaded {len(f4_repeaters)} F4 repeater(s) / priority entrant(s) (top ranks 1..{len(f4_repeaters)}).")
 
+    parsed_rank_weights: list[int | float] | None = None
+    if args.rank_weights is not None:
+        try:
+            parsed_rank_weights = _parse_rank_weights_arg(args.rank_weights)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
     scoring_target = "linear" if (args.no_option_b and args.scoring in ("all", "both")) else args.scoring
-    config = {
+    config: dict[str, Any] = {
         "block_names": block_names,
         "allocation_mode": args.mode,
         "scoring_target": scoring_target,
+        "custom_weights_shift_ext3": bool(args.custom_weights_shift_ext3),
         "subjects_config": subj_configs,
         "exhaustive": bool(args.exhaustive),
         "excluded_ids": excluded_ids,
         "excluded_reasons": excluded_reasons,
         "f4_repeaters": f4_repeaters,
     }
-    res = solve_scenarios(parsed["students"], parsed["subjects"], config, order_data=order_data)
+    if parsed_rank_weights is not None:
+        config["rank_weights"] = parsed_rank_weights
+    try:
+        res = solve_scenarios(parsed["students"], parsed["subjects"], config, order_data=order_data)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

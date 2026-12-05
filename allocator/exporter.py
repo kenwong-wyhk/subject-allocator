@@ -132,6 +132,14 @@ def _format_tie_breaker_label(tie_breaker: str | None) -> str:
     return tb
 
 
+def _format_rank_weights_summary(weights: list[Any]) -> str:
+    return ", ".join(f"{rank_ordinal(idx + 1)}={w}" for idx, w in enumerate(weights))
+
+
+def _format_rank_weights_csv(weights: list[Any]) -> str:
+    return ", ".join(str(w) for w in weights)
+
+
 def _append_formula_rules_section(
     rows: list[list[Any]],
     header_rows: set[int],
@@ -300,6 +308,18 @@ def _build_summary_rows(
         ["Students Allocated", scenario["n_students"], cls_breakdown],
         ["Offered Classes", scenario["n_classes"], f"Blocks: {', '.join(scenario['block_names'])}"],
     ]
+    if scenario.get("rank_weights"):
+        rw = scenario["rank_weights"]
+        shift_flag = scenario.get("custom_weights_shift_ext3")
+        shift_txt = "On" if (True if shift_flag is None else bool(shift_flag)) else "Off"
+        rows.insert(
+            6,
+            [
+                "Custom Point Weights",
+                _format_rank_weights_summary(rw),
+                f"Ext-3rd backup shift: {shift_txt}",
+            ],
+        )
     if excluded_subjs:
         rows.append(
             [
@@ -454,27 +474,29 @@ def _build_summary_rows(
             )
 
     if all_scenarios and len(all_scenarios) > 1:
+        has_custom_cols = any(sc.get("rank_weights") is not None or sc.get("custom_points") is not None for sc in all_scenarios)
         rows.append([])
         bold_rows.add(len(rows) + 1)
         rows.append(["Scenario Comparison"])
         header_rows.add(len(rows) + 1)
-        rows.append(
-            [
-                "Scenario",
-                "Scoring Target",
-                "Classes",
-                "Full Primary",
-                "Primary Seats",
-                "+1 / +2 / +3+ Miss",
-                "Multi-Miss",
-                "Tail Units",
-                "Worst Choice",
-                "Penalty (>k_i)",
-                "Total Rank Sum",
-                "Score",
-                "Justified Envy",
-            ]
-        )
+        comp_header = [
+            "Scenario",
+            "Scoring Target",
+            "Classes",
+            "Full Primary",
+            "Primary Seats",
+            "+1 / +2 / +3+ Miss",
+            "Multi-Miss",
+            "Tail Units",
+            "Worst Choice",
+            "Penalty (>k_i)",
+            "Total Rank Sum",
+            "Score",
+            "Justified Envy",
+        ]
+        if has_custom_cols:
+            comp_header.extend(["Custom Points", "Rank Weights", "Ext-3rd Shift"])
+        rows.append(comp_header)
         for sc in all_scenarios:
             sc_m1 = sc.get("miss_1_seats", sc.get("rank_k1_seats", 0))
             sc_m2 = sc.get("miss_2_seats", sc.get("rank_k2_seats", 0))
@@ -489,23 +511,34 @@ def _build_summary_rows(
                     else ""
                 )
             )
-            rows.append(
-                [
-                    sc["label"],
-                    sc.get("scoring_target_label", sc.get("scoring_target", "")),
-                    sc["n_classes"],
-                    f"{sc['full_topk_students']} / {sc['n_students']} ({sc['full_topk_pct']}%)",
-                    f"{sc['topk_seats']} / {sc['total_seats']} ({sc['topk_seats_pct']}%)",
-                    f"{sc_m1} / {sc_m2} / {sc_m3}",
-                    sc.get("multi_miss_students", 0),
-                    sc.get("tail_penalty_units", 0),
-                    rank_ordinal(sc_wr) if sc_wr else "",
-                    sc.get("penalty_gt_k", sc.get("penalty_gt3", 0)),
-                    sc["total_rank_sum"],
-                    sc_score,
-                    sc["justified_envy_count"],
-                ]
-            )
+            comp_row: list[Any] = [
+                sc["label"],
+                sc.get("scoring_target_label", sc.get("scoring_target", "")),
+                sc["n_classes"],
+                f"{sc['full_topk_students']} / {sc['n_students']} ({sc['full_topk_pct']}%)",
+                f"{sc['topk_seats']} / {sc['total_seats']} ({sc['topk_seats_pct']}%)",
+                f"{sc_m1} / {sc_m2} / {sc_m3}",
+                sc.get("multi_miss_students", 0),
+                sc.get("tail_penalty_units", 0),
+                rank_ordinal(sc_wr) if sc_wr else "",
+                sc.get("penalty_gt_k", sc.get("penalty_gt3", 0)),
+                sc["total_rank_sum"],
+                sc_score,
+                sc["justified_envy_count"],
+            ]
+            if has_custom_cols:
+                cp = sc.get("custom_points")
+                cp_max = sc.get("custom_points_max")
+                rw = sc.get("rank_weights")
+                shift_flag = sc.get("custom_weights_shift_ext3")
+                comp_row.extend(
+                    [
+                        f"{cp}/{cp_max}" if cp is not None else "",
+                        _format_rank_weights_summary(rw) if rw else "",
+                        ("On" if (True if shift_flag is None else bool(shift_flag)) else "Off") if rw else "",
+                    ]
+                )
+            rows.append(comp_row)
 
     if excl_students:
         rows.append([])
@@ -733,6 +766,10 @@ def build_comparison_csv_bytes(scenarios: list[dict[str, Any]]) -> bytes:
         "Mean_Rank",
         "Scoring_Points",
         "Scoring_Points_Max",
+        "Custom_Points",
+        "Custom_Points_Max",
+        "Rank_Weights",
+        "Custom_Weights_Shift_Ext3",
         "Justified_Envy",
         *[f"{bn}_Classes" for bn in block_names],
     ]
@@ -772,6 +809,14 @@ def build_comparison_csv_bytes(scenarios: list[dict[str, Any]]) -> bytes:
                 sc["mean_rank"],
                 "" if sc.get("scoring_points") is None else sc.get("scoring_points"),
                 "" if sc.get("scoring_points_max") is None else sc.get("scoring_points_max"),
+                "" if sc.get("custom_points") is None else sc.get("custom_points"),
+                "" if sc.get("custom_points_max") is None else sc.get("custom_points_max"),
+                _format_rank_weights_csv(sc["rank_weights"]) if sc.get("rank_weights") else "",
+                (
+                    ""
+                    if not sc.get("rank_weights")
+                    else ("true" if (True if sc.get("custom_weights_shift_ext3") is None else bool(sc.get("custom_weights_shift_ext3"))) else "false")
+                ),
                 sc["justified_envy_count"],
                 *blk_strs,
             ]

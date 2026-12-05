@@ -189,6 +189,66 @@ class TestExporter(unittest.TestCase):
         self.assertEqual(reloaded["total_students"], 24)
         self.assertEqual(reloaded["subjects"], cohort["subjects"])
 
+    def test_export_custom_weights_xlsx_csv_and_zip(self) -> None:
+        sample = load_sample_cohort(include_order=False)
+        cohort = sample["cohort"]
+        sub_students = cohort["students"][:24]
+        weights = [10, 9, 8, 5, 1, -5, -15, -35, -75, -155]
+        cfg = {
+            "block_names": ["X1", "X2", "X3"],
+            "allocation_mode": "cohort_satisfaction",
+            "scoring_target": "all",
+            "rank_weights": weights,
+            "custom_weights_shift_ext3": False,
+            "subjects_config": [
+                {
+                    "subject": s,
+                    "min_classes": 1,
+                    "max_classes": 1,
+                    "max_class_size": 15,
+                    "block_rule": "spread",
+                    "allowed_blocks": [0, 1, 2],
+                }
+                for s in cohort["subjects"]
+            ],
+        }
+        res = solve_scenarios(sub_students, cohort["subjects"], cfg)
+        self.assertEqual(
+            [s["scoring_target"] for s in res["scenarios"]],
+            ["custom_weights", "tail_penalty", "flat_top3_linear", "linear"],
+        )
+        cw_sc = res["scenarios"][0]
+        self.assertEqual(cw_sc["scoring_points"], cw_sc["custom_points"])
+        self.assertEqual(cw_sc["rank_weights"], weights)
+        self.assertFalse(cw_sc["custom_weights_shift_ext3"])
+
+        xlsx_bytes = build_xlsx_bytes(cw_sc, cohort["subjects"], all_scenarios=res["scenarios"])
+        self.assertTrue(verify_xlsx_bytes(xlsx_bytes))
+        parsed_sheets = dict(read_xlsx_sheets(xlsx_bytes))
+        summary_flat = "\n".join(str(c) for row in parsed_sheets["Summary"] for c in row if c is not None)
+        self.assertIn("Custom Point Weights", summary_flat)
+        self.assertIn("1st=10, 2nd=9, 3rd=8, 4th=5", summary_flat)
+        self.assertIn("Ext-3rd backup shift: Off", summary_flat)
+        self.assertIn("Custom Points", summary_flat)
+        self.assertIn("Rank Weights", summary_flat)
+        self.assertIn("Ext-3rd Shift", summary_flat)
+        self.assertIn(f"Points: {cw_sc['custom_points']}/{cw_sc['custom_points_max']}", summary_flat)
+
+        # Round-trip re-import remains compatible
+        reloaded = parse_round1_result(xlsx_bytes, "custom_export.xlsx")
+        self.assertEqual(reloaded["total_students"], 24)
+        self.assertEqual(reloaded["subjects"], cohort["subjects"])
+
+        # CSV & ZIP bundle include custom weights metadata columns
+        zip_bytes = build_csv_zip_bytes(cw_sc, cohort["subjects"], res["scenarios"])
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            comp_csv = zf.read("comparison_summary.csv").decode("utf-8-sig")
+        for col in ("Custom_Points", "Custom_Points_Max", "Rank_Weights", "Custom_Weights_Shift_Ext3"):
+            self.assertIn(col, comp_csv)
+        self.assertIn("custom_weights", comp_csv)
+        self.assertIn("10, 9, 8, 5, 1, -5, -15, -35, -75, -155", comp_csv)
+        self.assertIn(",false,", comp_csv)
+
     def test_stage2_xlsx_and_csv_zip_exports(self) -> None:
         sample = load_sample_cohort(include_order=True)
         cohort = sample["cohort"]

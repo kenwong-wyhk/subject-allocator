@@ -5,6 +5,9 @@
 const DROP_NONE = "__NONE__";
 const ADD_EXTERNAL_3RD = "__EXTERNAL_3RD__";
 const PORTAL_BROADCAST_CHANNEL = "subject-allocator-portal";
+const CUSTOM_WEIGHT_MIN = -10000;
+const CUSTOM_WEIGHT_MAX = 10000;
+const DEFAULT_WEIGHT_PRESET = "steep_tail";
 
 function createEmptyFormulaDraft() {
   return {
@@ -31,7 +34,11 @@ const state = {
   f4DraftOrder: [],       // Full relative subject order preserving off subjects across 0 <-> >0 toggles
   blockNames: ["X1", "X2", "X3"],
   allocationMode: "cohort_satisfaction", // "cohort_satisfaction" | "strict_merit"
-  scoringTarget: "all",                  // "all" | "tail_penalty" | "flat_top3_linear" | "linear"
+  scoringTarget: "all",                  // "all" | "tail_penalty" | "flat_top3_linear" | "linear" | "custom_weights"
+  customWeightsRaw: [],                  // Raw per-rank weight strings preserved by index across m_offered tweaks
+  customWeightsPreset: DEFAULT_WEIGHT_PRESET, // "steep_tail" | "top_flat" | "linear" | "quadratic" | null
+  customWeightsCustomized: false,        // Included automatically in Compare all when true
+  customWeightsShiftExt3: true,          // Map External-3rd 3rd+ choices to 4th+ backup weights
   subjectsConfig: [],
   results: null,          // Response from /api/solve
   resultsStale: false,
@@ -69,6 +76,53 @@ const state = {
     remoteOfferedSubjects: null,
   },
 };
+
+export function buildCustomWeightPreset(presetId, mOffered, nBlocks = 3) {
+  const m = Math.max(0, Math.floor(Number(mOffered) || 0));
+  const k = Math.max(1, Math.min(5, Math.floor(Number(nBlocks) || 3)));
+  if (m === 0) return [];
+  const clamp = (v) => Math.max(CUSTOM_WEIGHT_MIN, Math.min(CUSTOM_WEIGHT_MAX, v));
+  const out = [];
+  if (presetId === "top_flat") {
+    const flatVal = Math.max(1, m - (k - 1));
+    for (let r = 1; r <= m; r++) {
+      out.push(r <= k ? flatVal : Math.max(1, m + 1 - r));
+    }
+    return out;
+  }
+  if (presetId === "linear") {
+    for (let r = 1; r <= m; r++) {
+      out.push(m + 1 - r);
+    }
+    return out;
+  }
+  if (presetId === "quadratic") {
+    const pLast = 10 - (k - 1);
+    for (let r = 1; r <= m; r++) {
+      if (r <= k) {
+        out.push(10 - (r - 1));
+      } else {
+        const d = r - k;
+        out.push(clamp(pLast - d * d));
+      }
+    }
+    return out;
+  }
+  // Default: "steep_tail" -> [10, 9, 8, 5, 1, -5, -15, -35, -75, ...] for k=3
+  const baseDrops = [3, 4, 6, 10, 20, 40];
+  let cur = 10 - (k - 1);
+  for (let r = 1; r <= m; r++) {
+    if (r <= k) {
+      out.push(10 - (r - 1));
+    } else {
+      const d = r - k;
+      const drop = d <= baseDrops.length ? baseDrops[d - 1] : 40 * (2 ** (d - baseDrops.length));
+      cur = clamp(cur - drop);
+      out.push(cur);
+    }
+  }
+  return out;
+}
 
 export function deriveOfferedSubjects(subjectsConfig, fallbackSubjects = []) {
   const dedupe = (list) => {
@@ -480,6 +534,10 @@ function applyCohort(cohortData) {
   state.f4Repeaters = [];
   state.editingF4Idx = null;
   state.f4DraftOrder = [...(cohortData.subjects || [])];
+  state.customWeightsRaw = [];
+  state.customWeightsPreset = DEFAULT_WEIGHT_PRESET;
+  state.customWeightsCustomized = false;
+  state.customWeightsShiftExt3 = true;
   state.portal.lastSyncedLocalOfferedKey = null;
 
   // Populate pre-marked excluded F3 repeaters and F4 priority repeaters from choices/roster file
@@ -605,6 +663,7 @@ function applyCohort(cohortData) {
   renderSubjectsConfigTable();
   renderChoicesPreview();
   updateScoringTargetLabels();
+  renderCustomWeightsBand();
   updateCapacitySummary();
   refreshPortalBridgeUI();
   if (!rosterOnly) {
@@ -2000,6 +2059,7 @@ function handleBlockCountChange() {
   renderSubjectsConfigTable();
   renderChoicesPreview();
   updateScoringTargetLabels();
+  renderCustomWeightsBand();
   updateCapacitySummary();
   updateF4RankHighlights();
 }
@@ -2120,6 +2180,7 @@ function renderSubjectsConfigTable() {
     updateCapacitySummary();
     if (wasOff !== nowOff) {
       renderChoicesPreview();
+      renderCustomWeightsBand();
       renderF4RanksGrid();
       renderF4Table();
       updateStage1FormulaOffStates();
@@ -2192,8 +2253,247 @@ function updateCapacitySummary() {
   $("capacityCheckMeta").innerHTML = tags.join("");
 }
 
+function getOfferedSubjectCount() {
+  if (!state.cohort || isCohortRosterOnly(state.cohort)) return 0;
+  if (Array.isArray(state.subjectsConfig) && state.subjectsConfig.length > 0) {
+    return state.subjectsConfig.filter((sc) => Number(sc.max_classes) > 0).length;
+  }
+  return (state.cohort.subjects || []).length;
+}
+
+function formatWeightDisplay(num) {
+  const q = Math.round(Number(num) * 100);
+  if (q === 0) return "0";
+  if (q % 100 === 0) return String(q / 100);
+  return String(Number((q / 100).toFixed(2)));
+}
+
+function parseCustomWeightToken(rawStr) {
+  const txt = String(rawStr ?? "").trim();
+  if (!txt) return { ok: false, reason: "cannot be blank" };
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(txt)) {
+    return { ok: false, reason: "must be a number" };
+  }
+  const v = Number(txt);
+  if (!Number.isFinite(v)) return { ok: false, reason: "must be finite" };
+  if (v < CUSTOM_WEIGHT_MIN || v > CUSTOM_WEIGHT_MAX) {
+    return { ok: false, reason: `must be between ${CUSTOM_WEIGHT_MIN} and ${CUSTOM_WEIGHT_MAX}` };
+  }
+  const q = Math.round(v * 100);
+  const normalized = q === 0 ? 0 : q % 100 === 0 ? q / 100 : Number((q / 100).toFixed(2));
+  return { ok: true, value: normalized };
+}
+
+function syncCustomWeightsLength() {
+  const m = getOfferedSubjectCount();
+  const k = state.blockNames.length;
+  if (m <= 0) return;
+  if (!state.customWeightsCustomized || state.customWeightsRaw.length === 0) {
+    const presetId = state.customWeightsPreset || DEFAULT_WEIGHT_PRESET;
+    state.customWeightsRaw = buildCustomWeightPreset(presetId, m, k).map(formatWeightDisplay);
+    return;
+  }
+  if (state.customWeightsRaw.length < m) {
+    const validNums = state.customWeightsRaw
+      .map((s) => parseCustomWeightToken(s))
+      .filter((r) => r.ok)
+      .map((r) => Math.round(r.value * 100));
+    if (validNums.length === 0) {
+      const fallback = buildCustomWeightPreset(DEFAULT_WEIGHT_PRESET, m, k);
+      while (state.customWeightsRaw.length < m) {
+        state.customWeightsRaw.push(formatWeightDisplay(fallback[state.customWeightsRaw.length]));
+      }
+      return;
+    }
+    const step = validNums.length >= 2 ? validNums[validNums.length - 1] - validNums[validNums.length - 2] : -100;
+    let lastQ = validNums[validNums.length - 1];
+    while (state.customWeightsRaw.length < m) {
+      lastQ = Math.max(CUSTOM_WEIGHT_MIN * 100, Math.min(CUSTOM_WEIGHT_MAX * 100, lastQ + step));
+      state.customWeightsRaw.push(formatWeightDisplay(lastQ / 100));
+    }
+  }
+}
+
+function detectMatchingWeightPreset(m, k) {
+  if (m <= 0 || state.customWeightsRaw.length < m) return null;
+  const parsed = [];
+  for (let i = 0; i < m; i++) {
+    const res = parseCustomWeightToken(state.customWeightsRaw[i]);
+    if (!res.ok) return null;
+    parsed.push(Math.round(res.value * 100));
+  }
+  for (const id of ["steep_tail", "top_flat", "linear", "quadratic"]) {
+    const preset = buildCustomWeightPreset(id, m, k);
+    if (preset.length === m && preset.every((w, i) => Math.round(w * 100) === parsed[i])) {
+      return id;
+    }
+  }
+  return null;
+}
+
+function showCustomWeightsError(msg) {
+  const box = $("customWeightsError");
+  if (!box) return;
+  if (msg) {
+    box.textContent = msg;
+    box.hidden = false;
+  } else {
+    box.textContent = "";
+    box.hidden = true;
+  }
+}
+
+function updateWeightPresetButtons() {
+  const grp = $("customWeightPresets");
+  if (!grp) return;
+  grp.querySelectorAll("button[data-weight-preset]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String(btn.dataset.weightPreset === state.customWeightsPreset));
+  });
+}
+
+function updateCustomWeightsVisibility() {
+  const hasRanked = Boolean(state.cohort && !isCohortRosterOnly(state.cohort));
+  const band = $("customWeightsBand");
+  if (band) {
+    band.hidden = !(hasRanked && state.scoringTarget === "custom_weights");
+  }
+  const tag = $("customWeightsActiveTag");
+  if (tag) {
+    tag.hidden = !(hasRanked && state.scoringTarget === "all" && state.customWeightsCustomized);
+  }
+}
+
+function renderCustomWeightsBand() {
+  const grid = $("customWeightsGrid");
+  const shiftCb = $("customWeightsShiftExt3");
+  if (shiftCb) shiftCb.checked = Boolean(state.customWeightsShiftExt3);
+  updateCustomWeightsVisibility();
+  if (!grid) return;
+
+  const m = getOfferedSubjectCount();
+  const k = state.blockNames.length;
+  if (m <= 0) {
+    grid.innerHTML = "";
+    showCustomWeightsError("");
+    updateWeightPresetButtons();
+    return;
+  }
+
+  syncCustomWeightsLength();
+  state.customWeightsPreset = detectMatchingWeightPreset(m, k);
+  updateWeightPresetButtons();
+
+  const cells = [];
+  for (let i = 0; i < m; i++) {
+    const r = i + 1;
+    const isPrimary = r <= k;
+    const rawVal = state.customWeightsRaw[i] ?? "0";
+    const parsed = parseCustomWeightToken(rawVal);
+    const isNeg = parsed.ok && parsed.value < 0;
+    const ord = rankOrdinal(r);
+    cells.push(`
+      <div class="weight-cell${isPrimary ? " weight-cell--primary" : ""}">
+        <label class="weight-cell__label" for="customWeightInp_${i}">${escapeHtml(ord)}</label>
+        <input id="customWeightInp_${i}" class="input weight-cell__input${isNeg ? " is-negative" : ""}"
+          type="number" step="any" min="${CUSTOM_WEIGHT_MIN}" max="${CUSTOM_WEIGHT_MAX}" inputmode="decimal"
+          data-weight-idx="${i}" value="${escapeHtml(rawVal)}"
+          aria-label="${escapeHtml(ord)} choice weight"
+          aria-invalid="${parsed.ok ? "false" : "true"}">
+      </div>
+    `);
+  }
+  grid.innerHTML = cells.join("");
+
+  grid.querySelectorAll("input[data-weight-idx]").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const idx = Number(inp.dataset.weightIdx);
+      state.customWeightsRaw[idx] = inp.value;
+      state.customWeightsCustomized = true;
+      const res = parseCustomWeightToken(inp.value);
+      inp.classList.toggle("is-negative", Boolean(res.ok && res.value < 0));
+      inp.setAttribute("aria-invalid", res.ok ? "false" : "true");
+      state.customWeightsPreset = detectMatchingWeightPreset(getOfferedSubjectCount(), state.blockNames.length);
+      updateWeightPresetButtons();
+      updateCustomWeightsVisibility();
+      if (res.ok) {
+        const allOk = Array.from(grid.querySelectorAll("input[data-weight-idx]")).every(
+          (el) => parseCustomWeightToken(el.value).ok
+        );
+        if (allOk) showCustomWeightsError("");
+      }
+      if (state.results) setStage1ResultsStale(true);
+    });
+    inp.addEventListener("change", () => {
+      const idx = Number(inp.dataset.weightIdx);
+      const res = parseCustomWeightToken(inp.value);
+      if (res.ok) {
+        const formatted = formatWeightDisplay(res.value);
+        state.customWeightsRaw[idx] = formatted;
+        if (inp.value !== formatted) inp.value = formatted;
+        inp.classList.toggle("is-negative", res.value < 0);
+        inp.setAttribute("aria-invalid", "false");
+      }
+    });
+  });
+}
+
+function applyCustomWeightPreset(presetId) {
+  const m = getOfferedSubjectCount();
+  const k = state.blockNames.length;
+  if (m <= 0) return;
+  state.customWeightsRaw = buildCustomWeightPreset(presetId, m, k).map(formatWeightDisplay);
+  state.customWeightsPreset = presetId;
+  state.customWeightsCustomized = true;
+  showCustomWeightsError("");
+  renderCustomWeightsBand();
+  if (state.results) setStage1ResultsStale(true);
+}
+
+function resetCustomWeights() {
+  const m = getOfferedSubjectCount();
+  const k = state.blockNames.length;
+  state.customWeightsPreset = DEFAULT_WEIGHT_PRESET;
+  state.customWeightsShiftExt3 = true;
+  state.customWeightsCustomized = false;
+  state.customWeightsRaw = m > 0 ? buildCustomWeightPreset(DEFAULT_WEIGHT_PRESET, m, k).map(formatWeightDisplay) : [];
+  showCustomWeightsError("");
+  renderCustomWeightsBand();
+  if (state.results) setStage1ResultsStale(true);
+}
+
+function validateCustomWeightsForSolve() {
+  const m = getOfferedSubjectCount();
+  if (m <= 0) {
+    return { ok: false, error: "Enable at least one offered subject before solving." };
+  }
+  syncCustomWeightsLength();
+  const weights = [];
+  let firstBadIdx = -1;
+  let firstErr = "";
+  const grid = $("customWeightsGrid");
+  for (let i = 0; i < m; i++) {
+    const res = parseCustomWeightToken(state.customWeightsRaw[i]);
+    const inp = grid ? grid.querySelector(`input[data-weight-idx="${i}"]`) : null;
+    if (inp) inp.setAttribute("aria-invalid", res.ok ? "false" : "true");
+    if (!res.ok) {
+      if (firstBadIdx === -1) {
+        firstBadIdx = i;
+        firstErr = `${rankOrdinal(i + 1)} choice weight ${res.reason}.`;
+      }
+    } else {
+      weights.push(res.value);
+    }
+  }
+  if (firstBadIdx !== -1) {
+    showCustomWeightsError(firstErr);
+    return { ok: false, error: firstErr, firstBadIdx };
+  }
+  showCustomWeightsError("");
+  return { ok: true, weights };
+}
+
 function setScoringTarget(val) {
-  const validTargets = new Set(["all", "tail_penalty", "flat_top3_linear", "linear"]);
+  const validTargets = new Set(["all", "tail_penalty", "flat_top3_linear", "linear", "custom_weights"]);
   const clean = validTargets.has(val) ? val : "all";
   state.scoringTarget = clean;
   const sel = $("scoringTargetSelect");
@@ -2204,6 +2504,7 @@ function setScoringTarget(val) {
       btn.setAttribute("aria-pressed", String(btn.dataset.targetVal === clean));
     });
   }
+  renderCustomWeightsBand();
   updateModeDescription();
 }
 
@@ -2248,6 +2549,28 @@ function setSetupCollapsed(collapsed) {
 async function handleRunOptimize() {
   if (!state.cohort || isCohortRosterOnly(state.cohort) || state.solving) return;
   clearAlert();
+
+  const includeCustomWeights =
+    state.scoringTarget === "custom_weights" ||
+    (state.scoringTarget === "all" && state.customWeightsCustomized);
+  let solvedRankWeights = null;
+  if (includeCustomWeights) {
+    const cwCheck = validateCustomWeightsForSolve();
+    if (!cwCheck.ok) {
+      const band = $("customWeightsBand");
+      if (band && band.hidden) {
+        setScoringTarget("custom_weights");
+        validateCustomWeightsForSolve();
+      }
+      if (cwCheck.firstBadIdx >= 0) {
+        const badInp = $(`customWeightInp_${cwCheck.firstBadIdx}`);
+        if (badInp) badInp.focus();
+      }
+      return;
+    }
+    solvedRankWeights = cwCheck.weights;
+  }
+
   state.solving = true;
 
   const btn = $("btnRunOptimize");
@@ -2275,6 +2598,12 @@ async function handleRunOptimize() {
         block_names: state.blockNames,
         allocation_mode: state.allocationMode,
         scoring_target: state.scoringTarget,
+        ...(solvedRankWeights !== null
+          ? {
+              rank_weights: solvedRankWeights,
+              custom_weights_shift_ext3: Boolean(state.customWeightsShiftExt3),
+            }
+          : {}),
         subjects_config: state.subjectsConfig,
         exhaustive,
         excluded_ids: part.excludedIds,
@@ -2344,6 +2673,7 @@ function formatScoringLabel(raw) {
   return txt
     .replace(/Flat Top-(\d+)\s*\+\s*Linear Tail/gi, "Top choices")
     .replace(/Linear across all ranks/gi, "Linear")
+    .replace(/custom_weights/gi, "Custom weights")
     .replace(/tail_penalty/gi, "Tail penalty")
     .replace(/flat_top3_linear/gi, "Top choices")
     .replace(/Strict Merit Priority/gi, "Strict merit");
@@ -2377,6 +2707,9 @@ function formatOptimalityNote(sc) {
     head = `Optimal layout (${sc.layouts_evaluated} checked)`;
   }
   const parts = [head, `${sc.solve_seconds}s`];
+  if (sc.scoring_target === "custom_weights" && sc.custom_points != null && sc.custom_points_max != null) {
+    parts.push(`${sc.custom_points}/${sc.custom_points_max} pts`);
+  }
   if ((sc.excluded_subjects || []).length) {
     parts.push(`off: ${sc.excluded_subjects.join(", ")}`);
   }
@@ -2394,6 +2727,11 @@ function renderScenarioStrip() {
       const exclBadge = (sc.excluded_subjects || []).length
         ? `<span class="tag tag--off">${escapeHtml(sc.excluded_subjects.join(", "))} off</span>`
         : "";
+      const ptsBadge =
+        sc.scoring_target === "custom_weights" && sc.custom_points != null && sc.custom_points_max != null
+          ? `<span class="tag tag--accent">${escapeHtml(String(sc.custom_points))}/${escapeHtml(String(sc.custom_points_max))} pts</span>`
+          : "";
+      const headBadges = ptsBadge || exclBadge ? `<span class="file-meta">${ptsBadge}${exclBadge}</span>` : "";
       const cleanLabel = formatScoringLabel(sc.label);
       const tailWarn = ms.tail2Plus > 0 ? " scenario-stat--warn" : "";
       const multiWarn = ms.multi > 0 ? " scenario-stat--warn" : "";
@@ -2402,7 +2740,7 @@ function renderScenarioStrip() {
           <button type="button" class="scenario-btn" data-slug="${escapeHtml(sc.slug)}" aria-pressed="${active}">
             <span class="scenario-btn__head">
               <span class="scenario-btn__title">${escapeHtml(cleanLabel)}</span>
-              ${exclBadge}
+              ${headBadges}
             </span>
             <span class="scenario-btn__stats">
               <span class="scenario-stat">
@@ -2471,12 +2809,19 @@ function renderComparisonTable(activeSc) {
     return;
   }
 
+  const showCustomPts = scenarios.some((sc) => sc.custom_points != null);
+  const thCustom = $("thCompCustomPts");
+  if (thCustom) thCustom.hidden = !showCustomPts;
+
   $("comparisonBody").innerHTML = scenarios
     .map((sc) => {
       const ms = getScenarioMissStats(sc);
       const rowCls = sc.slug === activeSc.slug ? ' class="is-active-row"' : "";
       const exclNote = (sc.excluded_subjects || []).length
         ? ` <span class="merit-note">(${escapeHtml(sc.excluded_subjects.join(", "))} off)</span>`
+        : "";
+      const customPtsCell = showCustomPts
+        ? `<td class="num">${sc.custom_points != null ? `${escapeHtml(String(sc.custom_points))}/${escapeHtml(String(sc.custom_points_max))}` : "—"}</td>`
         : "";
       return `
         <tr${rowCls} data-comp-slug="${escapeHtml(sc.slug)}">
@@ -2490,6 +2835,7 @@ function renderComparisonTable(activeSc) {
           <td class="num">${ms.multi}</td>
           <td class="num">${escapeHtml(ms.worstText)}</td>
           <td class="num">${sc.total_rank_sum}</td>
+          ${customPtsCell}
           <td class="num">${sc.justified_envy_count}</td>
         </tr>
       `;
@@ -5272,6 +5618,7 @@ function init() {
     state.subjectsConfig = buildSuggestedSubjectsConfig(state.cohort, state.blockNames.length, cap);
     renderSubjectsConfigTable();
     renderChoicesPreview();
+    renderCustomWeightsBand();
     renderF4RanksGrid();
     renderF4Table();
     updateStage1FormulaOffStates();
@@ -5287,6 +5634,17 @@ function init() {
   document.querySelectorAll("#scoringTargetToggle button[data-target-val]").forEach((btn) => {
     btn.addEventListener("click", () => setScoringTarget(btn.dataset.targetVal));
   });
+  document.querySelectorAll("#customWeightPresets button[data-weight-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => applyCustomWeightPreset(btn.dataset.weightPreset));
+  });
+  $("customWeightsShiftExt3").addEventListener("change", (e) => {
+    state.customWeightsShiftExt3 = Boolean(e.target.checked);
+    state.customWeightsCustomized = true;
+    updateCustomWeightsVisibility();
+    if (state.results) setStage1ResultsStale(true);
+  });
+  $("btnResetCustomWeights").addEventListener("click", resetCustomWeights);
+  $("btnClearCustomWeights").addEventListener("click", resetCustomWeights);
   $("btnRunOptimize").addEventListener("click", handleRunOptimize);
 
   document.querySelectorAll(".tab-btn[data-tab]").forEach((btn) => {

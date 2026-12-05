@@ -226,18 +226,26 @@
 
               <div class="config-toolbar__group">
                 <div class="field">
-                  <label class="field__label" for="scoringTargetSelect">Scoring</label>
-                  <div id="scoringTargetToggle" class="mode-toggle mode-toggle--four" role="group" aria-label="Scoring target">
-                    <button type="button" class="mode-toggle__btn" data-target-val="all" aria-pressed="true" title="Compare Tail penalty, Top choices, and Linear">Compare all</button>
+                  <div class="field__label-row">
+                    <label class="field__label" for="scoringTargetSelect">Scoring</label>
+                    <span id="customWeightsActiveTag" class="tag tag--accent" hidden>
+                      <span>Custom included</span>
+                      <button id="btnClearCustomWeights" type="button" class="tag__clear" aria-label="Clear custom weights" title="Remove custom weights from Compare all">&times;</button>
+                    </span>
+                  </div>
+                  <div id="scoringTargetToggle" class="mode-toggle mode-toggle--five" role="group" aria-label="Scoring target">
+                    <button type="button" class="mode-toggle__btn" data-target-val="all" aria-pressed="true" title="Compare scoring targets side by side">Compare all</button>
                     <button type="button" class="mode-toggle__btn" data-target-val="tail_penalty" aria-pressed="false" title="Penalize deep backups and multiple misses">Tail penalty</button>
                     <button id="btnTargetTopK" type="button" class="mode-toggle__btn" data-target-val="flat_top3_linear" aria-pressed="false" title="Maximize primary-choice placements">Top choices</button>
                     <button type="button" class="mode-toggle__btn" data-target-val="linear" aria-pressed="false" title="Minimize total preference rank sum">Linear</button>
+                    <button type="button" class="mode-toggle__btn" data-target-val="custom_weights" aria-pressed="false" title="Editable per-rank point weights">Custom</button>
                   </div>
                   <select id="scoringTargetSelect" class="visually-hidden" name="scoring_target" tabindex="-1" aria-hidden="true">
                     <option value="all" selected>Compare all</option>
                     <option value="tail_penalty">Tail penalty</option>
                     <option value="flat_top3_linear">Top choices</option>
                     <option value="linear">Linear</option>
+                    <option value="custom_weights">Custom</option>
                   </select>
                 </div>
 
@@ -249,6 +257,30 @@
                   </div>
                 </div>
               </div>
+            </div>
+
+            <!-- Editable Per-Rank Point Weights (progressive disclosure when Custom is selected) -->
+            <div id="customWeightsBand" class="custom-weights-band" hidden>
+              <div class="custom-weights-band__head">
+                <div class="custom-weights-band__left">
+                  <span class="custom-weights-band__title">Point weights</span>
+                  <div id="customWeightPresets" class="custom-weight-presets" role="group" aria-label="Weight presets">
+                    <button type="button" class="weight-preset-chip" data-weight-preset="steep_tail" aria-pressed="true">Steep tail</button>
+                    <button type="button" class="weight-preset-chip" data-weight-preset="top_flat" aria-pressed="false">Top flat</button>
+                    <button type="button" class="weight-preset-chip" data-weight-preset="linear" aria-pressed="false">Linear</button>
+                    <button type="button" class="weight-preset-chip" data-weight-preset="quadratic" aria-pressed="false">Quadratic</button>
+                  </div>
+                </div>
+                <div class="custom-weights-band__controls">
+                  <label class="portal-check" title="Map External-3rd backup ranks (3rd+) to 4th+ weights">
+                    <input id="customWeightsShiftExt3" type="checkbox" checked>
+                    <span>Ext-3rd uses backup weights</span>
+                  </label>
+                  <button id="btnResetCustomWeights" type="button" class="btn btn--sm">Reset</button>
+                </div>
+              </div>
+              <div id="customWeightsGrid" class="custom-weights-grid" role="group" aria-label="Per-rank point weights"></div>
+              <div id="customWeightsError" class="formula-error" role="alert" hidden></div>
             </div>
 
             <h3>Offered subjects</h3>
@@ -492,6 +524,7 @@
                     <th scope="col" class="num">Multi-miss</th>
                     <th scope="col" class="num">Worst</th>
                     <th scope="col" class="num">Rank sum</th>
+                    <th scope="col" class="num" id="thCompCustomPts" hidden>Custom pts</th>
                     <th scope="col" class="num">Envy</th>
                   </tr>
                 </thead>

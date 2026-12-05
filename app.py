@@ -76,7 +76,7 @@ from allocator.parsers import (
     validate_appeals,
 )
 from allocator.sample_data import load_sample_cohort, load_sample_stage2_appeals
-from allocator.solver import solve_scenarios
+from allocator.solver import align_rank_weights, parse_bool_flag, solve_scenarios, validate_rank_weights
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
@@ -161,6 +161,67 @@ def _extract_formula_params(
 
     has_explicit = bool((has_overrides and raw_ov is not None) or (has_tie and raw_tb is not None))
     return overrides, tie_breaker, has_explicit
+
+
+def _extract_custom_weights_params(
+    body: dict[str, Any],
+    fallback: dict[str, Any] | None = None,
+) -> tuple[list[int | float] | None, bool | None, bool]:
+    """Extract and validate optional rank_weights and custom_weights_shift_ext3 from a request payload."""
+    fb = fallback if isinstance(fallback, dict) else {}
+    raw_rw = body["rank_weights"] if "rank_weights" in body else fb.get("rank_weights")
+    raw_shift = (
+        body["custom_weights_shift_ext3"]
+        if "custom_weights_shift_ext3" in body
+        else fb.get("custom_weights_shift_ext3")
+    )
+    rw = validate_rank_weights(raw_rw) if raw_rw is not None else None
+    shift = (
+        parse_bool_flag(raw_shift, default=True, field_name="custom_weights_shift_ext3")
+        if raw_shift is not None
+        else None
+    )
+    has_explicit = rw is not None or shift is not None
+    return rw, shift, has_explicit
+
+
+def _parse_rank_weights_text(raw: str) -> list[int | float]:
+    """Parse rank weights from a comma-separated string or JSON list string."""
+    txt = str(raw).strip()
+    if not txt:
+        raise ValueError("rank_weights cannot be empty.")
+    if txt.startswith("["):
+        return validate_rank_weights(json.loads(txt))
+    items: list[float] = []
+    for idx, tok in enumerate(txt.split(",")):
+        part = tok.strip()
+        if not part:
+            raise ValueError(f"rank_weights[{idx}] cannot be empty.")
+        try:
+            items.append(float(part))
+        except ValueError as exc:
+            raise ValueError(f"rank_weights[{idx}] ('{part}') must be a finite number.") from exc
+    return validate_rank_weights(items)
+
+
+def _custom_weights_match_existing(
+    existing_weights: list[Any] | None,
+    existing_shift: bool | None,
+    req_weights: list[int | float] | None,
+    req_shift: bool | None,
+    m_offered: int | None = None,
+) -> bool:
+    if req_weights is not None:
+        if existing_weights is None:
+            return False
+        target_len = m_offered if (m_offered is not None and m_offered > 0) else len(existing_weights)
+        if align_rank_weights(req_weights, target_len) != align_rank_weights(validate_rank_weights(existing_weights), target_len):
+            return False
+    if req_shift is not None:
+        eff_existing = True if existing_shift is None else bool(existing_shift)
+        if eff_existing != bool(req_shift):
+            return False
+    return True
 
 
 def _extract_raw_order_source(
@@ -652,6 +713,35 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                         status=HTTPStatus.NOT_FOUND,
                     )
                     return
+                req_rw = _parse_rank_weights_text(qs["rank_weights"][0]) if "rank_weights" in qs else None
+                req_shift = (
+                    parse_bool_flag(qs["custom_weights_shift_ext3"][0], default=True, field_name="custom_weights_shift_ext3")
+                    if "custom_weights_shift_ext3" in qs
+                    else None
+                )
+                if req_rw is not None or req_shift is not None:
+                    if not _custom_weights_match_existing(
+                        cached.get("rank_weights"),
+                        cached.get("custom_weights_shift_ext3"),
+                        req_rw,
+                        req_shift,
+                    ):
+                        cached_inputs = _get_run_inputs(run_id)
+                        if cached_inputs is None:
+                            raise ValueError("Run inputs expired; re-run allocation with updated rank_weights before exporting.")
+                        upd_cfg = dict(cached_inputs["config"])
+                        if req_rw is not None:
+                            upd_cfg["rank_weights"] = req_rw
+                        if req_shift is not None:
+                            upd_cfg["custom_weights_shift_ext3"] = req_shift
+                        if "scoring_target" in qs and qs["scoring_target"][0].strip():
+                            upd_cfg["scoring_target"] = qs["scoring_target"][0].strip()
+                        cached = solve_scenarios(
+                            students=cached_inputs["students"],
+                            subjects=cached_inputs["subjects"],
+                            config=upd_cfg,
+                            order_data=cached_inputs["order_data"],
+                        )
                 self._dispatch_export(path, cached, slug, kind)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
@@ -745,44 +835,74 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                     raise ValueError("Missing 'run_id' or 'result' in Stage 2 export request.")
             elif path in ("/api/export/xlsx", "/api/export/csv", "/api/export/zip"):
                 body = self._read_json_body()
-                formula_overrides, tie_breaker, has_explicit_f = _extract_formula_params(body)
+                body_cfg = body.get("config") if isinstance(body.get("config"), dict) else None
+                formula_overrides, tie_breaker, has_explicit_f = _extract_formula_params(body, fallback=body_cfg)
+                req_rw, req_shift, has_explicit_w = _extract_custom_weights_params(body, fallback=body_cfg)
                 if "run_id" in body and body["run_id"]:
                     run_id_s = str(body["run_id"])
                     cached = _get_run(run_id_s)
                     if cached is None:
                         raise ValueError("Run expired or not found.")
-                    if has_explicit_f:
+                    needs_w_resolve = has_explicit_w and not _custom_weights_match_existing(
+                        cached.get("rank_weights"),
+                        cached.get("custom_weights_shift_ext3"),
+                        req_rw,
+                        req_shift,
+                    )
+                    if has_explicit_f or needs_w_resolve:
                         cached_inputs = _get_run_inputs(run_id_s)
                         if cached_inputs is not None:
-                            updated_order = _resolve_order_with_formulas(
-                                body,
-                                cached_inputs["students"],
-                                cached_inputs["subjects"],
-                                cached_inputs["order_data"],
+                            updated_order = (
+                                _resolve_order_with_formulas(
+                                    body,
+                                    cached_inputs["students"],
+                                    cached_inputs["subjects"],
+                                    cached_inputs["order_data"],
+                                    fallback_params=body_cfg,
+                                )
+                                if has_explicit_f
+                                else cached_inputs["order_data"]
                             )
+                            upd_cfg = dict(cached_inputs["config"])
+                            if req_rw is not None:
+                                upd_cfg["rank_weights"] = req_rw
+                            if req_shift is not None:
+                                upd_cfg["custom_weights_shift_ext3"] = req_shift
+                            if body_cfg and body_cfg.get("scoring_target"):
+                                upd_cfg["scoring_target"] = body_cfg["scoring_target"]
+                            elif body.get("scoring_target"):
+                                upd_cfg["scoring_target"] = body["scoring_target"]
                             cached = solve_scenarios(
                                 students=cached_inputs["students"],
                                 subjects=cached_inputs["subjects"],
-                                config=cached_inputs["config"],
+                                config=upd_cfg,
                                 order_data=updated_order,
                             )
                         else:
                             first_sc = (cached.get("scenarios") or [{}])[0]
-                            if not _formula_params_match_existing(
+                            if has_explicit_f and not _formula_params_match_existing(
                                 first_sc.get("active_formulas"),
                                 first_sc.get("tie_breaker"),
                                 formula_overrides,
                                 tie_breaker,
                             ):
                                 raise ValueError("Run inputs expired; re-run allocation with updated formula_overrides before exporting.")
+                            if needs_w_resolve:
+                                raise ValueError("Run inputs expired; re-run allocation with updated rank_weights before exporting.")
                     self._dispatch_export(
                         path,
                         cached,
                         str(body.get("scenario", "")),
                         str(body.get("kind", "students")),
                     )
-                elif has_explicit_f and body.get("students") and body.get("subjects"):
-                    cfg_exp = dict(body.get("config") or {})
+                elif (has_explicit_f or has_explicit_w) and body.get("students") and body.get("subjects"):
+                    cfg_exp = dict(body_cfg or {})
+                    if req_rw is not None:
+                        cfg_exp["rank_weights"] = req_rw
+                    if req_shift is not None:
+                        cfg_exp["custom_weights_shift_ext3"] = req_shift
+                    if body.get("scoring_target") and "scoring_target" not in cfg_exp:
+                        cfg_exp["scoring_target"] = body["scoring_target"]
                     ord_exp = _resolve_order_with_formulas(
                         body,
                         body["students"],
@@ -819,6 +939,16 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                     ):
                         raise ValueError(
                             "Cannot apply new formula_overrides during stateless scenario export; pass run_id or students/subjects/order."
+                        )
+                    if has_explicit_w and not _custom_weights_match_existing(
+                        scenario.get("rank_weights"),
+                        scenario.get("custom_weights_shift_ext3"),
+                        req_rw,
+                        req_shift,
+                        m_offered=scenario.get("m_offered"),
+                    ):
+                        raise ValueError(
+                            "Cannot apply new rank_weights during stateless scenario export; pass run_id or students/subjects."
                         )
                     payload = {"subjects": subjects, "scenarios": all_scenarios}
                     self._dispatch_export(
@@ -937,6 +1067,10 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             config["excluded_reasons"] = body["excluded_reasons"]
         if "f4_repeaters" in body and "f4_repeaters" not in config:
             config["f4_repeaters"] = body["f4_repeaters"]
+        if "rank_weights" in body and "rank_weights" not in config:
+            config["rank_weights"] = body["rank_weights"]
+        if "custom_weights_shift_ext3" in body and "custom_weights_shift_ext3" not in config:
+            config["custom_weights_shift_ext3"] = body["custom_weights_shift_ext3"]
 
         result = solve_scenarios(
             students=students,

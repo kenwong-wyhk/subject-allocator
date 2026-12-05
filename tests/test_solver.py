@@ -9,14 +9,18 @@ from pathlib import Path
 from allocator.parsers import parse_allocation_order, parse_student_choices
 from allocator.sample_data import load_sample_cohort
 from allocator.solver import (
+    align_rank_weights,
     build_layout_tuples,
+    custom_weights_lag_scale,
     fast_conflict_lower_bound,
+    make_custom_weights_cost_fn,
     shift_ranks_for_offered_subjects,
     solve_layout_exact,
     solve_scenarios,
     subset_cost_flat_top3_linear,
     subset_cost_linear,
     subset_cost_tail_penalty,
+    validate_rank_weights,
 )
 
 FORM_A_PATH = Path(
@@ -492,6 +496,275 @@ class TestSolver(unittest.TestCase):
         self.assertEqual(by_m["tail_penalty"]["multi_miss_students"], 0)
         self.assertEqual(by_m["tail_penalty"]["tail_penalty_units"], 5)
         self.assertEqual(len(by_m["linear"]["tail_cases"]), 1)
+
+    def test_custom_weights_validation_alignment_and_cost_fn(self) -> None:
+        # Reject invalid types, empty, bool, NaN, inf, and out-of-range
+        for bad in (
+            [],
+            "10,9,8",
+            123,
+            {"1": 10},
+            [True, 5],
+            [False, 5],
+            ["abc", 5],
+            ["10", 5],
+            [None, 5],
+            [10, float("nan")],
+            [10, float("inf")],
+            [10, float("-inf")],
+            [10_000.01, 0],
+            [-10_000.01, 0],
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad!r}"):
+                validate_rank_weights(bad)
+
+        # Clean formatting: whole numbers as int, decimals quantized to hundredths, -0.0 -> 0
+        norm = validate_rank_weights([10_000.0, -0.0, 9.25, -3.75, -10_000.0])
+        self.assertEqual(norm, [10000, 0, 9.25, -3.75, -10000])
+        self.assertIsInstance(norm[0], int)
+        self.assertIsInstance(norm[1], int)
+        self.assertIsInstance(norm[2], float)
+
+        # Alignment slices or extends smoothly without mutating caller list
+        saved = [10, 9, 8, 5, 1, -5, -15, -35, -75]
+        snapshot = list(saved)
+        self.assertEqual(align_rank_weights(saved, 5), [10, 9, 8, 5, 1])
+        self.assertEqual(align_rank_weights(saved, 10), [10, 9, 8, 5, 1, -5, -15, -35, -75, -115])
+        self.assertEqual(align_rank_weights([10], 3), [10, 9, 8])
+        self.assertEqual(align_rank_weights([0, -9990], 4), [0, -9990, -10000, -10000])
+        self.assertEqual(saved, snapshot)
+
+        # Exact cost function: 100 * sum(W_max - W[r_eff - 1]) + sum(r)
+        fn_shift = make_custom_weights_cost_fn([10.5, 9.25, 8, 5], n_blocks=3, shift_ext3=True)
+        fn_raw = make_custom_weights_cost_fn([10.5, 9.25, 8, 5], n_blocks=3, shift_ext3=False)
+        ranks = [1, 2, 3, 4]
+        # Regular k=3: (1st, 2nd, 4th) -> loss = 0 + 125 + 550 = 675, rank_sum = 7
+        self.assertEqual(fn_shift(ranks, (0, 1, 3), 3), 67_507)
+        # External-3rd k=2: (1st, 3rd) -> shifted maps 3rd to 4th (w=5, loss=550); unshifted uses 3rd (w=8, loss=250)
+        self.assertEqual(fn_shift(ranks, (0, 2, None), 2), 55_004)
+        self.assertEqual(fn_raw(ranks, (0, 2, None), 2), 25_004)
+        # Equal weights tie-break by smaller rank sum; lag_scale clamps within [10_000, 1e8]
+        fn_eq = make_custom_weights_cost_fn([5, 5, 5, 5], n_blocks=3)
+        self.assertEqual(fn_eq(ranks, (0, 1, 2), 3), 6)
+        self.assertEqual(fn_eq(ranks, (0, 1, 3), 3), 7)
+        self.assertEqual(custom_weights_lag_scale([5, 5, 5]), 10_000.0)
+        self.assertEqual(custom_weights_lag_scale([10_000, -10_000]), 1e8)
+        self.assertLess(make_custom_weights_cost_fn([10_000, -10_000], n_blocks=5)([1, 2, 2, 2, 2], (0, 1, 2, 3, 4), 5), 10**11)
+
+        # Non-monotone weights still yield exact fast_conflict_lower_bound
+        non_mono_fn = make_custom_weights_cost_fn([1, 2, 3, 10], n_blocks=2)
+        self.assertFalse(non_mono_fn.is_monotone)
+        stus = [{"id_str": "1", "ranks": [1, 2, 3, 4]}]
+        layout = [[(0, 1), (3, 1)], [(1, 1), (2, 1)]]
+        clb = fast_conflict_lower_bound(stus, layout, non_mono_fn)
+        _, _, opts = build_layout_tuples(stus, layout, [2, 2, 2, 2], non_mono_fn)
+        self.assertEqual(clb, min(o[0] for o in opts[0]))
+
+    def test_custom_weights_exact_milp_decimals_negatives_and_compare_all(self) -> None:
+        # Deep-tail instance: steep negative weight on 5th eliminates the 5th-choice seat
+        csv_deep = (
+            "Class,#,ID,Name,姓名,P,Q,C1,C2,C3,C4,Z\n"
+            "3A,1,1,Stu1,甲,1st,2nd,3rd,4th,6th,5th,7th\n"
+            "3A,2,2,Stu2,乙,1st,2nd,6th,3rd,4th,7th,5th\n"
+            "3A,3,3,Stu3,丙,1st,2nd,6th,7th,3rd,4th,5th\n"
+            "3A,4,4,Stu4,丁,1st,2nd,3rd,5th,6th,7th,4th\n"
+        ).encode("utf-8")
+        coh = parse_student_choices(csv_deep, "cw_deep.csv")
+        deep_cfg = [
+            {"subject": "P", "min_classes": 1, "max_classes": 1, "max_class_size": 4, "block_rule": "spread", "allowed_blocks": [0]},
+            {"subject": "Q", "min_classes": 1, "max_classes": 1, "max_class_size": 4, "block_rule": "spread", "allowed_blocks": [1]},
+            {"subject": "C1", "min_classes": 1, "max_classes": 1, "max_class_size": 1, "block_rule": "spread", "allowed_blocks": [2]},
+            {"subject": "C2", "min_classes": 1, "max_classes": 1, "max_class_size": 1, "block_rule": "spread", "allowed_blocks": [2]},
+            {"subject": "C3", "min_classes": 1, "max_classes": 1, "max_class_size": 1, "block_rule": "spread", "allowed_blocks": [2]},
+            {"subject": "C4", "min_classes": 1, "max_classes": 1, "max_class_size": 1, "block_rule": "spread", "allowed_blocks": [2]},
+            {"subject": "Z", "min_classes": 1, "max_classes": 1, "max_class_size": 1, "block_rule": "spread", "allowed_blocks": [0]},
+        ]
+
+        # Missing rank_weights when scoring_target="custom_weights" raises ValueError
+        with self.assertRaises(ValueError):
+            solve_scenarios(
+                coh["students"],
+                coh["subjects"],
+                {"block_names": ["X1", "X2", "X3"], "allocation_mode": "cohort_satisfaction", "scoring_target": "custom_weights", "subjects_config": deep_cfg},
+            )
+
+        # Decimal + negative weights: spread gives 4*(10.25+9.5) + 8.1 + 3*5.05 = 79 + 8.1 + 15.15 = 102.25
+        # vs jump: 4*(10.25+9.5) + 3*8.1 + (-20.75) = 79 + 24.3 - 20.75 = 82.55
+        dec_weights = [10.25, 9.5, 8.1, 5.05, -20.75, -50, -100]
+        res_cw = solve_scenarios(
+            coh["students"],
+            coh["subjects"],
+            {
+                "block_names": ["X1", "X2", "X3"],
+                "allocation_mode": "cohort_satisfaction",
+                "scoring_target": "custom_weights",
+                "rank_weights": dec_weights,
+                "subjects_config": deep_cfg,
+            },
+        )
+        self.assertEqual(len(res_cw["scenarios"]), 1)
+        sc = res_cw["scenarios"][0]
+        self.assertEqual(sc["scoring_target"], "custom_weights")
+        self.assertEqual(sc["scoring_target_label"], "Custom weights")
+        self.assertEqual(sc["worst_rank"], 4)
+        self.assertEqual(sc["miss_1_seats"], 3)
+        self.assertEqual(sc["miss_2_seats"], 0)
+        self.assertEqual(sc["custom_points"], 102.25)
+        self.assertEqual(sc["custom_points_max"], 111.4)
+        self.assertEqual(sc["scoring_points"], 102.25)
+        self.assertEqual(sc["scoring_points_max"], 111.4)
+        self.assertEqual(sc["rank_weights"], dec_weights)
+        self.assertTrue(sc["custom_weights_shift_ext3"])
+
+        # Whole-number totals formatted as int
+        int_weights = [10, 9, 8, 5, -20, -50, -100]
+        res_all_with = solve_scenarios(
+            coh["students"],
+            coh["subjects"],
+            {
+                "block_names": ["X1", "X2", "X3"],
+                "allocation_mode": "cohort_satisfaction",
+                "scoring_target": "all",
+                "rank_weights": int_weights,
+                "subjects_config": deep_cfg,
+            },
+        )
+        self.assertEqual(
+            [s["scoring_target"] for s in res_all_with["scenarios"]],
+            ["custom_weights", "tail_penalty", "flat_top3_linear", "linear"],
+        )
+        cw_sc = res_all_with["scenarios"][0]
+        lin_sc = res_all_with["scenarios"][3]
+        self.assertEqual(cw_sc["custom_points"], 99)
+        self.assertIsInstance(cw_sc["custom_points"], int)
+        self.assertEqual(cw_sc["custom_points_max"], 108)
+        self.assertIsInstance(cw_sc["custom_points_max"], int)
+        self.assertEqual(cw_sc["scoring_points"], 99)
+        self.assertEqual(cw_sc["rank_weights"], int_weights)
+        # Non-custom scenarios in "all" still compute custom_points for comparison
+        self.assertEqual(lin_sc["custom_points"], 80)  # 4*(10+9) + 3*8 - 20 = 80
+        self.assertIsNone(lin_sc["rank_weights"])
+
+        # scoring_target="all" WITHOUT rank_weights returns 3 scenarios
+        res_all_without = solve_scenarios(
+            coh["students"],
+            coh["subjects"],
+            {
+                "block_names": ["X1", "X2", "X3"],
+                "allocation_mode": "cohort_satisfaction",
+                "scoring_target": "all",
+                "subjects_config": deep_cfg,
+            },
+        )
+        self.assertEqual(
+            [s["scoring_target"] for s in res_all_without["scenarios"]],
+            ["tail_penalty", "flat_top3_linear", "linear"],
+        )
+        self.assertIsNone(res_all_without["scenarios"][0]["custom_points"])
+
+        # strict_merit with custom_weights (explicit and via "all" + rank_weights)
+        for req_t in ("custom_weights", "all"):
+            res_m2 = solve_scenarios(
+                coh["students"],
+                coh["subjects"],
+                {
+                    "block_names": ["X1", "X2", "X3"],
+                    "allocation_mode": "strict_merit",
+                    "scoring_target": req_t,
+                    "rank_weights": int_weights,
+                    "subjects_config": deep_cfg,
+                },
+            )
+            m2_sc = res_m2["scenarios"][0]
+            self.assertEqual(m2_sc["scoring_target"], "custom_weights")
+            self.assertEqual(m2_sc["justified_envy_count"], 0)
+            self.assertEqual(m2_sc["scoring_points"], m2_sc["custom_points"])
+            self.assertEqual(m2_sc["rank_weights"], int_weights)
+
+    def test_custom_weights_shift_ext3_true_vs_false_and_multicombo(self) -> None:
+        # Reg (k=3): A=1, C=2, B=3, D=4, E=5
+        # Ext (k=2): A=1, B=2, C=3, D=4, E=5
+        # Fixed blocks: X1={A(2)}, X2={B(1), D(2)}, X3={C(2), E(2)}
+        # Weights = [10, 9, 6, 0, -5]:
+        #   Option 1 (Ext: A=1,B=2; Reg: A=1,C=2,D=4): 19 + 19 = 38 (both modes)
+        #   Option 2 (Ext: A=1,C=3; Reg: A=1,C=2,B=3):
+        #     shift_ext3=True  -> Ext C=3 maps to 4th (0): 10 + 25 = 35 < 38 -> picks Option 1!
+        #     shift_ext3=False -> Ext C=3 stays 3rd (6):   16 + 25 = 41 > 38 -> picks Option 2!
+        csv_bytes = (
+            "Class,#,ID,Name,姓名,A,B,C,D,E,Music\n"
+            '3A,1,1,Reg,甲,1st,3rd,2nd,4th,5th,\n'
+            '3A,2,2,Ext,乙,1st,2nd,3rd,4th,5th,"Yes, Music as a 3rd elective"\n'
+        ).encode("utf-8")
+        coh = parse_student_choices(csv_bytes, "ext3_shift.csv")
+        subjs_cfg = [
+            {"subject": "A", "min_classes": 1, "max_classes": 1, "max_class_size": 2, "block_rule": "spread", "allowed_blocks": [0]},
+            {"subject": "B", "min_classes": 1, "max_classes": 1, "max_class_size": 1, "block_rule": "spread", "allowed_blocks": [1]},
+            {"subject": "C", "min_classes": 1, "max_classes": 1, "max_class_size": 2, "block_rule": "spread", "allowed_blocks": [2]},
+            {"subject": "D", "min_classes": 1, "max_classes": 1, "max_class_size": 2, "block_rule": "spread", "allowed_blocks": [1]},
+            {"subject": "E", "min_classes": 1, "max_classes": 1, "max_class_size": 2, "block_rule": "spread", "allowed_blocks": [2]},
+        ]
+        weights = [10, 9, 6, 0, -5]
+        # custom_points_max = (10+9+6) + (10+9) = 44
+        res_shift = solve_scenarios(
+            coh["students"],
+            coh["subjects"],
+            {
+                "block_names": ["X1", "X2", "X3"],
+                "allocation_mode": "cohort_satisfaction",
+                "scoring_target": "custom_weights",
+                "rank_weights": weights,
+                "custom_weights_shift_ext3": True,
+                "subjects_config": subjs_cfg,
+            },
+        )
+        sc_shift = res_shift["scenarios"][0]
+        ext_shift = next(st for st in sc_shift["students"] if st["id_str"] == "2")
+        self.assertEqual(sorted(a["subject"] for a in ext_shift["assignments"] if not a["is_external"]), ["A", "B"])
+        self.assertEqual(sc_shift["custom_points"], 38)
+        self.assertEqual(sc_shift["custom_points_max"], 44)
+        self.assertTrue(sc_shift["custom_weights_shift_ext3"])
+
+        res_raw = solve_scenarios(
+            coh["students"],
+            coh["subjects"],
+            {
+                "block_names": ["X1", "X2", "X3"],
+                "allocation_mode": "cohort_satisfaction",
+                "scoring_target": "custom_weights",
+                "rank_weights": weights,
+                "custom_weights_shift_ext3": False,
+                "subjects_config": subjs_cfg,
+            },
+        )
+        sc_raw = res_raw["scenarios"][0]
+        ext_raw = next(st for st in sc_raw["students"] if st["id_str"] == "2")
+        self.assertEqual(sorted(a["subject"] for a in ext_raw["assignments"] if not a["is_external"]), ["A", "C"])
+        self.assertEqual(sc_raw["custom_points"], 41)
+        self.assertEqual(sc_raw["custom_points_max"], 44)
+        self.assertFalse(sc_raw["custom_weights_shift_ext3"])
+
+        # Multi-combo 0..1 aligns weights without mutating teacher's saved array
+        combo_cfg = [
+            {**c, "min_classes": 0, "max_classes": 1} if c["subject"] == "E" else c
+            for c in subjs_cfg
+        ]
+        saved_4 = [10, 9, 6, 0]
+        res_combo = solve_scenarios(
+            coh["students"],
+            coh["subjects"],
+            {
+                "block_names": ["X1", "X2", "X3"],
+                "allocation_mode": "cohort_satisfaction",
+                "scoring_target": "custom_weights",
+                "subjects_config": combo_cfg,
+            },
+            rank_weights=saved_4,
+            custom_weights_shift_ext3=True,
+        )
+        self.assertEqual(saved_4, [10, 9, 6, 0])
+        by_m = {sc["m_offered"]: sc for sc in res_combo["scenarios"]}
+        self.assertEqual(by_m[4]["rank_weights"], [10, 9, 6, 0])
+        self.assertEqual(by_m[5]["rank_weights"], [10, 9, 6, 0, -6])
 
     @unittest.skipUnless(FORM_A_PATH.is_file(), "Real Form A .numbers file not present on this machine")
     def test_exact_reproduction_form_a_numbers(self) -> None:

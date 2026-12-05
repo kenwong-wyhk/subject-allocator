@@ -52,6 +52,10 @@ class TestHttpServer(unittest.TestCase):
         self.assertIn(b"scoringTargetSelect", body)
         self.assertIn(b'data-target-val="all"', body)
         self.assertIn(b'data-target-val="tail_penalty"', body)
+        self.assertIn(b'data-target-val="custom_weights"', body)
+        self.assertIn(b"customWeightsBand", body)
+        self.assertIn(b"customWeightsShiftExt3", body)
+        self.assertIn(b"btnResetCustomWeights", body)
         self.assertIn(b"Compare all", body)
         self.assertIn(b"Tail penalty", body)
         self.assertIn(b"Top choices", body)
@@ -667,6 +671,165 @@ class TestHttpServer(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"tail_penalty", comp_csv)
         self.assertIn(b"Tail_Penalty_Units", comp_csv)
+
+    def test_custom_weights_http_solve_validation_export_and_cli(self) -> None:
+        import io
+        import tempfile
+        import zipfile
+        from pathlib import Path
+
+        from allocator.parsers import read_xlsx_sheets
+        from cli import main as cli_main
+
+        choices_bytes, _ = generate_sample_csvs(seed=88, students_per_class=6)
+        status, p_body, _ = self._post_json(
+            "/api/parse",
+            {"filename": "cw_api.csv", "content_base64": base64.b64encode(choices_bytes).decode("ascii")},
+        )
+        self.assertEqual(status, 200)
+        cohort = json.loads(p_body)
+        subjs_cfg = [
+            {"subject": s, "min_classes": 1, "max_classes": 1, "max_class_size": 14, "block_rule": "spread", "allowed_blocks": [0, 1, 2]}
+            for s in cohort["subjects"]
+        ]
+        base_cfg = {
+            "block_names": ["X1", "X2", "X3"],
+            "allocation_mode": "cohort_satisfaction",
+            "scoring_target": "custom_weights",
+            "subjects_config": subjs_cfg,
+        }
+
+        # 1. Invalid rank_weights payloads return clean HTTP 400
+        bad_raw_bodies = [
+            json.dumps({"students": cohort["students"], "subjects": cohort["subjects"], "config": base_cfg}).encode("utf-8"),
+            json.dumps({"students": cohort["students"], "subjects": cohort["subjects"], "config": {**base_cfg, "rank_weights": []}}).encode("utf-8"),
+            json.dumps({"students": cohort["students"], "subjects": cohort["subjects"], "config": {**base_cfg, "rank_weights": ["abc", 5, 1]}}).encode("utf-8"),
+            json.dumps({"students": cohort["students"], "subjects": cohort["subjects"], "config": {**base_cfg, "rank_weights": [True, 5, 1]}}).encode("utf-8"),
+            json.dumps({"students": cohort["students"], "subjects": cohort["subjects"], "config": {**base_cfg, "rank_weights": [10001, 5, 1]}}).encode("utf-8"),
+            json.dumps({"students": cohort["students"], "subjects": cohort["subjects"], "config": {**base_cfg, "rank_weights": [-10001, 5, 1]}}).encode("utf-8"),
+            (
+                '{"students":' + json.dumps(cohort["students"])
+                + ',"subjects":' + json.dumps(cohort["subjects"])
+                + ',"config":' + json.dumps(base_cfg)[:-1]
+                + ',"rank_weights":[10,NaN,1]}}'
+            ).encode("utf-8"),
+            (
+                '{"students":' + json.dumps(cohort["students"])
+                + ',"subjects":' + json.dumps(cohort["subjects"])
+                + ',"config":' + json.dumps(base_cfg)[:-1]
+                + ',"rank_weights":[10,Infinity,1]}}'
+            ).encode("utf-8"),
+        ]
+        for raw_body in bad_raw_bodies:
+            req = urllib.request.Request(
+                f"{self.base}/api/solve",
+                data=raw_body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as http_err:
+                urllib.request.urlopen(req)
+            try:
+                self.assertEqual(http_err.exception.code, 400)
+                err_data = json.loads(http_err.exception.read().decode("utf-8"))
+                self.assertIn("error", err_data)
+            finally:
+                http_err.exception.close()
+
+        # 2. Valid Compare all with rank_weights returns 4 scenarios starting with custom_weights
+        weights = [10, 9, 8, 5, 1, -5, -15, -35, -75, -155]
+        status, s_body, _ = self._post_json(
+            "/api/solve",
+            {
+                "students": cohort["students"],
+                "subjects": cohort["subjects"],
+                "config": {
+                    **base_cfg,
+                    "scoring_target": "all",
+                    "rank_weights": weights,
+                    "custom_weights_shift_ext3": True,
+                },
+            },
+        )
+        self.assertEqual(status, 200)
+        solved = json.loads(s_body)
+        self.assertEqual(
+            [sc["scoring_target"] for sc in solved["scenarios"]],
+            ["custom_weights", "tail_penalty", "flat_top3_linear", "linear"],
+        )
+        cw_sc = solved["scenarios"][0]
+        self.assertEqual(cw_sc["scoring_points"], cw_sc["custom_points"])
+        self.assertEqual(cw_sc["rank_weights"], weights)
+        self.assertTrue(cw_sc["custom_weights_shift_ext3"])
+
+        # 3. Export .xlsx, .zip, and POST /api/export/xlsx with updated rank_weights + shift=False
+        status, xlsx_bytes, _ = self._get(f"/api/export/xlsx?run_id={solved['run_id']}&scenario={cw_sc['slug']}")
+        self.assertEqual(status, 200)
+        self.assertTrue(verify_xlsx_bytes(xlsx_bytes))
+        sum_text = "\n".join(str(c) for row in dict(read_xlsx_sheets(xlsx_bytes))["Summary"] for c in row if c is not None)
+        self.assertIn("Custom Point Weights", sum_text)
+        self.assertIn("Ext-3rd backup shift: On", sum_text)
+
+        alt_weights = [12, 10, 8, 4, 0, -4, -8, -12, -16, -20]
+        status, xlsx_alt, _ = self._post_json(
+            "/api/export/xlsx",
+            {
+                "run_id": solved["run_id"],
+                "scenario": cw_sc["slug"],
+                "rank_weights": alt_weights,
+                "custom_weights_shift_ext3": False,
+            },
+        )
+        self.assertEqual(status, 200)
+        alt_text = "\n".join(str(c) for row in dict(read_xlsx_sheets(xlsx_alt))["Summary"] for c in row if c is not None)
+        self.assertIn("1st=12, 2nd=10, 3rd=8, 4th=4", alt_text)
+        self.assertIn("Ext-3rd backup shift: Off", alt_text)
+
+        status, zip_bytes, _ = self._get(f"/api/export/zip?run_id={solved['run_id']}&scenario={cw_sc['slug']}")
+        self.assertEqual(status, 200)
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            comp_txt = zf.read("comparison_summary.csv").decode("utf-8-sig")
+        self.assertIn("Rank_Weights", comp_txt)
+        self.assertIn("custom_weights", comp_txt)
+
+        # Invalid rank_weights on /api/export/xlsx returns HTTP 400
+        with self.assertRaises(urllib.error.HTTPError) as exp_err:
+            self._post_json(
+                "/api/export/xlsx",
+                {"run_id": solved["run_id"], "rank_weights": ["nope"]},
+            )
+        try:
+            self.assertEqual(exp_err.exception.code, 400)
+        finally:
+            exp_err.exception.close()
+
+        # 4. CLI --scoring-target custom_weights --rank-weights
+        with tempfile.TemporaryDirectory() as tmp:
+            in_csv = Path(tmp) / "choices.csv"
+            out_dir = Path(tmp) / "out"
+            in_csv.write_bytes(choices_bytes)
+            rc = cli_main(
+                [
+                    str(in_csv),
+                    "--scoring-target",
+                    "custom_weights",
+                    "--rank-weights",
+                    "10,9,8,5,1,-5,-15,-35,-75,-155",
+                    "--cap",
+                    "14",
+                    "--out-dir",
+                    str(out_dir),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(summary["scenarios"]), 1)
+            self.assertTrue(all(s["scoring_target"] == "custom_weights" for s in summary["scenarios"]))
+            for sc_cli in summary["scenarios"]:
+                self.assertEqual(len(sc_cli["rank_weights"]), sc_cli["m_offered"])
+                self.assertEqual(sc_cli["scoring_points"], sc_cli["custom_points"])
+            bad_rc = cli_main([str(in_csv), "--scoring-target", "custom_weights", "--rank-weights", "10,bad,1"])
+            self.assertEqual(bad_rc, 1)
 
 
 if __name__ == "__main__":
