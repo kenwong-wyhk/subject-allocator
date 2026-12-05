@@ -26,7 +26,7 @@ All optimization (Stage 1 exact MILP & Mode 2 Deferred Acceptance, plus Stage 2 
 
 Before creating a Firebase project, you can test every student stage on your Mac:
 
-1. Start Subject Allocator (`Double-click Start Subject Allocator.command` or run `python3 app.py --port 8765`).
+1. Start Subject Allocator (double-click **`Start Subject Allocator.command`** on macOS, **`Start Subject Allocator.bat`** on Windows, or run `python3 app.py --port 8765`).
 2. Click the **`Student Portal · Firebase Sync`** tab in the top navigation bar (target defaults to **Local simulator**).
 3. Click **`Open Local Student Portal Preview`** (`/student`) to test:
    - `Stage 1 Open`: rank subjects with Up/Down arrows or auto-swapping dropdowns, print the parent signature slip (`Cmd+P`).
@@ -101,11 +101,14 @@ Before creating a Firebase project, you can test every student stage on your Mac
 
 ## Step 5: Deploy Firestore Rules, Indexes & Hosting
 
-Requires **Node.js LTS** (`https://nodejs.org/`) once on your Mac for `npx firebase-tools`.
+Requires **Node.js LTS** (`https://nodejs.org/`) once on the computer you deploy from for `npx firebase-tools` (not needed for daily local allocation or syncing).
 
-### Option A — macOS Double-Click Script
-Double-click **`Deploy Firebase Portal.command`** in the repository root (or `firebase/deploy_firebase.command`). It will:
-1. Verify (or auto-generate from `.portal_config.json`) `firebase/public/firebase-config.js` and `firebase/.firebaserc`.
+### Option A — Double-Click Script (macOS / Windows)
+- **macOS:** Double-click **`Deploy Firebase Portal.command`** in the repository root (or `firebase/deploy_firebase.command`).
+- **Windows:** Double-click **`Deploy Firebase Portal.bat`** in the repository root (or `firebase/deploy_firebase.bat`).
+
+Both scripts will:
+1. Verify (or auto-generate from `.portal_config.json` via `firebase/sync_hosting_config.py`) `firebase/public/firebase-config.js` and `firebase/.firebaserc`.
 2. Prompt you to sign in to Firebase CLI (`firebase login`) on first run.
 3. Deploy `firestore.rules`, `firestore.indexes.json`, and `firebase/public/` Hosting.
 
@@ -152,6 +155,20 @@ https://<your-project-id>.web.app
 
 6. **Publish Final Results**:
    - Click **`Publish Final Results → Portal`** (flips stage to `final_published` if checked). Every student sees only their own final `X1..XK` timetable blocks and a sanitized appeal status/explanation (no classmate swap names, no merit ranks, no cut-offs).
+
+---
+
+## Transfer to Another Mac or Windows PC
+
+1. **Get the repository files**:
+   - **Option 1 (Git):** `git clone https://github.com/kenwong-wyhk/subject-allocator.git`
+   - **Option 2 (Portable archive):** Extract `Subject-Allocator-Portable.zip`.
+2. **Launch Subject Allocator**:
+   - Double-click **`Start Subject Allocator.command`** (macOS) or **`Start Subject Allocator.bat`** (Windows; requires Python 3.10+ from [python.org/downloads](https://www.python.org/downloads/) with **"Add python.exe to PATH"** checked).
+3. **Reconnect your Firebase project**:
+   - Copy your existing gitignored `.portal_config.json` into the project root folder, **or** paste and save `firebaseConfig` once in **`Student portal → Firebase configuration`**.
+4. **Redeploy Hosting / Firestore rules (optional)**:
+   - Double-click **`Deploy Firebase Portal.command`** (macOS) or **`Deploy Firebase Portal.bat`** (Windows). **Node.js LTS** (`https://nodejs.org/`) is required only when redeploying Firebase Hosting or security rules.
 
 ---
 

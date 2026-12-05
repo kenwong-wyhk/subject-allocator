@@ -2784,6 +2784,218 @@ class TestDeployFirebaseLauncher(unittest.TestCase):
                     ],
                 )
 
+    def test_deploy_firebase_command_generates_config_from_portal_config(self) -> None:
+        bash_bin = Path("/bin/bash")
+        if not bash_bin.is_file():
+            self.skipTest("/bin/bash not available")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fb_dir = root / "firebase"
+            pub_dir = fb_dir / "public"
+            bin_dir = root / "bin"
+            pub_dir.mkdir(parents=True)
+            bin_dir.mkdir(parents=True)
+
+            script_dst = fb_dir / "deploy_firebase.command"
+            shutil.copy2(REPO_ROOT / "firebase" / "deploy_firebase.command", script_dst)
+            script_dst.chmod(0o755)
+            shutil.copy2(
+                REPO_ROOT / "firebase" / "sync_hosting_config.py",
+                fb_dir / "sync_hosting_config.py",
+            )
+            (root / ".portal_config.json").write_text(
+                json.dumps(
+                    {
+                        "firebaseConfig": {
+                            "apiKey": "stub-api-key",
+                            "authDomain": "wyhk-test.firebaseapp.com",
+                            "projectId": "wyhk-test",
+                        },
+                        "schoolDomain": "WAHYAN.EDU.HK",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stub_npx = bin_dir / "npx"
+            stub_npx.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub_npx.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                [str(bash_bin), str(script_dst)],
+                cwd=str(fb_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+            cfg_js = (pub_dir / "firebase-config.js").read_text(encoding="utf-8")
+            self.assertIn('"projectId": "wyhk-test"', cfg_js)
+            self.assertIn('window.__PORTAL_SCHOOL_DOMAIN__ = "wahyan.edu.hk";', cfg_js)
+            rc = json.loads((fb_dir / ".firebaserc").read_text(encoding="utf-8"))
+            self.assertEqual(rc, {"projects": {"default": "wyhk-test"}})
+
+
+class TestWindowsBatLaunchersAndGitattributes(unittest.TestCase):
+    """Verify Windows .bat launchers, CRLF enforcement, npx call guards, and sync script."""
+
+    BAT_FILES = (
+        "Start Subject Allocator.bat",
+        "Deploy Firebase Portal.bat",
+        "firebase/deploy_firebase.bat",
+    )
+    COMMAND_FILES = (
+        "Start Subject Allocator.command",
+        "Deploy Firebase Portal.command",
+        "firebase/deploy_firebase.command",
+    )
+
+    def test_gitattributes_enforces_launcher_line_endings(self) -> None:
+        gitattributes_path = REPO_ROOT / ".gitattributes"
+        self.assertTrue(gitattributes_path.is_file(), ".gitattributes must exist")
+        lines = [
+            " ".join(line.strip().split())
+            for line in gitattributes_path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        self.assertIn("*.bat text eol=crlf", lines)
+        self.assertIn("*.command text eol=lf", lines)
+        self.assertIn("*.sh text eol=lf", lines)
+
+    def test_bat_launchers_exist_and_use_strict_crlf_line_endings(self) -> None:
+        for rel_path in self.BAT_FILES:
+            with self.subTest(script=rel_path):
+                path = REPO_ROOT / rel_path
+                self.assertTrue(path.is_file(), f"Missing {rel_path}")
+                raw = path.read_bytes()
+                self.assertIn(b"\r\n", raw, f"{rel_path} must use CRLF line endings")
+                stripped = raw.replace(b"\r\n", b"")
+                self.assertNotIn(b"\n", stripped, f"{rel_path} contains bare LF")
+                self.assertNotIn(b"\r", stripped, f"{rel_path} contains bare CR")
+                # Keep ASCII-only so Windows cmd.exe default code pages never render mojibake
+                raw.decode("ascii")
+
+    def test_command_launchers_use_lf_line_endings(self) -> None:
+        for rel_path in self.COMMAND_FILES:
+            with self.subTest(script=rel_path):
+                raw = (REPO_ROOT / rel_path).read_bytes()
+                self.assertNotIn(b"\r", raw, f"{rel_path} must use LF line endings")
+
+    def test_bat_launchers_guard_every_npx_invocation_with_call(self) -> None:
+        for rel_path in self.BAT_FILES:
+            text = (REPO_ROOT / rel_path).read_text(encoding="ascii")
+            for lineno, raw_line in enumerate(text.splitlines(), start=1):
+                line = raw_line.strip()
+                lower = line.lower()
+                if (
+                    not line
+                    or lower.startswith("rem ")
+                    or lower == "rem"
+                    or lower.startswith("::")
+                    or lower.startswith("echo ")
+                    or lower.startswith("echo.")
+                ):
+                    continue
+                if re.search(r"\bnpx\b", lower):
+                    self.assertRegex(
+                        lower,
+                        r"(^|[&(]\s*)call\s+npx\b",
+                        msg=f"{rel_path}:{lineno} invokes npx without 'call': {line}",
+                    )
+
+    def test_start_subject_allocator_bat_probes_python_310_without_where_trap(self) -> None:
+        text = (REPO_ROOT / "Start Subject Allocator.bat").read_text(encoding="ascii")
+        self.assertIn("@echo off", text)
+        self.assertIn("setlocal", text)
+        self.assertIn('cd /d "%~dp0"', text)
+        self.assertNotRegex(text.lower(), r"\bwhere\s+python")
+
+        idx_py = text.index('py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"')
+        idx_python = text.index('python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"')
+        idx_python3 = text.index('python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"')
+        self.assertLess(idx_py, idx_python)
+        self.assertLess(idx_python, idx_python3)
+
+        self.assertIn("https://www.python.org/downloads/", text)
+        self.assertIn("Add python.exe to PATH", text)
+        self.assertIn('%PY_CMD% "%~dp0app.py" --port 8765', text)
+        self.assertIn("if errorlevel 1", text)
+        self.assertIn("pause", text)
+
+    def test_deploy_firebase_bat_wrapper_and_script_structure(self) -> None:
+        wrapper = (REPO_ROOT / "Deploy Firebase Portal.bat").read_text(encoding="ascii")
+        self.assertIn('call "%~dp0firebase\\deploy_firebase.bat"', wrapper)
+        self.assertIn("exit /b %ERRORLEVEL%", wrapper)
+
+        deploy = (REPO_ROOT / "firebase" / "deploy_firebase.bat").read_text(encoding="ascii")
+        self.assertIn("call npx --version >nul 2>nul", deploy)
+        self.assertIn("https://nodejs.org/", deploy)
+        self.assertIn("public\\firebase-config.js", deploy)
+        self.assertIn("..\\.portal_config.json", deploy)
+        self.assertIn("sync_hosting_config.py", deploy)
+        self.assertIn('"%FIREBASE_DIR%."', deploy)
+        self.assertIn("sys.version_info >= (3, 10)", deploy)
+        self.assertIn('set /p PROJECT_ID="Enter your Firebase Project ID (e.g. wyhk-electives-2026): "', deploy)
+        self.assertIn("call npx --yes firebase-tools login", deploy)
+        self.assertIn(
+            "call npx --yes firebase-tools deploy --only firestore:rules,firestore:indexes,hosting",
+            deploy,
+        )
+        self.assertIn("Deployment complete!", deploy)
+        self.assertIn("pause", deploy)
+
+    def test_sync_hosting_config_script_writes_and_validates(self) -> None:
+        sync_script = REPO_ROOT / "firebase" / "sync_hosting_config.py"
+        self.assertTrue(sync_script.is_file())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fb_dir = root / "firebase"
+            cfg_path = root / ".portal_config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "firebaseConfig": {
+                            "apiKey": "fake-key",
+                            "projectId": "wyhk-demo-2026",
+                        },
+                        "schoolDomain": "wahyan.edu.hk",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [sys.executable, str(sync_script), str(cfg_path), str(fb_dir)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+            self.assertIn("Configured projectId: wyhk-demo-2026", proc.stdout)
+            self.assertEqual(
+                json.loads((fb_dir / ".firebaserc").read_text(encoding="utf-8")),
+                {"projects": {"default": "wyhk-demo-2026"}},
+            )
+            cfg_js = (fb_dir / "public" / "firebase-config.js").read_text(encoding="utf-8")
+            self.assertIn('"projectId": "wyhk-demo-2026"', cfg_js)
+            self.assertIn('window.__PORTAL_SCHOOL_DOMAIN__ = "wahyan.edu.hk";', cfg_js)
+
+            # Missing projectId exits non-zero cleanly
+            cfg_path.write_text(json.dumps({"firebaseConfig": {}}), encoding="utf-8")
+            bad = subprocess.run(
+                [sys.executable, str(sync_script), str(cfg_path), str(fb_dir)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("No projectId found", bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
