@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Subject Allocator</title>
-  <meta name="description" content="Exact school subject allocation and block timetabling tool for secondary schools.">
+  <meta name="description" content="School subject allocation, block timetabling, and appeals workbench.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Instrument+Sans:wght@400;500&family=Schibsted+Grotesk:wght@700&display=swap" rel="stylesheet">
@@ -24,22 +24,22 @@
         </span>
         <span class="brand__title">Subject Allocator</span>
       </a>
-      <nav class="stage-switcher" aria-label="Allocation workflow stage">
-        <button id="btnStage1" type="button" class="stage-switcher__btn" aria-pressed="true">Stage 1 · Initial Allocation</button>
-        <button id="btnStage2" type="button" class="stage-switcher__btn" aria-pressed="false">Stage 2 · Post-Result Appeals</button>
-        <button id="btnStagePortal" type="button" class="stage-switcher__btn" aria-pressed="false">Student Portal · Firebase Sync</button>
+      <nav class="stage-switcher" aria-label="Workflow stage">
+        <button id="btnStage1" type="button" class="stage-switcher__btn" aria-pressed="true">Initial allocation</button>
+        <button id="btnStage2" type="button" class="stage-switcher__btn" aria-pressed="false">Appeals</button>
+        <button id="btnStagePortal" type="button" class="stage-switcher__btn" aria-pressed="false">Student portal</button>
       </nav>
       <div class="header-actions">
-        <span id="cohortStatusBadge" class="cohort-status" role="status" aria-live="polite">No cohort loaded</span>
-        <button id="btnLoadSampleTop" type="button" class="btn">Load sample cohort</button>
+        <span id="cohortStatusBadge" class="cohort-status" role="status" aria-live="polite">No cohort</span>
+        <button id="btnLoadSampleTop" type="button" class="btn">Load sample</button>
       </div>
     </div>
   </header>
 
   <main class="container workspace">
-    <h1 class="visually-hidden">School subject allocation, block timetabling, and post-result appeals</h1>
+    <h1 class="visually-hidden">Subject Allocator</h1>
 
-    <!-- Global error / validation banner (Error state) -->
+    <!-- Global error / validation banner -->
     <div id="globalAlert" class="alert" role="alert" hidden>
       <div class="alert__body">
         <span id="globalAlertTitle" class="alert__title">Unable to process request</span>
@@ -53,537 +53,544 @@
     <!-- ================================================================= -->
     <div id="stage1Workspace" class="stage-workspace">
 
-    <!-- Setup and Configuration Well -->
-    <section class="setup-panel" aria-labelledby="setupHeading">
-      <div class="setup-panel__bar">
-        <div class="setup-panel__heading">
-          <h2 id="setupHeading">Cohort inputs and timetable rules</h2>
-          <p id="setupSummaryLine" class="setup-panel__sub">Upload student subject preferences (.numbers, .xlsx, or .csv) and optional per-subject allocation order.</p>
-        </div>
-        <button id="btnToggleSetup" type="button" class="btn" aria-expanded="true" hidden>Collapse setup</button>
-      </div>
-
-      <div id="setupContent">
-        <div class="setup-grid">
-          <!-- Column 1: Student Subject Choices -->
-          <div class="setup-column">
-            <h3>Student subject choices</h3>
-            <label id="choicesDropzone" class="dropzone" for="choicesFileInput">
-              <span class="dropzone__copy">
-                <span class="dropzone__title">Choose or drop student preferences file</span>
-                <span class="dropzone__hint">Accepts Apple Numbers (.numbers), Excel (.xlsx), or CSV (.csv)</span>
-              </span>
-              <span class="btn btn--sm" aria-hidden="true">Browse</span>
-              <input id="choicesFileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
-            </label>
-            <div id="choicesMeta" class="file-meta" aria-live="polite"></div>
-            <div id="externalSummaryMeta" class="file-meta" aria-live="polite" hidden></div>
-            <div id="validationBox" class="alert alert--info" hidden>
-              <div class="alert__body">
-                <span id="validationTitle" class="alert__title">Ranking validation notes</span>
-                <p id="validationDetails"></p>
-              </div>
-            </div>
+      <!-- Setup Well -->
+      <section class="setup-panel" aria-labelledby="setupHeading">
+        <div class="setup-panel__bar">
+          <div class="setup-panel__heading">
+            <h2 id="setupHeading">Cohort setup</h2>
+            <p id="setupSummaryLine" class="setup-panel__sub" hidden></p>
           </div>
-
-          <!-- Column 2: Per-Subject Student Allocation Order (3 Formats + Blank) -->
-          <div class="setup-column">
-            <h3>Per-subject allocation order (optional)</h3>
-            <label id="orderDropzone" class="dropzone" for="orderFileInput">
-              <span class="dropzone__copy">
-                <span class="dropzone__title">Choose or drop Master Marksheet or allocation order file</span>
-                <span class="dropzone__hint">Auto-detects raw F3 Master Marksheet (.xlsx), Rank/Mark Matrix, or Ordered Lists per subject</span>
-              </span>
-              <span class="btn btn--sm" aria-hidden="true">Browse</span>
-              <input id="orderFileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
-            </label>
-
-            <div class="inline-controls">
-              <div class="field">
-                <label class="field__label" for="orderFormatSelect">Order format</label>
-                <select id="orderFormatSelect" class="select" name="order_format">
-                  <option value="auto">Auto-detect format</option>
-                  <option value="master_marksheet">Master Marksheet (Auto-calculate formulas)</option>
-                  <option value="matrix">Matrix (Student x Subject)</option>
-                  <option value="ordered_lists">Ordered lists per subject</option>
-                </select>
-              </div>
-              <div class="field">
-                <label class="field__label" for="orderValueTypeSelect">Matrix values</label>
-                <select id="orderValueTypeSelect" class="select" name="order_value_type">
-                  <option value="rank">Ranks (1 = highest priority)</option>
-                  <option value="mark">Marks (higher = highest priority)</option>
-                </select>
-              </div>
-              <button id="btnClearOrder" type="button" class="btn" disabled>Clear order</button>
-            </div>
-
-            <details class="disclosure">
-              <summary>Paste allocation order as CSV or tab-separated text</summary>
-              <div class="disclosure__body">
-                <label class="field__label" for="orderPasteInput">Paste table with headers (ID or Class/# + subject columns, or subject columns of student IDs)</label>
-                <textarea id="orderPasteInput" class="textarea" name="order_paste" placeholder="ID,Overall,Phy,Chem,Bio&#10;260001,84.5,91,88,79"></textarea>
-                <div class="inline-controls">
-                  <button id="btnApplyPasteOrder" type="button" class="btn btn--sm">Apply pasted order</button>
-                  <span id="orderPasteHelper" class="field__helper"></span>
-                </div>
-              </div>
-            </details>
-
-            <div id="orderMeta" class="file-meta" aria-live="polite">
-              <span class="tag">Blank mock mode (pure preference optimization)</span>
-            </div>
-
-            <details id="orderFormulaDisclosure" class="disclosure" hidden>
-              <summary>Master Marksheet formula rules applied</summary>
-              <div id="orderFormulaBody" class="disclosure__body formula-list"></div>
-            </details>
-          </div>
+          <button id="btnToggleSetup" type="button" class="btn" aria-expanded="true" hidden>Collapse</button>
         </div>
 
-        <!-- Block & Subject Rules (visible once a cohort is loaded) -->
-        <div id="configBand" class="config-band" hidden>
-          <div class="config-toolbar">
-            <div class="config-toolbar__group">
-              <div class="field">
-                <label class="field__label" for="blockCountSelect">Time blocks (electives per student)</label>
-                <select id="blockCountSelect" class="select" name="block_count">
-                  <option value="2">2 blocks</option>
-                  <option value="3" selected>3 blocks</option>
-                  <option value="4">4 blocks</option>
-                  <option value="5">5 blocks</option>
-                </select>
-              </div>
-
-              <div class="field">
-                <span class="field__label">Block names</span>
-                <div id="blockNamesRow" class="block-names-row"></div>
-              </div>
-
-              <div class="field">
-                <label class="field__label" for="defaultCapInput">Default max class size</label>
-                <div class="block-names-row">
-                  <input id="defaultCapInput" class="input input--num" type="number" min="1" max="200" value="32" inputmode="numeric">
-                  <button id="btnApplyDefaultCap" type="button" class="btn">Apply to all</button>
+        <div id="setupContent">
+          <div class="setup-grid">
+            <!-- Column 1: Student Subject Choices -->
+            <div class="setup-column">
+              <h3>Student choices</h3>
+              <label id="choicesDropzone" class="dropzone" for="choicesFileInput">
+                <span class="dropzone__copy">
+                  <span class="dropzone__title">Drop preferences file</span>
+                  <span class="format-chips">
+                    <span class="format-chip">.numbers</span>
+                    <span class="format-chip">.xlsx</span>
+                    <span class="format-chip">.csv</span>
+                  </span>
+                </span>
+                <span class="btn btn--sm" aria-hidden="true">Browse</span>
+                <input id="choicesFileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
+              </label>
+              <div id="choicesMeta" class="file-meta" aria-live="polite"></div>
+              <div id="externalSummaryMeta" class="file-meta" aria-live="polite" hidden></div>
+              <div id="validationBox" class="alert alert--info" hidden>
+                <div class="alert__body">
+                  <span id="validationTitle" class="alert__title">Validation notes</span>
+                  <p id="validationDetails"></p>
                 </div>
               </div>
             </div>
 
-            <div class="config-toolbar__group">
-              <div class="field">
-                <label class="field__label" for="scoringTargetSelect">Scoring target</label>
-                <select id="scoringTargetSelect" class="select" name="scoring_target">
-                  <option value="both" selected>Compare both targets</option>
-                  <option value="linear">Linear across all ranks</option>
-                  <option value="flat_top3_linear">Flat Top-3 + Linear Tail</option>
-                </select>
+            <!-- Column 2: Per-Subject Student Allocation Order -->
+            <div class="setup-column">
+              <h3>Allocation order (optional)</h3>
+              <label id="orderDropzone" class="dropzone" for="orderFileInput" title="Accepts Master Marksheet, Rank/Mark Matrix, or Ordered Lists per subject">
+                <span class="dropzone__copy">
+                  <span class="dropzone__title">Drop marksheet or order file</span>
+                  <span class="format-chips">
+                    <span class="format-chip">.numbers</span>
+                    <span class="format-chip">.xlsx</span>
+                    <span class="format-chip">.csv</span>
+                  </span>
+                </span>
+                <span class="btn btn--sm" aria-hidden="true">Browse</span>
+                <input id="orderFileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
+              </label>
+
+              <div class="inline-controls">
+                <div class="field">
+                  <label class="field__label" for="orderFormatSelect">Format</label>
+                  <select id="orderFormatSelect" class="select" name="order_format">
+                    <option value="auto">Auto-detect</option>
+                    <option value="master_marksheet">Master Marksheet</option>
+                    <option value="matrix">Matrix (student × subject)</option>
+                    <option value="ordered_lists">Ordered lists</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="field__label" for="orderValueTypeSelect">Values</label>
+                  <select id="orderValueTypeSelect" class="select" name="order_value_type">
+                    <option value="rank">Ranks (1 = top)</option>
+                    <option value="mark">Marks (high = top)</option>
+                  </select>
+                </div>
+                <button id="btnClearOrder" type="button" class="btn" disabled>Clear</button>
               </div>
 
-              <div class="field">
-                <span class="field__label">Allocation mode</span>
-                <div class="mode-toggle" role="group" aria-label="Allocation mode">
-                  <button id="btnModeCohort" type="button" class="mode-toggle__btn" aria-pressed="true">Cohort satisfaction</button>
-                  <button id="btnModeMerit" type="button" class="mode-toggle__btn" aria-pressed="false">Strict merit priority</button>
+              <details class="disclosure">
+                <summary>Paste CSV or TSV</summary>
+                <div class="disclosure__body">
+                  <label class="field__label" for="orderPasteInput">Table with headers</label>
+                  <textarea id="orderPasteInput" class="textarea" name="order_paste" placeholder="ID,Overall,Phy,Chem,Bio&#10;260001,84.5,91,88,79"></textarea>
+                  <div class="inline-controls">
+                    <button id="btnApplyPasteOrder" type="button" class="btn btn--sm">Apply</button>
+                    <span id="orderPasteHelper" class="field__helper"></span>
+                  </div>
                 </div>
+              </details>
+
+              <div id="orderMeta" class="file-meta" aria-live="polite">
+                <span class="tag">Preferences only</span>
               </div>
+
+              <details id="orderFormulaDisclosure" class="disclosure" hidden>
+                <summary>Marksheet formulas</summary>
+                <div id="orderFormulaBody" class="disclosure__body formula-list"></div>
+              </details>
             </div>
           </div>
 
-          <p id="modeDescription" class="mode-hint">
-            Mode 1 finds exact optimal timetables comparing Linear across all ranks (minimize rank sum) and Flat Top-3 + Linear Tail (minimize &gt;Top-3 tail penalty with linear rank-sum tie-break). Any subject set to 0 classes is automatically excluded and remaining student ranks shift up to 1..M.
-          </p>
-
-          <h3>Offered subjects and live demand</h3>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th scope="col">Subject</th>
-                  <th scope="col" class="num">1st</th>
-                  <th scope="col" class="num">2nd</th>
-                  <th scope="col" class="num">3rd</th>
-                  <th scope="col" class="num" id="thTopK">Top-3</th>
-                  <th scope="col" class="num">4th</th>
-                  <th scope="col" class="num">5th</th>
-                  <th scope="col">Min classes</th>
-                  <th scope="col">Max classes</th>
-                  <th scope="col">Max size</th>
-                  <th scope="col">Block rule</th>
-                  <th scope="col">Allowed blocks</th>
-                </tr>
-              </thead>
-              <tbody id="subjectsConfigBody"></tbody>
-            </table>
-          </div>
-
-          <!-- Repeaters & Cohort Adjustments (F3 Excluded / F4 Top Priority) -->
-          <details id="repeatersDisclosure" class="disclosure">
-            <summary class="repeaters-summary">
-              <span>F3 repeaters (exclude) and F4 repeaters (top priority)</span>
-              <span id="repeatersSummaryBadges" class="file-meta"></span>
-            </summary>
-            <div class="disclosure__body repeaters-grid">
-              <!-- F3 Repeaters / Excluded Students -->
-              <div class="repeaters-col">
-                <div class="s2-builder-head">
-                  <h4>F3 repeaters / excluded students (0 seats)</h4>
-                  <span id="excludedCountBadge" class="tag">0 excluded</span>
+          <!-- Block & Subject Rules (visible once a cohort is loaded) -->
+          <div id="configBand" class="config-band" hidden>
+            <div class="config-toolbar">
+              <div class="config-toolbar__group">
+                <div class="field">
+                  <label class="field__label" for="blockCountSelect">Blocks</label>
+                  <select id="blockCountSelect" class="select" name="block_count">
+                    <option value="2">2 blocks</option>
+                    <option value="3" selected>3 blocks</option>
+                    <option value="4">4 blocks</option>
+                    <option value="5">5 blocks</option>
+                  </select>
                 </div>
-                <p class="mode-hint">
-                  Students absent from the Master Marksheet / Allocation Order or marked F3 Repeater / Leaving are flagged automatically. Checked students occupy 0 seats and are recorded in the Excluded_Students export section.
-                </p>
 
-                <div id="excludedChecklist" class="excluded-checklist" aria-live="polite"></div>
+                <div class="field">
+                  <span class="field__label">Names</span>
+                  <div id="blockNamesRow" class="block-names-row"></div>
+                </div>
 
-                <div class="inline-controls">
-                  <div class="field">
-                    <label class="field__label" for="excludeSearchInput">Exclude F3 student</label>
-                    <input id="excludeSearchInput" class="input" type="search" placeholder="Filter by ID, class, or name">
+                <div class="field">
+                  <label class="field__label" for="defaultCapInput">Default cap</label>
+                  <div class="block-names-row">
+                    <input id="defaultCapInput" class="input input--num" type="number" min="1" max="200" value="32" inputmode="numeric">
+                    <button id="btnApplyDefaultCap" type="button" class="btn">Apply all</button>
                   </div>
-                  <div class="field">
-                    <label class="field__label" for="excludeStudentSelect">Student</label>
-                    <select id="excludeStudentSelect" class="select"></select>
-                  </div>
-                  <div class="field">
-                    <label class="field__label" for="excludeReasonInput">Reason</label>
-                    <input id="excludeReasonInput" class="input" type="text" value="F3 Repeater" placeholder="F3 Repeater / Leaving">
-                  </div>
-                  <button id="btnAddExcluded" type="button" class="btn btn--sm">Exclude</button>
                 </div>
               </div>
 
-              <!-- F4 Repeaters / Priority Entrants -->
-              <div class="repeaters-col">
-                <div class="s2-builder-head">
-                  <h4>F4 repeaters / priority entrants (ranks 1..R ahead of F3)</h4>
-                  <span id="f4CountBadge" class="tag">0 added</span>
-                </div>
-                <p class="mode-hint">
-                  F4 repeaters automatically occupy priority ranks 1..R across every subject, shifting all participating F3 students to R+1..R+N in Mode 1 tie-breaking, Mode 2 strict merit, and Stage 2 appeals.
-                </p>
-
-                <div id="orderPriorityHint" class="alert alert--info" hidden>
-                  <div class="alert__body">
-                    <span class="alert__title">Top-priority rows detected in allocation order file</span>
-                    <p id="orderPriorityHintBody"></p>
-                    <div id="orderPriorityPrefillBtns" class="file-meta"></div>
+              <div class="config-toolbar__group">
+                <div class="field">
+                  <label class="field__label" for="scoringTargetSelect">Scoring</label>
+                  <div id="scoringTargetToggle" class="mode-toggle mode-toggle--three" role="group" aria-label="Scoring target">
+                    <button type="button" class="mode-toggle__btn" data-target-val="both" aria-pressed="true" title="Compare Linear and Top-3 focus side-by-side">Compare both</button>
+                    <button type="button" class="mode-toggle__btn" data-target-val="linear" aria-pressed="false" title="Minimize total preference rank sum">Linear</button>
+                    <button id="btnTargetTopK" type="button" class="mode-toggle__btn" data-target-val="flat_top3_linear" aria-pressed="false" title="Keep as many placements inside Top-3 as possible">Top-3 focus</button>
                   </div>
+                  <select id="scoringTargetSelect" class="visually-hidden" name="scoring_target" tabindex="-1" aria-hidden="true">
+                    <option value="both" selected>Compare both</option>
+                    <option value="linear">Linear</option>
+                    <option value="flat_top3_linear">Top-3 focus</option>
+                  </select>
                 </div>
 
-                <div class="s2-builder">
-                  <div class="s2-builder__row">
-                    <div class="field">
-                      <label class="field__label" for="f4IdInput">ID</label>
-                      <input id="f4IdInput" class="input" type="text" placeholder="e.g. 90101">
-                    </div>
-                    <div class="field">
-                      <label class="field__label" for="f4ClassInput">Class</label>
-                      <input id="f4ClassInput" class="input" type="text" value="4H" placeholder="4H / 4K">
-                    </div>
-                    <div class="field">
-                      <label class="field__label" for="f4NumInput">#</label>
-                      <input id="f4NumInput" class="input input--num" type="number" min="1" max="99" value="1">
-                    </div>
-                    <div class="field">
-                      <label class="field__label" for="f4NameInput">Name</label>
-                      <input id="f4NameInput" class="input" type="text" placeholder="English name">
-                    </div>
-                    <div class="field">
-                      <label class="field__label" for="f4ChiNameInput">姓名 (optional)</label>
-                      <input id="f4ChiNameInput" class="input" type="text" placeholder="中文姓名">
-                    </div>
+                <div class="field">
+                  <span class="field__label">Mode</span>
+                  <div class="mode-toggle" role="group" aria-label="Allocation mode">
+                    <button id="btnModeCohort" type="button" class="mode-toggle__btn" aria-pressed="true" title="Best overall cohort satisfaction">Cohort satisfaction</button>
+                    <button id="btnModeMerit" type="button" class="mode-toggle__btn" aria-pressed="false" title="Strict per-subject merit order; zero justified envy">Strict merit</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <h3>Offered subjects</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Subject</th>
+                    <th scope="col" class="num">1st</th>
+                    <th scope="col" class="num">2nd</th>
+                    <th scope="col" class="num">3rd</th>
+                    <th scope="col" class="num" id="thTopK">Top-3</th>
+                    <th scope="col" class="num">4th</th>
+                    <th scope="col" class="num">5th</th>
+                    <th scope="col" title="Set Min and Max to 0 to exclude a subject">Min</th>
+                    <th scope="col" title="Set Min and Max to 0 to exclude a subject">Max</th>
+                    <th scope="col" title="Maximum students per class">Cap</th>
+                    <th scope="col">Placement</th>
+                    <th scope="col">Blocks</th>
+                  </tr>
+                </thead>
+                <tbody id="subjectsConfigBody"></tbody>
+              </table>
+            </div>
+
+            <!-- Repeaters & Exclusions -->
+            <details id="repeatersDisclosure" class="disclosure">
+              <summary class="repeaters-summary">
+                <span>Repeaters &amp; exclusions</span>
+                <span id="repeatersSummaryBadges" class="file-meta"></span>
+              </summary>
+              <div class="disclosure__body repeaters-grid">
+                <!-- F3 Repeaters / Excluded Students -->
+                <div class="repeaters-col">
+                  <div class="s2-builder-head">
+                    <h4 title="Checked students take 0 seats and are listed in the export">Exclude F3 students</h4>
+                    <span id="excludedCountBadge" class="tag">0</span>
                   </div>
 
-                  <div class="s2-builder__row">
-                    <div class="field">
-                      <label class="field__label" for="f4Ext3Input">External 3rd (optional, leaves 1 free block)</label>
-                      <input id="f4Ext3Input" class="input" type="text" placeholder="Blank or e.g. Music">
-                    </div>
-                    <div class="field">
-                      <label class="field__label" for="f4Ext4Input">External 4th (optional, keeps 3 blocks)</label>
-                      <input id="f4Ext4Input" class="input" type="text" placeholder="Blank or e.g. PE">
-                    </div>
-                  </div>
-
-                  <div class="field">
-                    <span id="f4RanksLabel" class="field__label">Preference order across offered subjects (1 = highest; Top 3 highlighted)</span>
-                    <div id="f4RanksGrid" class="f4-ranks-grid"></div>
-                  </div>
+                  <div id="excludedChecklist" class="excluded-checklist" aria-live="polite"></div>
 
                   <div class="inline-controls">
-                    <button id="btnAddF4Repeater" type="button" class="btn btn--sm btn--primary">Add F4 repeater</button>
-                    <button id="btnCancelF4Edit" type="button" class="btn btn--sm" hidden>Cancel edit</button>
-                    <span id="f4BuilderHelper" class="field__helper" aria-live="polite"></span>
+                    <div class="field">
+                      <label class="field__label" for="excludeSearchInput">Search</label>
+                      <input id="excludeSearchInput" class="input" type="search" placeholder="ID, class, or name">
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="excludeStudentSelect">Student</label>
+                      <select id="excludeStudentSelect" class="select"></select>
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="excludeReasonInput">Reason</label>
+                      <input id="excludeReasonInput" class="input" type="text" value="F3 Repeater" placeholder="Reason">
+                    </div>
+                    <button id="btnAddExcluded" type="button" class="btn btn--sm">Exclude</button>
                   </div>
                 </div>
 
-                <details class="disclosure">
-                  <summary>Import F4 repeaters from CSV / Excel</summary>
-                  <div class="disclosure__body">
-                    <label id="f4Dropzone" class="dropzone" for="f4FileInput">
-                      <span class="dropzone__copy">
-                        <span class="dropzone__title">Choose or drop F4 repeaters preference file</span>
-                        <span class="dropzone__hint">Columns: ID, Class (e.g. 4H/4K), #, Name, plus subject ranks</span>
-                      </span>
-                      <span class="btn btn--sm" aria-hidden="true">Browse</span>
-                      <input id="f4FileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
-                    </label>
+                <!-- F4 Repeaters / Priority Entrants -->
+                <div class="repeaters-col">
+                  <div class="s2-builder-head">
+                    <h4 title="Placed ahead of F3 students in merit order, tie-breaks, and appeals">F4 priority repeaters</h4>
+                    <span id="f4CountBadge" class="tag">0</span>
                   </div>
-                </details>
 
-                <div class="table-wrap" id="f4TableWrap" hidden>
-                  <table class="data-table">
-                    <thead>
-                      <tr>
-                        <th scope="col" class="num">Priority</th>
-                        <th scope="col">Student</th>
-                        <th scope="col">Top choices</th>
-                        <th scope="col">External</th>
-                        <th scope="col">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody id="f4TableBody"></tbody>
-                  </table>
+                  <div id="orderPriorityHint" class="alert alert--info" hidden>
+                    <div class="alert__body">
+                      <span class="alert__title">Priority rows found in order file</span>
+                      <p id="orderPriorityHintBody"></p>
+                      <div id="orderPriorityPrefillBtns" class="file-meta"></div>
+                    </div>
+                  </div>
+
+                  <div class="s2-builder">
+                    <div class="s2-builder__row">
+                      <div class="field">
+                        <label class="field__label" for="f4IdInput">ID</label>
+                        <input id="f4IdInput" class="input" type="text" placeholder="90101">
+                      </div>
+                      <div class="field">
+                        <label class="field__label" for="f4ClassInput">Class</label>
+                        <input id="f4ClassInput" class="input" type="text" value="4H" placeholder="4H">
+                      </div>
+                      <div class="field">
+                        <label class="field__label" for="f4NumInput">#</label>
+                        <input id="f4NumInput" class="input input--num" type="number" min="1" max="99" value="1">
+                      </div>
+                      <div class="field">
+                        <label class="field__label" for="f4NameInput">Name</label>
+                        <input id="f4NameInput" class="input" type="text" placeholder="English name">
+                      </div>
+                      <div class="field">
+                        <label class="field__label" for="f4ChiNameInput">姓名</label>
+                        <input id="f4ChiNameInput" class="input" type="text" placeholder="Optional">
+                      </div>
+                    </div>
+
+                    <div class="s2-builder__row">
+                      <div class="field">
+                        <label class="field__label" for="f4Ext3Input" title="Leaves 1 free block">External 3rd</label>
+                        <input id="f4Ext3Input" class="input" type="text" placeholder="e.g. Music">
+                      </div>
+                      <div class="field">
+                        <label class="field__label" for="f4Ext4Input" title="Keeps all in-school blocks">External 4th</label>
+                        <input id="f4Ext4Input" class="input" type="text" placeholder="e.g. PE">
+                      </div>
+                    </div>
+
+                    <div class="field">
+                      <span id="f4RanksLabel" class="field__label">Subject ranks (Top 3 highlighted)</span>
+                      <div id="f4RanksGrid" class="f4-ranks-grid"></div>
+                    </div>
+
+                    <div class="inline-controls">
+                      <button id="btnAddF4Repeater" type="button" class="btn btn--sm btn--primary">Add F4 repeater</button>
+                      <button id="btnCancelF4Edit" type="button" class="btn btn--sm" hidden>Cancel</button>
+                      <span id="f4BuilderHelper" class="field__helper" aria-live="polite"></span>
+                    </div>
+                  </div>
+
+                  <details class="disclosure">
+                    <summary>Import from file</summary>
+                    <div class="disclosure__body">
+                      <label id="f4Dropzone" class="dropzone" for="f4FileInput">
+                        <span class="dropzone__copy">
+                          <span class="dropzone__title">Drop F4 repeaters file</span>
+                          <span class="format-chips">
+                            <span class="format-chip">.numbers</span>
+                            <span class="format-chip">.xlsx</span>
+                            <span class="format-chip">.csv</span>
+                          </span>
+                        </span>
+                        <span class="btn btn--sm" aria-hidden="true">Browse</span>
+                        <input id="f4FileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
+                      </label>
+                    </div>
+                  </details>
+
+                  <div class="table-wrap" id="f4TableWrap" hidden>
+                    <table class="data-table">
+                      <thead>
+                        <tr>
+                          <th scope="col" class="num">Priority</th>
+                          <th scope="col">Student</th>
+                          <th scope="col">Top choices</th>
+                          <th scope="col">External</th>
+                          <th scope="col">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody id="f4TableBody"></tbody>
+                    </table>
+                  </div>
                 </div>
               </div>
-            </div>
-          </details>
+            </details>
 
-          <div class="run-footer">
-            <span id="capacityCheckMeta" class="run-footer__meta" aria-live="polite"></span>
-            <div class="run-footer__actions">
-              <label class="check-option" title="Evaluate all enumerated block layouts with exact lower-bound pruning and deeper Branch-and-Bound to certify global optimality">
-                <input id="exhaustiveProofCheck" type="checkbox">
-                <span>Exhaustive global proof</span>
-              </label>
-              <button id="btnResetSuggested" type="button" class="btn">Reset suggested classes</button>
-              <button id="btnRunOptimize" type="button" class="btn btn--primary">Run optimization</button>
+            <div class="run-footer">
+              <div id="capacityCheckMeta" class="file-meta" aria-live="polite"></div>
+              <div class="run-footer__actions">
+                <label class="check-option" title="Check every possible block layout to certify the best result">
+                  <input id="exhaustiveProofCheck" type="checkbox">
+                  <span>Exhaustive check</span>
+                </label>
+                <button id="btnResetSuggested" type="button" class="btn">Reset classes</button>
+                <button id="btnRunOptimize" type="button" class="btn btn--primary">Run allocation</button>
+              </div>
             </div>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <!-- Empty state (App screen state 1) -->
-    <section id="emptyState" class="empty-state" aria-labelledby="emptyHeading">
-      <h2 id="emptyHeading">No timetable scenarios generated yet</h2>
-      <p class="empty-state__desc">
-        Upload your school subject selection spreadsheet above, or load the bundled anonymized 120-student S3 cohort to inspect demand, configure offered classes, and compare exact block timetables.
-      </p>
-      <div class="empty-state__actions">
-        <button id="btnLoadSampleEmpty" type="button" class="btn btn--primary">Load sample cohort</button>
-      </div>
-    </section>
-
-    <!-- Loading / Solving state (App screen state 2) -->
-    <section id="loadingState" class="loading-state" aria-live="polite" hidden>
-      <div class="loading-banner">
-        <span class="btn__spinner" aria-hidden="true"></span>
-        <span id="loadingMessage">Screening candidate block layouts and running exact MILP optimization…</span>
-      </div>
-      <div class="skeleton-grid" aria-hidden="true">
-        <div class="skeleton-block"></div>
-        <div class="skeleton-block"></div>
-        <div class="skeleton-block"></div>
-      </div>
-    </section>
-
-    <!-- Full Results Workspace (App screen state 4: Signature Block Timetable & Scenario Matrix) -->
-    <section id="resultsSection" class="results-section" aria-labelledby="resultsHeading" hidden>
-      <div class="results-topbar">
-        <div>
-          <h2 id="resultsHeading">Optimization results and block timetable</h2>
-          <p id="optimalityNote" class="optimality-note"></p>
+      <!-- Empty state -->
+      <section id="emptyState" class="empty-state" aria-labelledby="emptyHeading">
+        <h2 id="emptyHeading">No timetable yet</h2>
+        <p id="emptyDesc" class="empty-state__desc">Upload preferences above or try the 120-student sample.</p>
+        <div class="empty-state__actions">
+          <button id="btnLoadSampleEmpty" type="button" class="btn btn--primary">Load sample</button>
         </div>
-        <div class="export-bar">
-          <button id="btnProceedStage2" type="button" class="btn btn--primary">Proceed to Stage 2 · Appeals</button>
-          <button id="btnDownloadXlsx" type="button" class="btn">Download Excel (.xlsx)</button>
-          <button id="btnDownloadZip" type="button" class="btn">Download CSV (.zip)</button>
-          <button id="btnDownloadStudentsCsv" type="button" class="btn btn--ghost">Students CSV</button>
-          <button id="btnDownloadRostersCsv" type="button" class="btn btn--ghost">Rosters CSV</button>
-          <button id="btnDownloadComparisonCsv" type="button" class="btn btn--ghost">Comparison CSV</button>
+      </section>
+
+      <!-- Loading state -->
+      <section id="loadingState" class="loading-state" aria-live="polite" hidden>
+        <div class="loading-banner">
+          <span class="btn__spinner" aria-hidden="true"></span>
+          <span id="loadingMessage">Finding best block timetable…</span>
         </div>
-      </div>
+        <div class="skeleton-grid" aria-hidden="true">
+          <div class="skeleton-block"></div>
+          <div class="skeleton-block"></div>
+          <div class="skeleton-block"></div>
+        </div>
+      </section>
 
-      <!-- Scenario Switcher -->
-      <div id="scenarioStrip" class="scenario-strip" role="group" aria-label="Generated scenarios"></div>
+      <!-- Full Results Workspace -->
+      <section id="resultsSection" class="results-section" aria-labelledby="resultsHeading" hidden>
+        <div class="results-topbar">
+          <div>
+            <h2 id="resultsHeading">Results</h2>
+            <p id="optimalityNote" class="optimality-note"></p>
+          </div>
+          <div class="export-bar">
+            <button id="btnProceedStage2" type="button" class="btn btn--primary">Proceed to appeals</button>
+            <button id="btnDownloadXlsx" type="button" class="btn">Excel (.xlsx)</button>
+            <button id="btnDownloadZip" type="button" class="btn">CSV (.zip)</button>
+            <button id="btnDownloadStudentsCsv" type="button" class="btn btn--ghost">Students</button>
+            <button id="btnDownloadRostersCsv" type="button" class="btn btn--ghost">Rosters</button>
+            <button id="btnDownloadComparisonCsv" type="button" class="btn btn--ghost">Comparison</button>
+          </div>
+        </div>
 
-      <!-- View Tabs -->
-      <div class="tab-bar" role="tablist" aria-label="Result views">
-        <button id="tabSummary" type="button" class="tab-btn" role="tab" aria-selected="true" aria-controls="panelSummary" data-tab="summary">Summary and timetable</button>
-        <button id="tabStudents" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panelStudents" data-tab="students">Student allocations</button>
-        <button id="tabRosters" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panelRosters" data-tab="rosters">Class rosters</button>
-      </div>
+        <!-- Scenario Switcher -->
+        <div id="scenarioStrip" class="scenario-strip" role="group" aria-label="Scenarios"></div>
 
-      <!-- Tab 1: Summary & Block Timetable -->
-      <div id="panelSummary" role="tabpanel" aria-labelledby="tabSummary">
-        <div id="kpiRow" class="kpi-row"></div>
+        <!-- View Tabs -->
+        <div class="tab-bar" role="tablist" aria-label="Result views">
+          <button id="tabSummary" type="button" class="tab-btn" role="tab" aria-selected="true" aria-controls="panelSummary" data-tab="summary">Timetable</button>
+          <button id="tabStudents" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panelStudents" data-tab="students">Students</button>
+          <button id="tabRosters" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panelRosters" data-tab="rosters">Class rosters</button>
+        </div>
 
-        <div id="comparisonPanel" class="sub-panel" hidden>
-          <h3>Side-by-side target and scenario comparison</h3>
+        <!-- Tab 1: Summary & Block Timetable -->
+        <div id="panelSummary" role="tabpanel" aria-labelledby="tabSummary">
+          <div id="kpiRow" class="kpi-row"></div>
+
+          <div id="comparisonPanel" class="sub-panel" hidden>
+            <h3>Scenario comparison</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Scenario</th>
+                    <th scope="col">Scoring</th>
+                    <th scope="col" class="num">Classes</th>
+                    <th scope="col" class="num" id="thCompTopK">Top-3 seats</th>
+                    <th scope="col" class="num">1st / 2nd / 3rd</th>
+                    <th scope="col" class="num" id="thCompTail">4th / 5th+</th>
+                    <th scope="col" class="num" id="thCompPen">Penalty (&gt;3)</th>
+                    <th scope="col" class="num">Rank sum</th>
+                    <th scope="col" class="num">Points</th>
+                    <th scope="col" class="num">Envy</th>
+                  </tr>
+                </thead>
+                <tbody id="comparisonBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="sub-panel">
+            <h3>Block timetable</h3>
+            <div id="blocksGrid" class="blocks-grid"></div>
+          </div>
+
+          <div class="sub-panel">
+            <h3>Capacity &amp; cut-offs</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Subject</th>
+                    <th scope="col" class="num">Enrolled</th>
+                    <th scope="col" class="num">Cap</th>
+                    <th scope="col" class="num" id="thCutoffDemand">Top-3 demand</th>
+                    <th scope="col">Status</th>
+                    <th scope="col" class="num">Cut-off</th>
+                  </tr>
+                </thead>
+                <tbody id="cutoffsBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="envyAuditPanel" class="sub-panel" hidden>
+            <div class="s2-builder-head">
+              <h3>Justified envy</h3>
+              <span class="merit-note">Switch mode to Strict merit to resolve.</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Class</th>
+                    <th scope="col" class="num">#</th>
+                    <th scope="col">ID</th>
+                    <th scope="col">Student</th>
+                    <th scope="col">Desired</th>
+                    <th scope="col">Block</th>
+                    <th scope="col" class="num">Order</th>
+                    <th scope="col" class="num">Cut-off</th>
+                  </tr>
+                </thead>
+                <tbody id="envyAuditBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="excludedSummaryPanel" class="sub-panel" hidden>
+            <h3>Excluded students</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Class</th>
+                    <th scope="col" class="num">#</th>
+                    <th scope="col">ID</th>
+                    <th scope="col">Name</th>
+                    <th scope="col">姓名</th>
+                    <th scope="col">Reason</th>
+                  </tr>
+                </thead>
+                <tbody id="excludedSummaryBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Student Allocations -->
+        <div id="panelStudents" role="tabpanel" aria-labelledby="tabStudents" hidden>
+          <div class="filter-bar">
+            <div class="filter-bar__controls">
+              <div class="field">
+                <label class="field__label" for="filterClassSelect">Class</label>
+                <select id="filterClassSelect" class="select">
+                  <option value="all">All classes</option>
+                </select>
+              </div>
+              <div class="field">
+                <label class="field__label" for="filterRankSelect">Preference</label>
+                <select id="filterRankSelect" class="select">
+                  <option value="all">All students</option>
+                  <option value="miss">Any 4th+ choice</option>
+                  <option value="tail">Any 5th+ choice</option>
+                </select>
+              </div>
+              <div class="field">
+                <label class="field__label" for="searchStudentInput">Search</label>
+                <input id="searchStudentInput" class="input" type="search" placeholder="Name or ID">
+              </div>
+            </div>
+            <span id="studentsFilterCount" class="filter-bar__count"></span>
+          </div>
+
+          <p id="studentsShiftNote" class="mode-hint" hidden></p>
+
           <div class="table-wrap">
             <table class="data-table">
-              <thead>
-                <tr>
-                  <th scope="col">Scenario</th>
-                  <th scope="col">Scoring target</th>
-                  <th scope="col" class="num">Classes</th>
-                  <th scope="col" class="num" id="thCompTopK">Top-3 seats</th>
-                  <th scope="col" class="num">1st / 2nd / 3rd</th>
-                  <th scope="col" class="num" id="thCompTail">4th / 5th+</th>
-                  <th scope="col" class="num" id="thCompPen">Penalty (&gt;3)</th>
-                  <th scope="col" class="num">Rank sum</th>
-                  <th scope="col" class="num">Points</th>
-                  <th scope="col" class="num">Envy</th>
-                </tr>
-              </thead>
-              <tbody id="comparisonBody"></tbody>
+              <thead id="studentsTableHead"></thead>
+              <tbody id="studentsTableBody"></tbody>
             </table>
           </div>
         </div>
 
-        <div class="sub-panel">
-          <h3>Block timetable and class utilization</h3>
-          <div id="blocksGrid" class="blocks-grid"></div>
-        </div>
-
-        <div class="sub-panel">
-          <h3>Per-subject capacity and cut-off audit</h3>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th scope="col">Subject</th>
-                  <th scope="col" class="num">Enrolled</th>
-                  <th scope="col" class="num">Total cap</th>
-                  <th scope="col" class="num" id="thCutoffDemand">Top-3 demand</th>
-                  <th scope="col">Status</th>
-                  <th scope="col" class="num">Cut-off order</th>
-                </tr>
-              </thead>
-              <tbody id="cutoffsBody"></tbody>
-            </table>
+        <!-- Tab 3: Class Rosters -->
+        <div id="panelRosters" role="tabpanel" aria-labelledby="tabRosters" hidden>
+          <div class="filter-bar">
+            <div class="filter-bar__controls">
+              <div class="field">
+                <label class="field__label" for="rosterBlockSelect">Block</label>
+                <select id="rosterBlockSelect" class="select">
+                  <option value="all">All blocks</option>
+                </select>
+              </div>
+              <div class="field">
+                <label class="field__label" for="rosterSubjectSelect">Subject</label>
+                <select id="rosterSubjectSelect" class="select">
+                  <option value="all">All subjects</option>
+                </select>
+              </div>
+            </div>
+            <span id="rostersFilterCount" class="filter-bar__count"></span>
           </div>
-        </div>
 
-        <div id="envyAuditPanel" class="sub-panel" hidden>
-          <h3>Justified-envy audit details</h3>
-          <p class="mode-hint">Students below could swap into a higher-preferred subject in a block where a lower-ordered student was seated. Switch to Mode 2 (Strict per-subject merit priority) to enforce zero justified envy.</p>
           <div class="table-wrap">
             <table class="data-table">
               <thead>
                 <tr>
-                  <th scope="col">Class</th>
-                  <th scope="col" class="num">#</th>
-                  <th scope="col">ID</th>
-                  <th scope="col">Student</th>
-                  <th scope="col">Desired subject</th>
                   <th scope="col">Block</th>
-                  <th scope="col" class="num">Student order</th>
-                  <th scope="col" class="num">Admitted cut-off</th>
-                </tr>
-              </thead>
-              <tbody id="envyAuditBody"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div id="excludedSummaryPanel" class="sub-panel" hidden>
-          <h3>Excluded students (F3 repeaters / leaving, 0 seats occupied)</h3>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
+                  <th scope="col">Subject</th>
                   <th scope="col">Class</th>
                   <th scope="col" class="num">#</th>
                   <th scope="col">ID</th>
                   <th scope="col">Name</th>
                   <th scope="col">姓名</th>
-                  <th scope="col">Reason</th>
+                  <th scope="col">Choice</th>
+                  <th scope="col" class="num">Order</th>
                 </tr>
               </thead>
-              <tbody id="excludedSummaryBody"></tbody>
+              <tbody id="rostersTableBody"></tbody>
             </table>
           </div>
         </div>
-      </div>
-
-      <!-- Tab 2: Student Allocations -->
-      <div id="panelStudents" role="tabpanel" aria-labelledby="tabStudents" hidden>
-        <div class="filter-bar">
-          <div class="filter-bar__controls">
-            <div class="field">
-              <label class="field__label" for="filterClassSelect">Class</label>
-              <select id="filterClassSelect" class="select">
-                <option value="all">All classes</option>
-              </select>
-            </div>
-            <div class="field">
-              <label class="field__label" for="filterRankSelect">Preference filter</label>
-              <select id="filterRankSelect" class="select">
-                <option value="all">All students</option>
-                <option value="miss">Any 4th+ choice</option>
-                <option value="tail">Any 5th+ choice</option>
-              </select>
-            </div>
-            <div class="field">
-              <label class="field__label" for="searchStudentInput">Search student</label>
-              <input id="searchStudentInput" class="input" type="search" placeholder="Name, ID, or Chinese name">
-            </div>
-          </div>
-          <span id="studentsFilterCount" class="filter-bar__count"></span>
-        </div>
-
-        <p id="studentsShiftNote" class="mode-hint" hidden></p>
-
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead id="studentsTableHead"></thead>
-            <tbody id="studentsTableBody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- Tab 3: Class Rosters -->
-      <div id="panelRosters" role="tabpanel" aria-labelledby="tabRosters" hidden>
-        <div class="filter-bar">
-          <div class="filter-bar__controls">
-            <div class="field">
-              <label class="field__label" for="rosterBlockSelect">Block</label>
-              <select id="rosterBlockSelect" class="select">
-                <option value="all">All blocks</option>
-              </select>
-            </div>
-            <div class="field">
-              <label class="field__label" for="rosterSubjectSelect">Subject</label>
-              <select id="rosterSubjectSelect" class="select">
-                <option value="all">All subjects</option>
-              </select>
-            </div>
-          </div>
-          <span id="rostersFilterCount" class="filter-bar__count"></span>
-        </div>
-
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th scope="col">Block</th>
-                <th scope="col">Subject</th>
-                <th scope="col">Class</th>
-                <th scope="col" class="num">#</th>
-                <th scope="col">ID</th>
-                <th scope="col">Name</th>
-                <th scope="col">姓名</th>
-                <th scope="col">Preference rank</th>
-                <th scope="col" class="num">Allocation order</th>
-              </tr>
-            </thead>
-            <tbody id="rostersTableBody"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
+      </section>
     </div><!-- /#stage1Workspace -->
 
     <!-- ================================================================= -->
@@ -593,47 +600,55 @@
       <section class="setup-panel" aria-labelledby="s2SetupHeading">
         <div class="setup-panel__bar">
           <div class="setup-panel__heading">
-            <h2 id="s2SetupHeading">Round 1 baseline and appeal rules</h2>
-            <p id="s2SetupSummaryLine" class="setup-panel__sub">Continue live from a solved Stage 1 scenario, or upload a saved Round 1 Excel workbook (.xlsx) or students.csv.</p>
+            <h2 id="s2SetupHeading">Appeals setup</h2>
+            <p id="s2SetupSummaryLine" class="setup-panel__sub" hidden></p>
           </div>
           <div class="run-footer__actions">
-            <button id="btnS2LoadSample" type="button" class="btn">Load sample Stage 2 appeals</button>
-            <button id="btnS2ToggleSetup" type="button" class="btn" aria-expanded="true" hidden>Collapse setup</button>
+            <button id="btnS2LoadSample" type="button" class="btn">Sample appeals</button>
+            <button id="btnS2ToggleSetup" type="button" class="btn" aria-expanded="true" hidden>Collapse</button>
           </div>
         </div>
 
         <div id="s2SetupContent">
           <div class="setup-grid">
-            <!-- Left column: Round 1 Baseline Result & optional context overlays -->
+            <!-- Left column: Round 1 Baseline Result -->
             <div class="setup-column">
-              <h3>Round 1 allocation baseline</h3>
-              <label id="s2Round1Dropzone" class="dropzone" for="s2Round1FileInput">
+              <h3>Round 1 baseline</h3>
+              <label id="s2Round1Dropzone" class="dropzone" for="s2Round1FileInput" title="Upload an exported Round 1 workbook or students.csv">
                 <span class="dropzone__copy">
-                  <span class="dropzone__title">Choose or drop saved Round 1 result file</span>
-                  <span class="dropzone__hint">Accepts web-app .xlsx, Form A .xlsx, or students.csv (preserves Free / external-3rd blocks)</span>
+                  <span class="dropzone__title">Drop Round 1 result file</span>
+                  <span class="format-chips">
+                    <span class="format-chip">.xlsx</span>
+                    <span class="format-chip">.csv</span>
+                    <span class="format-chip">.numbers</span>
+                  </span>
                 </span>
                 <span class="btn btn--sm" aria-hidden="true">Browse</span>
                 <input id="s2Round1FileInput" class="visually-hidden" type="file" accept=".xlsx,.csv,.tsv,.numbers">
               </label>
 
               <div id="s2BaselineMeta" class="file-meta" aria-live="polite">
-                <span class="tag">No Round 1 baseline loaded</span>
+                <span class="tag">No baseline loaded</span>
               </div>
 
               <div id="s2BaselineWarnings" class="alert alert--info" hidden>
                 <div class="alert__body">
-                  <span class="alert__title">Round 1 baseline notes</span>
+                  <span class="alert__title">Baseline notes</span>
                   <p id="s2BaselineWarningsBody"></p>
                 </div>
               </div>
 
               <details class="disclosure">
-                <summary>Optional: attach original student choices or allocation order</summary>
+                <summary>Attach choices or marksheet</summary>
                 <div class="disclosure__body">
                   <label id="s2ChoicesDropzone" class="dropzone" for="s2ChoicesFileInput">
                     <span class="dropzone__copy">
-                      <span class="dropzone__title">Original student choices (.numbers, .xlsx, .csv)</span>
-                      <span class="dropzone__hint">Adds full shifted 1..M preference ranks if omitted from Round 1 file</span>
+                      <span class="dropzone__title">Original student choices</span>
+                      <span class="format-chips">
+                        <span class="format-chip">.numbers</span>
+                        <span class="format-chip">.xlsx</span>
+                        <span class="format-chip">.csv</span>
+                      </span>
                     </span>
                     <span class="btn btn--sm" aria-hidden="true">Browse</span>
                     <input id="s2ChoicesFileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
@@ -641,8 +656,12 @@
 
                   <label id="s2OrderDropzone" class="dropzone" for="s2OrderFileInput">
                     <span class="dropzone__copy">
-                      <span class="dropzone__title">Per-subject allocation order (.numbers, .xlsx, .csv)</span>
-                      <span class="dropzone__hint">Adds subject merit ranks and Round 1 cut-off indicators</span>
+                      <span class="dropzone__title">Allocation order</span>
+                      <span class="format-chips">
+                        <span class="format-chip">.numbers</span>
+                        <span class="format-chip">.xlsx</span>
+                        <span class="format-chip">.csv</span>
+                      </span>
                     </span>
                     <span class="btn btn--sm" aria-hidden="true">Browse</span>
                     <input id="s2OrderFileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
@@ -650,22 +669,22 @@
 
                   <div class="inline-controls">
                     <div class="field">
-                      <label class="field__label" for="s2OrderFormatSelect">Order format</label>
+                      <label class="field__label" for="s2OrderFormatSelect">Format</label>
                       <select id="s2OrderFormatSelect" class="select">
-                        <option value="auto">Auto-detect format</option>
-                        <option value="master_marksheet">Master Marksheet (Auto-calculate formulas)</option>
-                        <option value="matrix">Matrix (Student x Subject)</option>
-                        <option value="ordered_lists">Ordered lists per subject</option>
+                        <option value="auto">Auto-detect</option>
+                        <option value="master_marksheet">Master Marksheet</option>
+                        <option value="matrix">Matrix (student × subject)</option>
+                        <option value="ordered_lists">Ordered lists</option>
                       </select>
                     </div>
                     <div class="field">
-                      <label class="field__label" for="s2OrderValueTypeSelect">Matrix values</label>
+                      <label class="field__label" for="s2OrderValueTypeSelect">Values</label>
                       <select id="s2OrderValueTypeSelect" class="select">
-                        <option value="rank">Ranks (1 = highest)</option>
-                        <option value="mark">Marks (higher = highest)</option>
+                        <option value="rank">Ranks (1 = top)</option>
+                        <option value="mark">Marks (high = top)</option>
                       </select>
                     </div>
-                    <button id="btnS2ClearOrder" type="button" class="btn" disabled>Clear order</button>
+                    <button id="btnS2ClearOrder" type="button" class="btn" disabled>Clear</button>
                   </div>
 
                   <div id="s2OrderMeta" class="file-meta" aria-live="polite"></div>
@@ -673,37 +692,30 @@
               </details>
             </div>
 
-            <!-- Right column: Toggle A, Toggle B, and Editable Per-Class Max Sizes -->
+            <!-- Right column: Appeal Rules & Editable Caps -->
             <div class="setup-column">
-              <h3>Appeal optimization rules</h3>
+              <h3>Rules</h3>
 
               <div class="field">
-                <span class="field__label">Toggle A · Non-appealing student protection</span>
-                <div class="mode-toggle" role="group" aria-label="Non-appealing student protection">
-                  <button id="btnS2SwapAllow" type="button" class="mode-toggle__btn" aria-pressed="true">Allow silent block swaps</button>
-                  <button id="btnS2SwapStrict" type="button" class="mode-toggle__btn" aria-pressed="false">Strict block lock</button>
+                <span class="field__label">Non-appealing students</span>
+                <div class="mode-toggle" role="group" aria-label="Non-appealing students">
+                  <button id="btnS2SwapAllow" type="button" class="mode-toggle__btn" aria-pressed="true" title="All non-appealing students keep exact subjects; periods shift only when needed to grant appeals">Allow block swaps</button>
+                  <button id="btnS2SwapStrict" type="button" class="mode-toggle__btn" aria-pressed="false" title="Non-appealing students stay locked in their exact Round 1 blocks">Lock blocks</button>
                 </div>
-                <p id="s2SwapHint" class="mode-hint">
-                  100% of non-appealing students keep their exact Round 1 subjects; silent period shifts across multi-class sections are minimized and used only when needed to grant additional appeals.
-                </p>
               </div>
 
               <div class="field">
-                <span class="field__label">Toggle B · Contested-seat priority</span>
-                <div class="mode-toggle" role="group" aria-label="Contested-seat priority">
-                  <button id="btnS2PrioMax" type="button" class="mode-toggle__btn" aria-pressed="true">Max granted appeals</button>
-                  <button id="btnS2PrioMerit" type="button" class="mode-toggle__btn" aria-pressed="false">Subject merit priority</button>
+                <span class="field__label">Contested seats</span>
+                <div class="mode-toggle" role="group" aria-label="Contested seats">
+                  <button id="btnS2PrioMax" type="button" class="mode-toggle__btn" aria-pressed="true" title="Grant the highest total number of appeals">Most appeals</button>
+                  <button id="btnS2PrioMerit" type="button" class="mode-toggle__btn" aria-pressed="false" title="Award contested seats in subject merit order">Merit order</button>
                 </div>
-                <p id="s2PrioHint" class="mode-hint">
-                  Maximizes total granted appeals (primary over backup), breaking ties by subject allocation order, preference improvement, and minimal block shifts.
-                </p>
               </div>
 
               <details id="s2CapsDisclosure" class="disclosure" hidden>
-                <summary>Edit per-class maximum sizes (Round 1 capacities)</summary>
+                <summary>Edit class caps</summary>
                 <div class="disclosure__body">
                   <div class="inline-controls">
-                    <span class="field__helper">Raise or adjust individual (block, subject) caps before solving appeals.</span>
                     <button id="btnS2ResetCaps" type="button" class="btn btn--sm">Reset caps</button>
                   </div>
                   <div class="table-wrap">
@@ -712,8 +724,8 @@
                         <tr>
                           <th scope="col">Block</th>
                           <th scope="col">Subject</th>
-                          <th scope="col" class="num">R1 enrolled</th>
-                          <th scope="col" class="num">Max size</th>
+                          <th scope="col" class="num">Enrolled</th>
+                          <th scope="col" class="num">Cap</th>
                         </tr>
                       </thead>
                       <tbody id="s2CapsBody"></tbody>
@@ -724,19 +736,18 @@
             </div>
           </div>
 
-          <!-- Appeals Builder + File/Paste Import + Queue Table -->
+          <!-- Appeals Builder & Queue -->
           <div id="s2AppealsBand" class="config-band" hidden>
             <div class="s2-builder-head">
-              <h3>Student appeals queue</h3>
-              <span id="s2EditingBadge" class="tag tag--accent" hidden>Editing queued appeal</span>
+              <h3>Appeals queue</h3>
+              <span id="s2EditingBadge" class="tag tag--accent" hidden>Editing</span>
             </div>
 
-            <!-- Interactive Appeal Builder -->
             <div class="s2-builder">
               <div class="s2-builder__row">
                 <div class="field s2-field--search">
-                  <label class="field__label" for="s2StudentSearch">Filter student</label>
-                  <input id="s2StudentSearch" class="input" type="search" placeholder="Class/#, ID, or name">
+                  <label class="field__label" for="s2StudentSearch">Search</label>
+                  <input id="s2StudentSearch" class="input" type="search" placeholder="Class, ID, or name">
                 </div>
                 <div class="field s2-field--student">
                   <label class="field__label" for="s2StudentSelect">Student</label>
@@ -752,29 +763,29 @@
                   <select id="s2DropSelect" class="select"></select>
                 </div>
                 <div class="field">
-                  <label class="field__label" for="s2AddSelect">Add (primary)</label>
+                  <label class="field__label" for="s2AddSelect">Add</label>
                   <select id="s2AddSelect" class="select"></select>
                 </div>
                 <div class="field">
-                  <label class="field__label" for="s2BackupSelect">Backup Add (optional)</label>
+                  <label class="field__label" for="s2BackupSelect">Backup</label>
                   <select id="s2BackupSelect" class="select"></select>
                 </div>
                 <div class="field">
                   <label class="field__label" for="s2OverrideSelect">Override</label>
                   <select id="s2OverrideSelect" class="select">
-                    <option value="auto">Auto (Optimize)</option>
-                    <option value="force_approve">Force Approve</option>
-                    <option value="force_reject">Force Reject</option>
+                    <option value="auto">Auto</option>
+                    <option value="force_approve">Force approve</option>
+                    <option value="force_reject">Force reject</option>
                   </select>
                 </div>
                 <div class="field s2-field--note">
-                  <label class="field__label" for="s2NoteInput">Reason / Note</label>
-                  <input id="s2NoteInput" class="input" type="text" placeholder="Optional reason">
+                  <label class="field__label" for="s2NoteInput">Note</label>
+                  <input id="s2NoteInput" class="input" type="text" placeholder="Optional">
                 </div>
               </div>
 
               <details id="s2Pair2Disclosure" class="disclosure">
-                <summary>Add optional 2nd drop/add pair for this student</summary>
+                <summary>Add 2nd pair</summary>
                 <div class="disclosure__body">
                   <div class="s2-builder__row">
                     <div class="field">
@@ -790,32 +801,36 @@
               </details>
 
               <div class="inline-controls">
-                <button id="btnS2SaveAppeal" type="button" class="btn btn--primary">Add appeal to queue</button>
-                <button id="btnS2CancelEdit" type="button" class="btn" hidden>Cancel edit</button>
+                <button id="btnS2SaveAppeal" type="button" class="btn btn--primary">Add to queue</button>
+                <button id="btnS2CancelEdit" type="button" class="btn" hidden>Cancel</button>
                 <span id="s2BuilderHelper" class="field__helper" aria-live="polite"></span>
               </div>
             </div>
 
             <!-- Spreadsheet Upload & Paste Disclosure -->
             <details class="disclosure">
-              <summary>Import appeals from spreadsheet (.numbers, .xlsx, .csv, .tsv) or pasted text</summary>
+              <summary>Import spreadsheet or paste</summary>
               <div class="disclosure__body">
                 <label id="s2AppealsDropzone" class="dropzone" for="s2AppealsFileInput">
                   <span class="dropzone__copy">
-                    <span class="dropzone__title">Choose or drop appeals spreadsheet</span>
-                    <span class="dropzone__hint">Columns: ID (or Class, #), Drop, Add, optional Backup_Add, Drop 2, Add 2, Override, Note</span>
+                    <span class="dropzone__title">Drop appeals spreadsheet</span>
+                    <span class="format-chips">
+                      <span class="format-chip">.numbers</span>
+                      <span class="format-chip">.xlsx</span>
+                      <span class="format-chip">.csv</span>
+                    </span>
                   </span>
                   <span class="btn btn--sm" aria-hidden="true">Browse</span>
                   <input id="s2AppealsFileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
                 </label>
 
-                <label class="field__label" for="s2AppealsPasteInput">Or paste CSV / tab-separated appeals</label>
-                <textarea id="s2AppealsPasteInput" class="textarea" placeholder="ID,Drop,Add,Backup_Add,Override,Note&#10;260001,Hist,Econ,BAFS,Auto,Career plan update"></textarea>
+                <label class="field__label" for="s2AppealsPasteInput">Or paste CSV / TSV</label>
+                <textarea id="s2AppealsPasteInput" class="textarea" placeholder="ID,Drop,Add,Backup_Add,Override,Note&#10;260001,Hist,Econ,BAFS,Auto,Career plan"></textarea>
                 <div class="inline-controls">
-                  <button id="btnS2ImportPaste" type="button" class="btn btn--sm">Import pasted appeals</button>
+                  <button id="btnS2ImportPaste" type="button" class="btn btn--sm">Import</button>
                   <label class="check-option">
                     <input id="s2ImportReplaceCheck" type="checkbox">
-                    <span>Replace existing queue</span>
+                    <span>Replace queue</span>
                   </label>
                 </div>
               </div>
@@ -823,7 +838,7 @@
 
             <div id="s2AppealValidationBox" class="alert alert--info" hidden>
               <div class="alert__body">
-                <span id="s2AppealValidationTitle" class="alert__title">Appeal import validation</span>
+                <span id="s2AppealValidationTitle" class="alert__title">Import check</span>
                 <p id="s2AppealValidationBody"></p>
               </div>
               <button id="btnS2DismissValidation" type="button" class="btn btn--sm">Dismiss</button>
@@ -835,9 +850,9 @@
                 <thead>
                   <tr>
                     <th scope="col">Student</th>
-                    <th scope="col">Round 1 timetable</th>
+                    <th scope="col">Round 1</th>
                     <th scope="col">Drop &rarr; Add</th>
-                    <th scope="col" class="num">Merit / R1 cut-off</th>
+                    <th scope="col" class="num">Merit / cut-off</th>
                     <th scope="col">Override</th>
                     <th scope="col">Note</th>
                     <th scope="col">Actions</th>
@@ -848,10 +863,10 @@
             </div>
 
             <div class="run-footer">
-              <span id="s2QueueMeta" class="run-footer__meta" aria-live="polite">No appeals queued yet.</span>
+              <span id="s2QueueMeta" class="run-footer__meta" aria-live="polite">0 appeals queued</span>
               <div class="run-footer__actions">
-                <button id="btnS2ClearQueue" type="button" class="btn" disabled>Clear queue</button>
-                <button id="btnS2RunOptimize" type="button" class="btn btn--primary">Run Stage 2 appeal optimization</button>
+                <button id="btnS2ClearQueue" type="button" class="btn" disabled>Clear</button>
+                <button id="btnS2RunOptimize" type="button" class="btn btn--primary">Run appeals</button>
               </div>
             </div>
           </div>
@@ -860,13 +875,11 @@
 
       <!-- Stage 2 Empty State -->
       <section id="s2EmptyState" class="empty-state" aria-labelledby="s2EmptyHeading">
-        <h2 id="s2EmptyHeading">No Round 1 baseline loaded for appeals</h2>
-        <p class="empty-state__desc">
-          Carry forward any solved Stage 1 scenario with one click, upload a saved Round 1 Excel workbook or students.csv above, or load the bundled sample Stage 2 appeals to test swaps, merit priority, and block protection.
-        </p>
+        <h2 id="s2EmptyHeading">No Round 1 baseline</h2>
+        <p class="empty-state__desc">Carry forward a Stage 1 scenario, upload a result file, or load sample appeals.</p>
         <div class="empty-state__actions">
-          <button id="btnS2LoadSampleEmpty" type="button" class="btn btn--primary">Load sample Stage 2 appeals</button>
-          <button id="btnS2BackToStage1" type="button" class="btn">Go to Stage 1</button>
+          <button id="btnS2LoadSampleEmpty" type="button" class="btn btn--primary">Sample appeals</button>
+          <button id="btnS2BackToStage1" type="button" class="btn">Back to Stage 1</button>
         </div>
       </section>
 
@@ -874,7 +887,7 @@
       <section id="s2LoadingState" class="loading-state" aria-live="polite" hidden>
         <div class="loading-banner">
           <span class="btn__spinner" aria-hidden="true"></span>
-          <span id="s2LoadingMessage">Solving exact MILP appeal swaps and auditing constraints…</span>
+          <span id="s2LoadingMessage">Solving appeals…</span>
         </div>
         <div class="skeleton-grid" aria-hidden="true">
           <div class="skeleton-block"></div>
@@ -887,27 +900,25 @@
       <section id="s2ResultsSection" class="results-section" aria-labelledby="s2ResultsHeading" hidden>
         <div class="results-topbar">
           <div>
-            <h2 id="s2ResultsHeading">Stage 2 appeal outcomes</h2>
+            <h2 id="s2ResultsHeading">Appeal outcomes</h2>
             <p id="s2SolveNote" class="optimality-note"></p>
           </div>
           <div class="export-bar">
-            <button id="btnS2DownloadXlsx" type="button" class="btn btn--primary">Download Stage 2 Excel (.xlsx)</button>
-            <button id="btnS2DownloadZip" type="button" class="btn">Download CSV (.zip)</button>
-            <button id="btnS2DownloadAuditCsv" type="button" class="btn btn--ghost">Audit CSV</button>
-            <button id="btnS2DownloadChangesCsv" type="button" class="btn btn--ghost">Changes CSV</button>
-            <button id="btnS2DownloadStudentsCsv" type="button" class="btn btn--ghost">Final Students CSV</button>
+            <button id="btnS2DownloadXlsx" type="button" class="btn btn--primary">Excel (.xlsx)</button>
+            <button id="btnS2DownloadZip" type="button" class="btn">CSV (.zip)</button>
+            <button id="btnS2DownloadAuditCsv" type="button" class="btn btn--ghost">Audit</button>
+            <button id="btnS2DownloadChangesCsv" type="button" class="btn btn--ghost">Changes</button>
+            <button id="btnS2DownloadStudentsCsv" type="button" class="btn btn--ghost">Final students</button>
           </div>
         </div>
 
-        <!-- Stage 2 KPI Strip -->
         <div id="s2KpiRow" class="kpi-row"></div>
 
-        <!-- Stage 2 View Tabs -->
-        <div class="tab-bar" role="tablist" aria-label="Stage 2 result views">
-          <button id="s2TabAudit" type="button" class="tab-btn" role="tab" aria-selected="true" aria-controls="s2PanelAudit" data-s2tab="audit">Appeal outcome audit</button>
-          <button id="s2TabChanges" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="s2PanelChanges" data-s2tab="changes">Timetable change log</button>
-          <button id="s2TabEnrollment" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="s2PanelEnrollment" data-s2tab="enrollment">Final class enrollment</button>
-          <button id="s2TabStudents" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="s2PanelStudents" data-s2tab="students">Final all-student allocation</button>
+        <div class="tab-bar" role="tablist" aria-label="Appeal result views">
+          <button id="s2TabAudit" type="button" class="tab-btn" role="tab" aria-selected="true" aria-controls="s2PanelAudit" data-s2tab="audit">Outcomes</button>
+          <button id="s2TabChanges" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="s2PanelChanges" data-s2tab="changes">Changes</button>
+          <button id="s2TabEnrollment" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="s2PanelEnrollment" data-s2tab="enrollment">Enrollment</button>
+          <button id="s2TabStudents" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="s2PanelStudents" data-s2tab="students">All students</button>
         </div>
 
         <!-- Tab 1: Appeal Outcome Audit -->
@@ -920,8 +931,8 @@
                 <button id="btnS2FilterDeclined" type="button" class="mode-toggle__btn" aria-pressed="false" data-audit-filter="declined">Declined</button>
               </div>
               <div class="field">
-                <label class="field__label" for="s2AuditSearch">Search appeals</label>
-                <input id="s2AuditSearch" class="input" type="search" placeholder="Student, ID, subject, or reason">
+                <label class="field__label" for="s2AuditSearch">Search</label>
+                <input id="s2AuditSearch" class="input" type="search" placeholder="Student, subject, or reason">
               </div>
             </div>
             <span id="s2AuditCount" class="filter-bar__count"></span>
@@ -932,12 +943,12 @@
               <thead>
                 <tr>
                   <th scope="col">Student</th>
-                  <th scope="col">Round 1 subjects</th>
+                  <th scope="col">Round 1</th>
                   <th scope="col">Drop &rarr; Add</th>
-                  <th scope="col" class="num">Merit / R1 cut-off</th>
+                  <th scope="col" class="num">Merit / cut-off</th>
                   <th scope="col">Status</th>
-                  <th scope="col">Final subjects &amp; blocks</th>
-                  <th scope="col">Reason / Chain</th>
+                  <th scope="col">Final</th>
+                  <th scope="col">Details</th>
                 </tr>
               </thead>
               <tbody id="s2AuditBody"></tbody>
@@ -950,9 +961,9 @@
           <div class="filter-bar">
             <div class="filter-bar__controls">
               <div class="mode-toggle mode-toggle--three" role="group" aria-label="Filter timetable changes">
-                <button id="btnS2ChgAll" type="button" class="mode-toggle__btn" aria-pressed="true" data-chg-filter="all">All changes</button>
-                <button id="btnS2ChgAppeals" type="button" class="mode-toggle__btn" aria-pressed="false" data-chg-filter="appeal_subject_change">Appeal subject changes</button>
-                <button id="btnS2ChgSilent" type="button" class="mode-toggle__btn" aria-pressed="false" data-chg-filter="silent_block_reslot">Silent block re-slots</button>
+                <button id="btnS2ChgAll" type="button" class="mode-toggle__btn" aria-pressed="true" data-chg-filter="all">All</button>
+                <button id="btnS2ChgAppeals" type="button" class="mode-toggle__btn" aria-pressed="false" data-chg-filter="appeal_subject_change">Subject changes</button>
+                <button id="btnS2ChgSilent" type="button" class="mode-toggle__btn" aria-pressed="false" data-chg-filter="silent_block_reslot">Block moves</button>
               </div>
             </div>
             <span id="s2ChangesCount" class="filter-bar__count"></span>
@@ -962,11 +973,11 @@
             <table class="data-table">
               <thead>
                 <tr>
-                  <th scope="col">Change type</th>
+                  <th scope="col">Type</th>
                   <th scope="col">Student</th>
-                  <th scope="col">Subject change</th>
-                  <th scope="col">Round 1 blocks</th>
-                  <th scope="col">Final blocks</th>
+                  <th scope="col">Change</th>
+                  <th scope="col">Round 1</th>
+                  <th scope="col">Final</th>
                   <th scope="col">Details</th>
                 </tr>
               </thead>
@@ -975,15 +986,15 @@
           </div>
         </div>
 
-        <!-- Tab 3: Final Class Enrollment (Round 1 -> Final) -->
+        <!-- Tab 3: Final Class Enrollment -->
         <div id="s2PanelEnrollment" role="tabpanel" aria-labelledby="s2TabEnrollment" hidden>
           <div class="sub-panel sub-panel--flush">
-            <h3>Final block timetable and vacancies</h3>
+            <h3>Final timetable</h3>
             <div id="s2BlocksGrid" class="blocks-grid"></div>
           </div>
 
           <div class="sub-panel">
-            <h3>Class enrollment delta (Round 1 &rarr; Final)</h3>
+            <h3>Enrollment delta</h3>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
@@ -994,9 +1005,9 @@
                     <th scope="col" class="num">Final</th>
                     <th scope="col" class="num">Delta</th>
                     <th scope="col" class="num">Cap</th>
-                    <th scope="col" class="num">Vacancies</th>
-                    <th scope="col" class="num">Utilization</th>
-                    <th scope="col" class="num">Final cut-off</th>
+                    <th scope="col" class="num">Open</th>
+                    <th scope="col" class="num">Fill</th>
+                    <th scope="col" class="num">Cut-off</th>
                   </tr>
                 </thead>
                 <tbody id="s2EnrollmentBody"></tbody>
@@ -1016,18 +1027,18 @@
                 </select>
               </div>
               <div class="field">
-                <label class="field__label" for="s2FilterChangeSelect">Change filter</label>
+                <label class="field__label" for="s2FilterChangeSelect">Status</label>
                 <select id="s2FilterChangeSelect" class="select">
                   <option value="all">All students</option>
-                  <option value="changed">Any timetable change</option>
-                  <option value="Appeal Changed">Appeal subject changes</option>
-                  <option value="Silent Block Re-slot">Silent block re-slots</option>
+                  <option value="changed">Any change</option>
+                  <option value="Appeal Changed">Subject changes</option>
+                  <option value="Silent Block Re-slot">Block moves</option>
                   <option value="Unchanged">Unchanged</option>
                 </select>
               </div>
               <div class="field">
-                <label class="field__label" for="s2SearchStudentInput">Search student</label>
-                <input id="s2SearchStudentInput" class="input" type="search" placeholder="Name, ID, or Chinese name">
+                <label class="field__label" for="s2SearchStudentInput">Search</label>
+                <input id="s2SearchStudentInput" class="input" type="search" placeholder="Name or ID">
               </div>
             </div>
             <span id="s2StudentsCount" class="filter-bar__count"></span>
@@ -1044,7 +1055,7 @@
     </div><!-- /#stage2Workspace -->
 
     <!-- ================================================================= -->
-    <!-- STAGE 3: STUDENT PORTAL · FIREBASE SYNC (OPTION A)                -->
+    <!-- STAGE 3: STUDENT PORTAL SYNC                                      -->
     <!-- ================================================================= -->
     <div id="portalWorkspace" class="stage-workspace" hidden>
       <!-- Inline Sync Feedback Banner -->
@@ -1057,120 +1068,34 @@
         <button id="btnDismissPortalFeedback" type="button" class="btn btn--sm">Dismiss</button>
       </div>
 
-      <!-- Panel 1: Firebase Connection & Local Student Preview -->
-      <section class="setup-panel" aria-labelledby="portalConnHeading">
-        <div class="setup-panel__bar">
-          <div class="setup-panel__heading">
-            <h2 id="portalConnHeading">Firebase connection and local preview</h2>
-            <p class="setup-panel__sub">
-              Option A (Zero Exam Marks Online): Master Marksheet scores, merit ranks, cut-offs, justified-envy records, and repeater tiers never leave this Mac.
-            </p>
-          </div>
-          <div class="mode-toggle" role="group" aria-label="Sync target">
-            <button id="btnPortalTargetSim" type="button" class="mode-toggle__btn" aria-pressed="true">Local simulator</button>
-            <button id="btnPortalTargetFirebase" type="button" class="mode-toggle__btn" aria-pressed="false">Live Firebase</button>
-          </div>
-        </div>
-
-        <div class="setup-grid">
-          <!-- Column 1: firebaseConfig JSON -->
-          <div class="setup-column">
-            <h3>Firebase web config (saved locally, gitignored)</h3>
-            <div class="field">
-              <label class="field__label" for="portalConfigInput">Paste <code>firebaseConfig</code> JSON or Firebase Console snippet</label>
-              <textarea id="portalConfigInput" class="textarea" rows="5" placeholder='{"apiKey":"...","authDomain":"your-project.firebaseapp.com","projectId":"your-project","appId":"..."}'></textarea>
-            </div>
-            <div class="inline-controls">
-              <div class="field">
-                <label class="field__label" for="portalDomainInput">School email domain</label>
-                <input id="portalDomainInput" class="input" type="text" value="wahyan.edu.hk" placeholder="wahyan.edu.hk">
-              </div>
-              <div class="field">
-                <label class="field__label" for="portalAdminsInput">Teacher admin emails (comma-separated)</label>
-                <input id="portalAdminsInput" class="input" type="text" value="kenwong@wahyan.edu.hk" placeholder="kenwong@wahyan.edu.hk, teacher2@wahyan.edu.hk">
-              </div>
-            </div>
-            <label class="portal-check">
-              <input id="portalWriteHostingCheck" type="checkbox" checked>
-              <span>Also write gitignored <code>firebase/public/firebase-config.js</code> &amp; <code>firebase/.firebaserc</code> for one-click deployment</span>
-            </label>
-            <div class="inline-controls">
-              <button id="btnPortalSaveConfig" type="button" class="btn btn--primary">Save local config</button>
-              <span id="portalConfigMeta" class="file-meta" aria-live="polite"></span>
-            </div>
-          </div>
-
-          <!-- Column 2: Teacher Sign-In & Local Preview -->
-          <div class="setup-column">
-            <h3>Teacher Google Sign-In (@wahyan.edu.hk)</h3>
-            <p class="mode-hint">
-              Signs in via Firebase Auth directly in your browser and sends a fresh short-lived ID token per sync call. Zero service-account JSON key file needed.
-            </p>
-            <div class="inline-controls">
-              <button id="btnPortalTeacherSignIn" type="button" class="btn btn--primary">Sign in with Google (@wahyan.edu.hk)</button>
-              <button id="btnPortalTeacherSignOut" type="button" class="btn" hidden>Sign out</button>
-            </div>
-            <div id="portalAuthMeta" class="file-meta" aria-live="polite">
-              <span class="tag">Not signed in to Firebase</span>
-            </div>
-
-            <details class="disclosure">
-              <summary>Advanced: paste a Firebase ID token manually</summary>
-              <div class="disclosure__body">
-                <label class="field__label" for="portalManualTokenInput">Bearer ID token (kept in memory only, never saved to disk)</label>
-                <input id="portalManualTokenInput" class="input" type="password" autocomplete="off" placeholder="Optional manual Firebase ID token">
-              </div>
-            </details>
-
-            <div class="portal-preview-box">
-              <div class="portal-preview-box__head">
-                <h4>Offline student portal preview</h4>
-                <span class="tag tag--accent">/student</span>
-              </div>
-              <p class="mode-hint">
-                Preview every student window locally on <code>localhost</code> before deploying to Firebase Hosting.
-              </p>
-              <div class="inline-controls">
-                <div class="field">
-                  <label class="field__label" for="portalPreviewStageSelect">Preview stage</label>
-                  <select id="portalPreviewStageSelect" class="select">
-                    <option value="stage1_open">Stage 1 Open</option>
-                    <option value="round1_published">Round 1 Published</option>
-                    <option value="stage2_open">Stage 2 Appeals Open</option>
-                    <option value="final_published">Final Published</option>
-                    <option value="closed">Closed</option>
-                  </select>
-                </div>
-                <a id="linkOpenStudentPreview" href="/student?stage=stage1_open" target="_blank" rel="noopener" class="btn">Open Local Student Portal Preview</a>
-                <a id="linkOpenLivePortal" href="#" target="_blank" rel="noopener" class="btn btn--ghost" hidden>Open live portal</a>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Panel 2: Portal Control & Live Progress -->
+      <!-- Daily Control Panel: Roster, Stage & Deadline, Progress -->
       <section class="setup-panel" aria-labelledby="portalControlHeading">
         <div class="setup-panel__bar">
-          <div class="setup-panel__heading">
-            <h2 id="portalControlHeading">Portal control and live progress</h2>
-            <p id="portalTargetSummary" class="setup-panel__sub">Active target: Local simulator (in-memory offline preview).</p>
+          <div class="setup-panel__heading portal-head-row">
+            <h2 id="portalControlHeading">Student portal</h2>
+            <span class="tag" title="Exam scores, merit ranks, cut-offs, and repeater notes never leave this Mac">Marks stay on this Mac</span>
+            <p id="portalTargetSummary" class="setup-panel__sub" hidden></p>
           </div>
-          <div class="inline-controls">
-            <button id="btnPortalRefreshStatus" type="button" class="btn">Refresh live progress</button>
-            <button id="btnPortalPushRoster" type="button" class="btn btn--primary">Push Roster &amp; Config</button>
+          <div class="run-footer__actions">
+            <div class="mode-toggle" role="group" aria-label="Sync target">
+              <button id="btnPortalTargetSim" type="button" class="mode-toggle__btn" aria-pressed="true">Simulator</button>
+              <button id="btnPortalTargetFirebase" type="button" class="mode-toggle__btn" aria-pressed="false">Live Firebase</button>
+            </div>
+            <button id="btnPortalRefreshStatus" type="button" class="btn">Refresh</button>
+            <button id="btnPortalPushRoster" type="button" class="btn btn--primary" title="Upload active student names, classes, and emails (no marks or ranks)">Push roster &amp; config</button>
           </div>
         </div>
 
+        <!-- Stage & Deadline Controls -->
         <div class="portal-settings-grid">
           <div class="field">
-            <label class="field__label" for="portalStageSelect">Active portal stage</label>
+            <label class="field__label" for="portalStageSelect">Stage</label>
             <select id="portalStageSelect" class="select">
               <option value="closed">Closed</option>
-              <option value="stage1_open" selected>Stage 1 Open (Preferences)</option>
-              <option value="round1_published">Round 1 Published</option>
-              <option value="stage2_open">Stage 2 Appeals Open</option>
-              <option value="final_published">Final Published</option>
+              <option value="stage1_open" selected>Stage 1 open</option>
+              <option value="round1_published">Round 1 published</option>
+              <option value="stage2_open">Stage 2 appeals</option>
+              <option value="final_published">Final published</option>
             </select>
           </div>
           <div class="field">
@@ -1178,57 +1103,71 @@
             <input id="portalYearInput" class="input" type="text" value="2026-2027" placeholder="2026-2027">
           </div>
           <div class="field">
-            <label class="field__label" for="portalS1DeadlineInput">Stage 1 deadline (HKT, optional)</label>
+            <label class="field__label" for="portalS1DeadlineInput">Stage 1 deadline (HKT)</label>
             <input id="portalS1DeadlineInput" class="input" type="datetime-local">
           </div>
           <div class="field">
-            <label class="field__label" for="portalS2DeadlineInput">Stage 2 deadline (HKT, optional)</label>
+            <label class="field__label" for="portalS2DeadlineInput">Stage 2 deadline (HKT)</label>
             <input id="portalS2DeadlineInput" class="input" type="datetime-local">
           </div>
         </div>
 
         <div class="portal-settings-grid">
           <div class="field portal-field--wide">
-            <label class="field__label" for="portalSubjectsInput">Offered subjects (comma-separated, auto-filled from loaded cohort)</label>
+            <label class="field__label" for="portalSubjectsInput">Offered subjects</label>
             <input id="portalSubjectsInput" class="input" type="text" placeholder="Phy, Chem, Bio, Econ, BAFS, Geog, Hist, C.Hist, ICT, VA">
           </div>
           <div class="field">
-            <label class="field__label" for="portalExt3Input">External 3rd options</label>
+            <label class="field__label" for="portalExt3Input">External 3rd</label>
             <input id="portalExt3Input" class="input" type="text" value="Music, ERS, PE">
           </div>
           <div class="field">
-            <label class="field__label" for="portalExt4Input">External 4th options</label>
+            <label class="field__label" for="portalExt4Input">External 4th</label>
             <input id="portalExt4Input" class="input" type="text" value="VA, Music, ERS, PE">
           </div>
         </div>
 
         <div class="portal-settings-row">
           <div class="field portal-field--grow">
-            <label class="field__label" for="portalAnnouncementInput">Student banner announcement (optional)</label>
-            <input id="portalAnnouncementInput" class="input" type="text" maxlength="600" placeholder="e.g. Please print and submit your signed parent slip to your Form Teacher by Friday.">
+            <label class="field__label" for="portalAnnouncementInput">Banner notice (optional)</label>
+            <input id="portalAnnouncementInput" class="input" type="text" maxlength="600" placeholder="e.g. Return signed parent slip by Friday">
           </div>
           <label class="portal-check">
             <input id="portalAskMathCheck" type="checkbox" checked>
-            <span>Ask Math Extended Module (M1/M2)</span>
+            <span>Math module (M1/M2)</span>
           </label>
-          <button id="btnPortalPushConfigOnly" type="button" class="btn">Update stage &amp; config</button>
+          <button id="btnPortalPushConfigOnly" type="button" class="btn">Update stage</button>
         </div>
 
-        <!-- Simulator Quick-Seed Controls -->
-        <div id="portalSimTools" class="portal-sim-strip">
-          <span class="portal-sim-strip__label">Offline simulator helpers:</span>
-          <button id="btnSimSeedStage1" type="button" class="btn btn--sm">Simulate 85% Stage 1 submissions</button>
-          <button id="btnSimSeedStage2" type="button" class="btn btn--sm">Simulate Stage 2 appeals</button>
-          <button id="btnSimReset" type="button" class="btn btn--ghost btn--sm">Reset simulator</button>
+        <!-- Compact Preview & Simulator Strip -->
+        <div class="portal-toolbar-strip">
+          <div class="portal-toolbar-strip__group">
+            <label class="sr-label" for="portalPreviewStageSelect">Preview</label>
+            <select id="portalPreviewStageSelect" class="select select--sm" aria-label="Preview stage">
+              <option value="stage1_open">Stage 1 open</option>
+              <option value="round1_published">Round 1 published</option>
+              <option value="stage2_open">Stage 2 appeals</option>
+              <option value="final_published">Final published</option>
+              <option value="closed">Closed</option>
+            </select>
+            <a id="linkOpenStudentPreview" href="/student?stage=stage1_open" target="_blank" rel="noopener" class="btn btn--sm">Preview /student</a>
+            <a id="linkOpenLivePortal" href="#" target="_blank" rel="noopener" class="btn btn--ghost btn--sm" hidden>Open live portal</a>
+          </div>
+          <div id="portalSimTools" class="portal-toolbar-strip__group">
+            <span class="portal-sim-strip__label">Demo:</span>
+            <button id="btnSimSeedStage1" type="button" class="btn btn--sm">Seed choices (85%)</button>
+            <button id="btnSimSeedStage2" type="button" class="btn btn--sm">Seed appeals</button>
+            <button id="btnSimReset" type="button" class="btn btn--ghost btn--sm">Reset</button>
+          </div>
         </div>
 
         <!-- Live Progress KPIs -->
-        <div id="portalKpiRow" class="kpi-row"></div>
+        <div id="portalKpiRow" class="kpi-row kpi-row--five"></div>
 
         <!-- Per-Class Progress + Missing Students -->
         <div class="portal-progress-grid">
           <div class="setup-column">
-            <h3>Submitted by class</h3>
+            <h3>By class</h3>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
@@ -1236,12 +1175,12 @@
                     <th scope="col">Class</th>
                     <th scope="col" class="num">Submitted</th>
                     <th scope="col" class="num">Pending</th>
-                    <th scope="col">Completion</th>
+                    <th scope="col">Progress</th>
                   </tr>
                 </thead>
                 <tbody id="portalClassProgressBody">
                   <tr>
-                    <td colspan="4" class="muted-cell">Click “Refresh live progress” or “Push Roster &amp; Config” to load counts.</td>
+                    <td colspan="4" class="muted-cell">No roster loaded.</td>
                   </tr>
                 </tbody>
               </table>
@@ -1251,7 +1190,7 @@
           <div class="setup-column">
             <div class="s2-builder-head">
               <h3>Missing students</h3>
-              <button id="btnPortalCopyMissingEmails" type="button" class="btn btn--sm" disabled>Copy missing emails</button>
+              <button id="btnPortalCopyMissingEmails" type="button" class="btn btn--sm" disabled>Copy emails</button>
             </div>
             <div class="table-wrap portal-missing-wrap">
               <table class="data-table">
@@ -1266,7 +1205,7 @@
                 </thead>
                 <tbody id="portalMissingBody">
                   <tr>
-                    <td colspan="5" class="muted-cell">No pending list loaded yet.</td>
+                    <td colspan="5" class="muted-cell">No pending students.</td>
                   </tr>
                 </tbody>
               </table>
@@ -1274,19 +1213,19 @@
           </div>
         </div>
 
-        <!-- Immutable Audit Trail -->
+        <!-- Activity Log -->
         <details id="portalAuditDisclosure" class="disclosure">
-          <summary>Immutable student audit trail (<code>/auditLogs</code>)</summary>
+          <summary>Activity log</summary>
           <div class="disclosure__body">
             <div class="inline-controls">
-              <button id="btnPortalLoadAuditLogs" type="button" class="btn btn--sm">Load recent audit logs</button>
-              <span id="portalAuditMeta" class="field__helper">Append-only log enforced by Firestore rules (no update or delete).</span>
+              <button id="btnPortalLoadAuditLogs" type="button" class="btn btn--sm">Load recent</button>
+              <span id="portalAuditMeta" class="field__helper"></span>
             </div>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th scope="col">Timestamp</th>
+                    <th scope="col">Time</th>
                     <th scope="col">Student ID</th>
                     <th scope="col">Action</th>
                     <th scope="col">Summary</th>
@@ -1294,72 +1233,113 @@
                 </thead>
                 <tbody id="portalAuditLogsBody">
                   <tr>
-                    <td colspan="4" class="muted-cell">No audit logs loaded yet.</td>
+                    <td colspan="4" class="muted-cell">Click “Load recent” to view entries.</td>
                   </tr>
                 </tbody>
               </table>
             </div>
           </div>
         </details>
+
+        <!-- One-time Firebase Configuration (auto-collapsed once configured) -->
+        <details id="portalConfigDisclosure" class="disclosure">
+          <summary id="portalConnHeading" class="repeaters-summary">
+            <span>Firebase configuration</span>
+            <span id="portalConfigMeta" class="file-meta" aria-live="polite"></span>
+          </summary>
+          <div class="disclosure__body">
+            <div class="setup-grid setup-grid--flat">
+              <!-- Column 1: firebaseConfig -->
+              <div class="setup-column">
+                <div class="field">
+                  <label class="field__label" for="portalConfigInput">Web config JSON or snippet</label>
+                  <textarea id="portalConfigInput" class="textarea" rows="4" placeholder='{"apiKey":"...","authDomain":"your-project.firebaseapp.com","projectId":"your-project","appId":"..."}'></textarea>
+                </div>
+                <div class="inline-controls">
+                  <div class="field">
+                    <label class="field__label" for="portalDomainInput">School domain</label>
+                    <input id="portalDomainInput" class="input" type="text" value="wahyan.edu.hk" placeholder="wahyan.edu.hk">
+                  </div>
+                  <div class="field">
+                    <label class="field__label" for="portalAdminsInput">Admin emails</label>
+                    <input id="portalAdminsInput" class="input" type="text" value="kenwong@wahyan.edu.hk" placeholder="teacher@wahyan.edu.hk">
+                  </div>
+                </div>
+                <label class="portal-check" title="Writes gitignored firebase/public/firebase-config.js and firebase/.firebaserc">
+                  <input id="portalWriteHostingCheck" type="checkbox" checked>
+                  <span>Write local hosting config files</span>
+                </label>
+                <div class="inline-controls">
+                  <button id="btnPortalSaveConfig" type="button" class="btn btn--primary">Save config</button>
+                </div>
+              </div>
+
+              <!-- Column 2: Teacher Sign-In -->
+              <div class="setup-column">
+                <h3>Teacher sign-in</h3>
+                <div class="inline-controls">
+                  <button id="btnPortalTeacherSignIn" type="button" class="btn btn--primary">Sign in with Google</button>
+                  <button id="btnPortalTeacherSignOut" type="button" class="btn" hidden>Sign out</button>
+                </div>
+                <div id="portalAuthMeta" class="file-meta" aria-live="polite">
+                  <span class="tag">Not signed in</span>
+                </div>
+
+                <details class="disclosure">
+                  <summary>Manual ID token</summary>
+                  <div class="disclosure__body">
+                    <label class="field__label" for="portalManualTokenInput">Bearer token (memory only)</label>
+                    <input id="portalManualTokenInput" class="input" type="password" autocomplete="off" placeholder="Optional Firebase ID token">
+                  </div>
+                </details>
+              </div>
+            </div>
+          </div>
+        </details>
       </section>
 
-      <!-- Panel 3: Sync Bridge Actions -->
+      <!-- Push / Pull Sync Actions -->
       <section class="setup-panel" aria-labelledby="portalBridgeHeading">
         <div class="setup-panel__bar">
           <div class="setup-panel__heading">
-            <h2 id="portalBridgeHeading">Sync bridge actions</h2>
-            <p class="setup-panel__sub">
-              Move verified choices and appeals into the local MILP optimizer, then publish stripped individual block assignments back to students.
-            </p>
+            <h2 id="portalBridgeHeading">Sync</h2>
           </div>
         </div>
 
         <div class="portal-bridge-grid">
-          <div class="bridge-item">
-            <h3>1. Pull Stage 1 Submissions</h3>
-            <p class="mode-hint">
-              Loads verified <code>/submissions/*</code> into Stage 1 Optimizer and saves a timestamped UTF-8 BOM CSV backup locally.
-            </p>
-            <span id="bridgeS1Meta" class="field__helper">Backup saved to gitignored <code>portal_backups/</code>.</span>
-            <button id="btnPortalPullStage1" type="button" class="btn btn--primary">Pull Stage 1 Submissions &rarr; Optimizer</button>
+          <div class="bridge-item" title="Loads choices into Stage 1 and saves a local CSV backup in portal_backups/">
+            <h3>1. Pull choices</h3>
+            <span id="bridgeS1Meta" class="field__helper">Saves local CSV backup</span>
+            <button id="btnPortalPullStage1" type="button" class="btn btn--primary">Pull to Stage 1</button>
           </div>
 
-          <div class="bridge-item">
-            <h3>2. Publish Round 1 Results</h3>
-            <p class="mode-hint">
-              Pushes strictly stripped <code>{block, subject}</code> individual assignments to <code>/results/{studentId}</code> (zero ranks/marks).
-            </p>
+          <div class="bridge-item" title="Publishes individual block assignments only; marks and ranks stay local">
+            <h3>2. Publish Round 1</h3>
             <div class="field">
-              <label class="field__label" for="portalScenarioSelect">Stage 1 scenario to publish</label>
+              <label class="field__label" for="portalScenarioSelect">Scenario</label>
               <select id="portalScenarioSelect" class="select"></select>
             </div>
             <label class="portal-check">
               <input id="portalFlipRound1Check" type="checkbox" checked>
-              <span>Flip stage to <code>round1_published</code></span>
+              <span>Set stage to Round 1</span>
             </label>
-            <button id="btnPortalPublishRound1" type="button" class="btn btn--primary">Publish Round 1 Results &rarr; Portal</button>
+            <button id="btnPortalPublishRound1" type="button" class="btn btn--primary">Publish Round 1</button>
           </div>
 
-          <div class="bridge-item">
-            <h3>3. Pull Stage 2 Appeals</h3>
-            <p class="mode-hint">
-              Validates <code>/appeals/*</code> against your loaded Round 1 baseline (always forcing <code>override = auto</code>) and populates the Stage 2 queue.
-            </p>
-            <span id="bridgeS2PullMeta" class="field__helper">Requires a Round 1 baseline in Stage 2.</span>
-            <button id="btnPortalPullStage2" type="button" class="btn btn--primary">Pull Stage 2 Appeals &rarr; Queue</button>
+          <div class="bridge-item" title="Validates student appeals against your Round 1 baseline (all set to Auto)">
+            <h3>3. Pull appeals</h3>
+            <span id="bridgeS2PullMeta" class="field__helper">Needs Round 1 baseline</span>
+            <button id="btnPortalPullStage2" type="button" class="btn btn--primary">Pull to Stage 2</button>
           </div>
 
-          <div class="bridge-item">
-            <h3>4. Publish Final Results</h3>
-            <p class="mode-hint">
-              Pushes final <code>X1..XK</code> assignments and sanitized appeal outcomes (strips classmate swap names and merit ranks).
-            </p>
-            <span id="bridgeS2PubMeta" class="field__helper">Requires solved Stage 2 results.</span>
+          <div class="bridge-item" title="Publishes final block assignments and student-safe appeal outcomes">
+            <h3>4. Publish final</h3>
+            <span id="bridgeS2PubMeta" class="field__helper">Needs solved appeals</span>
             <label class="portal-check">
               <input id="portalFlipFinalCheck" type="checkbox" checked>
-              <span>Flip stage to <code>final_published</code></span>
+              <span>Set stage to Final</span>
             </label>
-            <button id="btnPortalPublishFinal" type="button" class="btn btn--primary">Publish Final Results &rarr; Portal</button>
+            <button id="btnPortalPublishFinal" type="button" class="btn btn--primary">Publish final</button>
           </div>
         </div>
       </section>

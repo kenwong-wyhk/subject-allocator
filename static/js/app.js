@@ -136,34 +136,30 @@ function updateHeaderStatus() {
   const badge = $("cohortStatusBadge");
   const topSampleBtn = $("btnLoadSampleTop");
   if (state.activeStage === "portal") {
-    const modeLabel = state.portal.target === "firebase" ? "Live Firebase" : "Local simulator";
+    const modeLabel = state.portal.target === "firebase" ? "Firebase" : "Simulator";
     const st = state.portal.status;
     if (st && st.total_roster > 0) {
-      badge.textContent = `Portal (${modeLabel}): ${st.submitted_count}/${st.total_roster} submitted`;
+      badge.textContent = `${st.submitted_count}/${st.total_roster} submitted`;
     } else {
-      badge.textContent = `Portal: ${modeLabel}`;
+      badge.textContent = modeLabel;
     }
-    topSampleBtn.textContent = "Load sample cohort";
+    topSampleBtn.textContent = "Load sample";
   } else if (state.activeStage === "appeals") {
     const b = state.stage2.baseline;
     if (b) {
-      badge.textContent = `Stage 2: ${b.total_students} students · ${state.stage2.appeals.length} appeal${state.stage2.appeals.length === 1 ? "" : "s"}`;
+      badge.textContent = `${b.total_students} students, ${state.stage2.appeals.length} appeal${state.stage2.appeals.length === 1 ? "" : "s"}`;
     } else {
-      badge.textContent = "Stage 2: No Round 1 baseline";
+      badge.textContent = "No baseline";
     }
-    topSampleBtn.textContent = "Load sample appeals";
+    topSampleBtn.textContent = "Sample appeals";
   } else {
     if (state.cohort) {
       const part = getActiveParticipants();
-      const extraTag =
-        part.f4List.length || part.excludedIds.length
-          ? ` (${part.f4List.length ? `+${part.f4List.length} F4` : ""}${part.f4List.length && part.excludedIds.length ? ", " : ""}${part.excludedIds.length ? `-${part.excludedIds.length} excl` : ""})`
-          : "";
-      badge.textContent = `${part.activeAll.length} active students${extraTag} (${state.cohort.subjects.length} subjects)`;
+      badge.textContent = `${part.activeAll.length} students, ${state.cohort.subjects.length} subjects`;
     } else {
-      badge.textContent = "No cohort loaded";
+      badge.textContent = "No cohort";
     }
-    topSampleBtn.textContent = "Load sample cohort";
+    topSampleBtn.textContent = "Load sample";
   }
 }
 
@@ -302,23 +298,24 @@ function applyCohort(cohortData) {
   const nBlocks = state.blockNames.length;
   state.subjectsConfig = buildSuggestedSubjectsConfig(cohortData, nBlocks, Number($("defaultCapInput").value) || 32);
 
-  // Update header badge
+  // Update header badge & summary line
   const clsSummary = Object.entries(cohortData.class_counts)
     .map(([cls, cnt]) => `${cls} ${cnt}`)
     .join(", ");
   updateHeaderStatus();
-  $("setupSummaryLine").textContent = `${cohortData.filename}: ${cohortData.total_students} students across ${clsSummary}.`;
+  $("setupSummaryLine").textContent = `${cohortData.filename} — ${cohortData.total_students} students (${clsSummary})`;
+  $("setupSummaryLine").hidden = false;
 
   // Render choices meta tags
   const metaParts = [
     `<span class="tag tag--accent">${escapeHtml(cohortData.filename)}</span>`,
     `<span class="tag">${cohortData.total_students} students</span>`,
     ...Object.entries(cohortData.class_counts).map(
-      ([c, n]) => `<span class="tag">${escapeHtml(c)}: ${n}</span>`
+      ([c, n]) => `<span class="tag">${escapeHtml(c)} ${n}</span>`
     ),
   ];
   if (cohortData.deduplicated_submissions > 0) {
-    metaParts.push(`<span class="tag">${cohortData.deduplicated_submissions} duplicate submission(s) deduplicated</span>`);
+    metaParts.push(`<span class="tag">${cohortData.deduplicated_submissions} duplicate${cohortData.deduplicated_submissions === 1 ? "" : "s"} merged</span>`);
   }
   $("choicesMeta").innerHTML = metaParts.join("");
 
@@ -329,20 +326,15 @@ function applyCohort(cohortData) {
   const extraCnt = Number(extSum.extra_elective_students ?? cohortData.extra_elective_students ?? 0);
   if (reducedCnt > 0 || extraCnt > 0) {
     const ext3Subjs = Object.keys(extSum.external_3rd_counts || {}).join("/");
-    const parts = [];
+    const tags = [];
     if (reducedCnt > 0) {
-      const subjHint = ext3Subjs ? ` (${ext3Subjs} as 3rd)` : "";
-      parts.push(
-        `${reducedCnt} student${reducedCnt === 1 ? "" : "s"} taking 2 in-school electives${subjHint}`
-      );
+      const subjHint = ext3Subjs ? ` (${ext3Subjs})` : "";
+      tags.push(`<span class="tag tag--accent">${reducedCnt} external 3rd${escapeHtml(subjHint)}</span>`);
     }
     if (extraCnt > 0) {
-      parts.push(`${extraCnt} taking a 4th external elective`);
+      tags.push(`<span class="tag">${extraCnt} external 4th</span>`);
     }
-    const seats3 = extSum.required_in_school_seats ?? cohortData.required_in_school_seats;
-    extMetaEl.innerHTML =
-      `<span class="tag tag--accent">${escapeHtml(parts.join("; "))}</span>` +
-      (seats3 ? `<span class="tag">${seats3} in-school seats required (3 blocks)</span>` : "");
+    extMetaEl.innerHTML = tags.join("");
     extMetaEl.hidden = false;
   } else {
     extMetaEl.innerHTML = "";
@@ -356,16 +348,16 @@ function applyCohort(cohortData) {
     $("validationBox").classList.toggle("alert--info", val.error_count === 0);
     $("validationTitle").textContent =
       val.error_count > 0
-        ? `${val.error_count} ranking error(s) and ${val.warning_count} warning(s)`
-        : `${val.warning_count} validation note(s), ${val.skipped_rows} blank row(s) skipped`;
+        ? `${val.error_count} error(s), ${val.warning_count} warning(s)`
+        : `${val.warning_count} note(s), ${val.skipped_rows} blank row(s) skipped`;
     const sampleMsgs = (val.issues || []).slice(0, 4).map((x) => `${x.sheet} row ${x.row}: ${x.message}`);
-    $("validationDetails").textContent = sampleMsgs.join(" ") || "Empty rows were skipped cleanly.";
+    $("validationDetails").textContent = sampleMsgs.join(" ") || "";
   } else {
     $("validationBox").hidden = true;
   }
 
   $("configBand").hidden = false;
-  $("emptyState").hidden = false;
+  $("emptyState").hidden = true;
   $("resultsSection").hidden = true;
   $("btnToggleSetup").hidden = true;
   setSetupCollapsed(false);
@@ -463,7 +455,7 @@ function renderOrderMeta() {
   const formulaBody = $("orderFormulaBody");
 
   if (!state.order || !state.order.active) {
-    el.innerHTML = `<span class="tag">Blank mock mode (pure preference optimization)</span>`;
+    el.innerHTML = `<span class="tag">Preferences only</span>`;
     clearBtn.disabled = true;
     if (formulaDisc) formulaDisc.hidden = true;
     return;
@@ -471,35 +463,34 @@ function renderOrderMeta() {
 
   clearBtn.disabled = false;
   const fmtNames = {
-    master_marksheet: "Master Marksheet (Auto-formulas)",
-    matrix_rank: "Matrix (Ranks)",
-    matrix_mark: "Matrix (Marks)",
-    ordered_lists: "Ordered Lists",
+    master_marksheet: "Master Marksheet",
+    matrix_rank: "Ranks",
+    matrix_mark: "Marks",
+    ordered_lists: "Ordered lists",
     blank: "Blank",
   };
   const fmtLabel = fmtNames[state.order.detected_format] || state.order.detected_format;
   const totalStu = state.cohort ? state.cohort.total_students : 0;
   const matchedPerSubj = state.order.matched_per_subject || {};
-  const subjTags = Object.entries(matchedPerSubj)
-    .map(([s, cnt]) => `<span class="tag">${escapeHtml(s)}: ${cnt}</span>`)
-    .join("");
+  const subjTooltip = Object.entries(matchedPerSubj)
+    .map(([s, cnt]) => `${s}: ${cnt}`)
+    .join(", ");
 
   let html = `
     <span class="tag tag--accent">${escapeHtml(state.order.filename || "Pasted order")}</span>
     <span class="tag">${escapeHtml(fmtLabel)}</span>
-    <span class="tag">${state.order.total_matched_students}/${totalStu} students matched</span>
+    <span class="tag" title="${escapeHtml(subjTooltip)}">${state.order.total_matched_students}/${totalStu} matched</span>
   `;
   if (state.order.missing_from_order_ids && state.order.missing_from_order_ids.length > 0) {
-    html += `<span class="tag tag--backup">${state.order.missing_from_order_ids.length} absent from order (flagged for F3 exclusion)</span>`;
+    html += `<span class="tag tag--backup" title="Flagged under Repeaters & exclusions">${state.order.missing_from_order_ids.length} absent</span>`;
   }
   if (state.order.has_overall_fallback) {
-    html += `<span class="tag">${state.order.detected_format === "master_marksheet" ? "Average Score tie-break active" : "Overall fallback active"}</span>`;
+    html += `<span class="tag">${state.order.detected_format === "master_marksheet" ? "Average tie-break" : "Overall fallback"}</span>`;
   }
   if (state.order.unmatched_id_count > 0) {
     const preview = (state.order.unmatched_ids || []).slice(0, 5).join(", ");
-    html += `<span class="tag tag--error">${state.order.unmatched_id_count} extra IDs in order file (${escapeHtml(preview)})</span>`;
+    html += `<span class="tag tag--error" title="${escapeHtml(preview)}">${state.order.unmatched_id_count} extra IDs</span>`;
   }
-  html += subjTags;
   el.innerHTML = html;
 
   // Formula rules summary when Master Marksheet is loaded
@@ -534,12 +525,11 @@ function renderRepeatersUI() {
   // Badges on summary bar & column headers
   const exclCnt = part.excludedIds.length;
   const f4Cnt = state.f4Repeaters.length;
-  $("excludedCountBadge").textContent = `${exclCnt} excluded`;
-  $("f4CountBadge").textContent = `${f4Cnt} added`;
+  $("excludedCountBadge").textContent = String(exclCnt);
+  $("f4CountBadge").textContent = String(f4Cnt);
   const badges = [];
-  if (exclCnt > 0) badges.push(`<span class="tag tag--error">${exclCnt} F3 excluded (0 seats)</span>`);
-  if (f4Cnt > 0) badges.push(`<span class="tag tag--accent">${f4Cnt} F4 top priority (1..${f4Cnt})</span>`);
-  if (!badges.length) badges.push(`<span class="tag">None configured</span>`);
+  if (exclCnt > 0) badges.push(`<span class="tag tag--error">${exclCnt} excluded</span>`);
+  if (f4Cnt > 0) badges.push(`<span class="tag tag--accent">${f4Cnt} F4 priority</span>`);
   $("repeatersSummaryBadges").innerHTML = badges.join("");
 
   renderExcludedChecklist();
@@ -553,7 +543,7 @@ function renderExcludedChecklist() {
   const el = $("excludedChecklist");
   const entries = Object.values(state.excludedMap);
   if (!entries.length) {
-    el.innerHTML = `<span class="merit-note">No F3 students flagged for exclusion. Upload a Master Marksheet to auto-detect absent students, or select any student below.</span>`;
+    el.innerHTML = `<span class="merit-note">None flagged.</span>`;
     return;
   }
   el.innerHTML = entries
@@ -652,8 +642,8 @@ function updateF4RankHighlights() {
   const label = $("f4RanksLabel");
   if (label) {
     label.textContent = ext3Items.length
-      ? `Preference order across offered subjects (1 = highest; Top ${primaryCount} in-school highlighted + External 3rd: ${ext3Items.join(", ")})`
-      : `Preference order across offered subjects (1 = highest; Top ${primaryCount} in-school highlighted)`;
+      ? `Subject ranks (Top ${primaryCount} + ${ext3Items.join(", ")})`
+      : `Subject ranks (Top ${primaryCount} highlighted)`;
   }
   grid.querySelectorAll(".f4-rank-cell").forEach((cell) => {
     const inp = cell.querySelector("input[data-f4-subj-idx]");
@@ -708,7 +698,7 @@ function renderOrderPriorityHint() {
     return;
   }
   hintBox.hidden = false;
-  bodyEl.textContent = `${missingEntrants.length} top-priority row(s) at ranks 1..${entrants.length} in the order file are not in the choices file yet. Click a student below to prefill their details and enter their subject preferences.`;
+  bodyEl.textContent = `${missingEntrants.length} priority row(s) not yet in choices file.`;
   btnsEl.innerHTML = missingEntrants
     .map(
       (p, idx) =>
@@ -772,7 +762,7 @@ function handleSaveF4Repeater() {
     });
   if (badRank || ranks.length !== subjs.length) {
     helper.classList.add("field__helper--error");
-    helper.textContent = `Enter valid integer ranks 1..${subjs.length} for every offered subject.`;
+    helper.textContent = `Enter ranks 1 to ${subjs.length} for every subject.`;
     return;
   }
 
@@ -1058,9 +1048,17 @@ function renderSubjectsConfigTable() {
         })
         .join("");
 
+      const isOff = sc.max_classes === 0;
+      const isOptional = sc.min_classes === 0 && sc.max_classes > 0;
+      const statusBadge = isOff
+        ? ` <span class="tag tag--off" title="Excluded; student ranks shift up automatically">Off</span>`
+        : isOptional
+          ? ` <span class="tag tag--muted" title="May run 0 to ${sc.max_classes} classes">Optional</span>`
+          : "";
+
       return `
-        <tr>
-          <td class="subj-name">${escapeHtml(sc.subject)}</td>
+        <tr class="${isOff ? "is-subject-off" : ""}" data-subj-row="${idx}">
+          <td class="subj-name"><span class="subj-cell"><span>${escapeHtml(sc.subject)}</span><span data-subj-badge="${idx}">${statusBadge}</span></span></td>
           <td class="num">${d["1st"] ?? 0}</td>
           <td class="num">${d["2nd"] ?? 0}</td>
           <td class="num">${d["3rd"] ?? 0}</td>
@@ -1080,9 +1078,9 @@ function renderSubjectsConfigTable() {
               aria-label="${escapeHtml(sc.subject)} max class size" data-field="max_class_size" data-subj-idx="${idx}">
           </td>
           <td>
-            <select class="select" aria-label="${escapeHtml(sc.subject)} block rule" data-field="block_rule" data-subj-idx="${idx}">
-              <option value="spread" ${sc.block_rule === "spread" ? "selected" : ""}>Spread across blocks</option>
-              <option value="any" ${sc.block_rule === "any" ? "selected" : ""}>Any allowed block</option>
+            <select class="select select--compact" aria-label="${escapeHtml(sc.subject)} placement" data-field="block_rule" data-subj-idx="${idx}">
+              <option value="spread" ${sc.block_rule === "spread" ? "selected" : ""}>Spread</option>
+              <option value="any" ${sc.block_rule === "any" ? "selected" : ""}>Any block</option>
             </select>
           </td>
           <td><div class="allowed-blocks">${blkChecks}</div></td>
@@ -1111,6 +1109,18 @@ function renderSubjectsConfigTable() {
           const minInp = tbody.querySelector(`input[data-field="min_classes"][data-subj-idx="${idx}"]`);
           if (minInp) minInp.value = String(val);
         }
+        const row = tbody.querySelector(`tr[data-subj-row="${idx}"]`);
+        const badgeSlot = tbody.querySelector(`span[data-subj-badge="${idx}"]`);
+        const nowOff = sc.max_classes === 0;
+        const nowOpt = sc.min_classes === 0 && sc.max_classes > 0;
+        if (row) row.classList.toggle("is-subject-off", nowOff);
+        if (badgeSlot) {
+          badgeSlot.innerHTML = nowOff
+            ? `<span class="tag tag--off" title="Excluded; student ranks shift up automatically">Off</span>`
+            : nowOpt
+              ? `<span class="tag tag--muted" title="May run 0 to ${sc.max_classes} classes">Optional</span>`
+              : "";
+        }
       }
       updateCapacitySummary();
     });
@@ -1136,65 +1146,65 @@ function updateCapacitySummary() {
   const part = getActiveParticipants();
   const students = part.activeAll;
   let needed = 0;
-  let reducedCnt = 0;
   for (const st of students) {
-    const ki = studentRequiredElectives(st, k);
-    needed += ki;
-    if (ki < k) reducedCnt += 1;
+    needed += studentRequiredElectives(st, k);
   }
-  const fullCnt = students.length - reducedCnt;
   const minSeats = state.subjectsConfig.reduce((acc, sc) => acc + sc.min_classes * sc.max_class_size, 0);
   const maxSeats = state.subjectsConfig.reduce((acc, sc) => acc + sc.max_classes * sc.max_class_size, 0);
-  const combos = state.subjectsConfig.reduce((acc, sc) => acc * (sc.max_classes - sc.min_classes + 1), 1);
-  const seatRange = minSeats === maxSeats ? `${minSeats}` : `${minSeats} to ${maxSeats}`;
-  const detail =
-    reducedCnt > 0
-      ? `${fullCnt} x ${k} + ${reducedCnt} reduced-load`
-      : `${students.length} x ${k}`;
-  const repNotes = [];
-  if (part.f4List.length > 0) repNotes.push(`${part.f4List.length} F4 priority`);
-  if (part.excludedIds.length > 0) repNotes.push(`${part.excludedIds.length} F3 excluded`);
-  const repSuffix = repNotes.length ? ` [${repNotes.join(", ")}]` : "";
-  let msg = `Required in-school seats: ${needed} (${detail}${repSuffix}). Offered seats: ${seatRange}. Class-count combinations: ${combos}.`;
+  const minClasses = state.subjectsConfig.reduce((acc, sc) => acc + sc.min_classes, 0);
+  const maxClasses = state.subjectsConfig.reduce((acc, sc) => acc + sc.max_classes, 0);
+  const offCount = state.subjectsConfig.filter((sc) => sc.max_classes === 0).length;
+  const seatRange = minSeats === maxSeats ? `${minSeats}` : `${minSeats}–${maxSeats}`;
+  const classRange = minClasses === maxClasses ? `${minClasses}` : `${minClasses}–${maxClasses}`;
+
+  const tags = [
+    `<span class="tag">${students.length} students</span>`,
+    `<span class="tag">${needed} seats needed</span>`,
+    `<span class="tag">${seatRange} offered</span>`,
+    `<span class="tag">${classRange} classes</span>`,
+  ];
+  if (offCount > 0) tags.push(`<span class="tag tag--off">${offCount} off</span>`);
+  if (part.f4List.length > 0) tags.push(`<span class="tag tag--accent">+${part.f4List.length} F4</span>`);
+  if (part.excludedIds.length > 0) tags.push(`<span class="tag">-${part.excludedIds.length} excluded</span>`);
   if (maxSeats < needed) {
-    msg += " Warning: offered seats are below required seats.";
+    tags.push(`<span class="tag tag--error">Short ${needed - maxSeats} seats</span>`);
   }
-  $("capacityCheckMeta").textContent = msg;
+  $("capacityCheckMeta").innerHTML = tags.join("");
+}
+
+function setScoringTarget(val) {
+  const clean = val === "linear" || val === "flat_top3_linear" ? val : "both";
+  state.scoringTarget = clean;
+  const sel = $("scoringTargetSelect");
+  if (sel && sel.value !== clean) sel.value = clean;
+  const grp = $("scoringTargetToggle");
+  if (grp) {
+    grp.querySelectorAll("button[data-target-val]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.targetVal === clean));
+    });
+  }
+  updateModeDescription();
 }
 
 function updateScoringTargetLabels() {
   const k = state.blockNames.length;
   const sel = $("scoringTargetSelect");
-  if (!sel) return;
-  const flatOpt = sel.querySelector('option[value="flat_top3_linear"]');
-  if (flatOpt) {
-    flatOpt.textContent = `Flat Top-${k} + Linear Tail`;
+  if (sel) {
+    const flatOpt = sel.querySelector('option[value="flat_top3_linear"]');
+    if (flatOpt) flatOpt.textContent = `Top-${k} focus`;
+  }
+  const topBtn = $("btnTargetTopK");
+  if (topBtn) {
+    topBtn.textContent = `Top-${k} focus`;
+    topBtn.title = `Keep as many placements inside Top-${k} as possible`;
   }
   updateModeDescription();
 }
 
 function updateModeDescription() {
-  const k = state.blockNames.length;
-  const shiftNote = " Any subject set to 0 classes is automatically excluded and remaining student ranks shift up to 1..M.";
-  if (state.allocationMode === "strict_merit") {
-    $("modeDescription").textContent =
-      "Mode 2 enforces strict per-subject merit priority (zero justified envy) via block-feasible Deferred Acceptance, choosing the block layout with highest cohort satisfaction." +
-      shiftNote;
-    return;
-  }
-  if (state.scoringTarget === "linear") {
-    $("modeDescription").textContent =
-      `Linear across all ranks: points per seat = M + 1 - r (minimizes total rank sum with >Top-${k} tail tie-break and optional allocation-order tie-break).` +
-      shiftNote;
-  } else if (state.scoringTarget === "flat_top3_linear") {
-    $("modeDescription").textContent =
-      `Flat Top-${k} + Linear Tail: equal points across Top-${k}, then -1 per step (minimizes >Top-${k} tail penalty with linear rank-sum tie-break and optional allocation-order tie-break).` +
-      shiftNote;
-  } else {
-    $("modeDescription").textContent =
-      `Mode 1 compares both Linear across all ranks (minimize rank sum) and Flat Top-${k} + Linear Tail (minimize >Top-${k} penalty with rank-sum tie-break) side-by-side.` +
-      shiftNote;
-  }
+  const desc = $("modeDescription");
+  if (!desc) return;
+  desc.hidden = true;
 }
 
 function setAllocationMode(mode) {
@@ -1208,7 +1218,7 @@ function setSetupCollapsed(collapsed) {
   state.setupCollapsed = collapsed;
   $("setupContent").hidden = collapsed;
   $("btnToggleSetup").setAttribute("aria-expanded", String(!collapsed));
-  $("btnToggleSetup").textContent = collapsed ? "Edit configuration" : "Collapse setup";
+  $("btnToggleSetup").textContent = collapsed ? "Edit setup" : "Collapse";
 }
 
 // ---------------------------------------------------------------------------
@@ -1222,7 +1232,7 @@ async function handleRunOptimize() {
 
   const btn = $("btnRunOptimize");
   btn.disabled = true;
-  btn.innerHTML = `<span class="btn__spinner" aria-hidden="true"></span>Optimizing...`;
+  btn.innerHTML = `<span class="btn__spinner" aria-hidden="true"></span>Solving…`;
 
   const exhaustive = Boolean($("exhaustiveProofCheck") && $("exhaustiveProofCheck").checked);
 
@@ -1232,9 +1242,9 @@ async function handleRunOptimize() {
   $("loadingMessage").textContent =
     state.allocationMode === "cohort_satisfaction"
       ? exhaustive
-        ? "Running exhaustive global optimality proof across all candidate block layouts..."
-        : "Screening candidate block layouts and running exact MILP Branch-and-Bound optimization..."
-      : "Evaluating candidate block layouts under strict per-subject merit priority (Deferred Acceptance)...";
+        ? "Checking all candidate block layouts…"
+        : "Finding best block timetable…"
+      : "Solving strict merit allocation…";
 
   try {
     const part = getActiveParticipants();
@@ -1274,12 +1284,12 @@ async function handleRunOptimize() {
     renderResults();
     syncUrlState();
   } catch (err) {
-    $("emptyState").hidden = Boolean(state.results);
-    showAlert("Optimization could not complete", err.message);
+    $("emptyState").hidden = Boolean(state.results || state.cohort);
+    showAlert("Allocation failed", err.message);
   } finally {
     state.solving = false;
     btn.disabled = false;
-    btn.textContent = "Run optimization";
+    btn.textContent = "Run allocation";
     $("loadingState").hidden = true;
   }
 }
@@ -1308,6 +1318,31 @@ function renderResults() {
   setActiveTab(state.activeTab, false);
 }
 
+function formatScoringLabel(raw, k = 3) {
+  const txt = String(raw || "");
+  return txt
+    .replace(/Flat Top-(\d+)\s*\+\s*Linear Tail/gi, "Top-$1 focus")
+    .replace(/Linear across all ranks/gi, "Linear")
+    .replace(/Strict Merit Priority/gi, "Strict merit");
+}
+
+function formatOptimalityNote(sc) {
+  const raw = String(sc.optimality_note || "");
+  let head = `Best of ${sc.layouts_evaluated} layouts`;
+  if (sc.allocation_mode === "strict_merit") {
+    head = `Strict merit across ${sc.layouts_evaluated} layouts`;
+  } else if (/certified global optimum/i.test(raw)) {
+    head = `Verified optimal across all ${sc.layouts_evaluated} layouts`;
+  } else if (/global optimum/i.test(raw)) {
+    head = `Optimal layout (${sc.layouts_evaluated} checked)`;
+  }
+  const parts = [head, `${sc.solve_seconds}s`];
+  if ((sc.excluded_subjects || []).length) {
+    parts.push(`off: ${sc.excluded_subjects.join(", ")}`);
+  }
+  return parts.join(" — ");
+}
+
 function renderScenarioStrip() {
   const strip = $("scenarioStrip");
   const scenarios = state.results.scenarios;
@@ -1318,22 +1353,23 @@ function renderScenarioStrip() {
       const active = sc.slug === state.activeScenarioSlug;
       const pen = sc.penalty_gt_k ?? sc.penalty_gt3 ?? 0;
       const excl = (sc.excluded_subjects || []).length
-        ? ` · ${sc.excluded_subjects.join(",")} excl (1..${sc.m_offered})`
+        ? `, off: ${sc.excluded_subjects.join(", ")}`
         : "";
+      const cleanLabel = formatScoringLabel(sc.label, k);
       return `
         <div class="scenario-card" data-active="${active}">
           <button type="button" class="scenario-btn" data-slug="${escapeHtml(sc.slug)}" aria-pressed="${active}">
-            <span class="scenario-btn__title">${escapeHtml(sc.label)}</span>
+            <span class="scenario-btn__title">${escapeHtml(cleanLabel)}</span>
             <span class="scenario-btn__metrics">
               <span>Top-${k}: ${sc.topk_seats}/${sc.total_seats} (${sc.topk_seats_pct}%)</span>
-              <span>Sum: ${sc.total_rank_sum}</span>
+              <span>Sum ${sc.total_rank_sum}</span>
             </span>
             <span class="scenario-btn__sub">
-              Pen &gt;${k}: ${pen} · ${k + 1}th ${sc.rank_k1_seats} · ${k + 2}th+ ${sc.rank_k2_seats + sc.rank_k3_plus_seats} · Envy ${sc.justified_envy_count}${escapeHtml(excl)}
+              Pen ${pen}, ${k + 1}th ${sc.rank_k1_seats}, ${k + 2}th+ ${sc.rank_k2_seats + sc.rank_k3_plus_seats}, Envy ${sc.justified_envy_count}${escapeHtml(excl)}
             </span>
           </button>
           <div class="scenario-card__footer">
-            <button type="button" class="btn btn--sm" data-proceed-slug="${escapeHtml(sc.slug)}">Proceed to Stage 2 · Appeals</button>
+            <button type="button" class="btn btn--sm" data-proceed-slug="${escapeHtml(sc.slug)}">Use for appeals</button>
           </div>
         </div>
       `;
@@ -1380,12 +1416,12 @@ function renderComparisonTable(activeSc) {
           : "";
       const rowCls = sc.slug === activeSc.slug ? ' class="is-active-row"' : "";
       const exclNote = (sc.excluded_subjects || []).length
-        ? ` <span class="merit-note">(${escapeHtml(sc.excluded_subjects.join(","))} excl)</span>`
+        ? ` <span class="merit-note">(${escapeHtml(sc.excluded_subjects.join(", "))} off)</span>`
         : "";
       return `
         <tr${rowCls} data-comp-slug="${escapeHtml(sc.slug)}">
-          <td class="subj-name">${escapeHtml(sc.label)}${exclNote}</td>
-          <td>${escapeHtml(sc.scoring_target_label || sc.scoring_target || "")}</td>
+          <td class="subj-name">${escapeHtml(formatScoringLabel(sc.label, k))}${exclNote}</td>
+          <td>${escapeHtml(formatScoringLabel(sc.scoring_target_label || sc.scoring_target || "", k))}</td>
           <td class="num">${sc.n_classes}</td>
           <td class="num">${sc.topk_seats}/${sc.total_seats}</td>
           <td class="num">${topBreakdown}</td>
@@ -1407,21 +1443,21 @@ function renderActiveScenarioViews(sc) {
   const k = sc.n_blocks;
   const rc = sc.rank_counts || {};
   const pen = sc.penalty_gt_k ?? sc.penalty_gt3 ?? 0;
-  $("optimalityNote").textContent = `${sc.optimality_note} (solved in ${sc.solve_seconds}s across ${sc.layouts_evaluated} candidate layouts).`;
+  $("optimalityNote").textContent = formatOptimalityNote(sc);
 
   // 1. KPI stat row
-  const topBreakdown = Array.from({ length: Math.min(k, 3) }, (_, idx) => `${rankOrdinal(idx + 1)} ${rc[String(idx + 1)] || 0}`).join(" · ");
+  const topBreakdown = Array.from({ length: Math.min(k, 3) }, (_, idx) => `${rankOrdinal(idx + 1)} ${rc[String(idx + 1)] || 0}`).join(", ");
   const ptsVal =
     sc.scoring_points !== undefined && sc.scoring_points_max !== undefined
       ? `${sc.scoring_points}/${sc.scoring_points_max}`
       : `${sc.first_choice_seats}`;
-  const ptsDetail = sc.scoring_target_label || `${sc.topk_seats_pct}% granted`;
+  const ptsDetail = formatScoringLabel(sc.scoring_target_label || `${sc.topk_seats_pct}% granted`, k);
 
   $("kpiRow").innerHTML = `
     <div class="kpi-item">
-      <span class="kpi-item__label">Full top-${k} students</span>
+      <span class="kpi-item__label">Full top-${k}</span>
       <span class="kpi-item__value">${sc.full_topk_students}/${sc.n_students}</span>
-      <span class="kpi-item__detail">${sc.full_topk_pct}% of cohort</span>
+      <span class="kpi-item__detail">${sc.full_topk_pct}%</span>
     </div>
     <div class="kpi-item">
       <span class="kpi-item__label">Top-${k} seats</span>
@@ -1429,24 +1465,24 @@ function renderActiveScenarioViews(sc) {
       <span class="kpi-item__detail">${topBreakdown}</span>
     </div>
     <div class="kpi-item">
-      <span class="kpi-item__label">Total rank sum</span>
+      <span class="kpi-item__label">Rank sum</span>
       <span class="kpi-item__value">${sc.total_rank_sum}</span>
-      <span class="kpi-item__detail">Mean rank ${sc.mean_rank}</span>
+      <span class="kpi-item__detail">Mean ${sc.mean_rank}</span>
     </div>
     <div class="kpi-item">
-      <span class="kpi-item__label">Tail penalty (&gt;${k})</span>
+      <span class="kpi-item__label">Penalty (&gt;${k})</span>
       <span class="kpi-item__value">${pen}</span>
-      <span class="kpi-item__detail">${k + 1}th ${sc.rank_k1_seats} · ${k + 2}th ${sc.rank_k2_seats} · ${k + 3}th+ ${sc.rank_k3_plus_seats}</span>
+      <span class="kpi-item__detail">${k + 1}th ${sc.rank_k1_seats}, ${k + 2}th ${sc.rank_k2_seats}, ${k + 3}th+ ${sc.rank_k3_plus_seats}</span>
     </div>
     <div class="kpi-item">
-      <span class="kpi-item__label">Scoring points</span>
+      <span class="kpi-item__label">Points</span>
       <span class="kpi-item__value">${escapeHtml(ptsVal)}</span>
       <span class="kpi-item__detail">${escapeHtml(ptsDetail)}</span>
     </div>
     <div class="kpi-item">
       <span class="kpi-item__label">Justified envy</span>
       <span class="kpi-item__value">${sc.justified_envy_count}</span>
-      <span class="kpi-item__detail">${sc.merit_active ? "Audited per subject" : "No order file"}</span>
+      <span class="kpi-item__detail">${sc.merit_active ? "Per subject" : "No order file"}</span>
     </div>
   `;
 
@@ -1516,11 +1552,11 @@ function renderActiveScenarioViews(sc) {
   $("cutoffsBody").innerHTML = (sc.subject_cutoffs || [])
     .map((item) => {
       const statusTag = item.oversubscribed
-        ? `<span class="tag tag--accent">Oversubscribed / Full</span>`
+        ? `<span class="tag tag--accent">Full</span>`
         : `<span class="tag">Open</span>`;
       const cutoffStr = sc.merit_active
-        ? formatOrderValue(item.cutoff_rank, item.cutoff_raw, item.value_type) || "N/A"
-        : "Mock mode";
+        ? formatOrderValue(item.cutoff_rank, item.cutoff_raw, item.value_type) || "—"
+        : "—";
       return `
         <tr>
           <td class="subj-name">${escapeHtml(item.subject)}</td>
@@ -1638,7 +1674,7 @@ function renderStudentsTable(sc) {
   const shiftEl = $("studentsShiftNote");
   if (shiftEl) {
     if (sc.ranks_shifted && (sc.excluded_subjects || []).length) {
-      shiftEl.textContent = `Unoffered subject(s) excluded (${sc.excluded_subjects.join(", ")}): preference ranks shown below are automatically shifted up to 1..${sc.m_offered}.`;
+      shiftEl.textContent = `Excluded: ${sc.excluded_subjects.join(", ")} (remaining ranks shifted up).`;
       shiftEl.hidden = false;
     } else {
       shiftEl.hidden = true;
@@ -1875,27 +1911,19 @@ function setS2SetupCollapsed(collapsed) {
   state.stage2.setupCollapsed = collapsed;
   $("s2SetupContent").hidden = collapsed;
   $("btnS2ToggleSetup").setAttribute("aria-expanded", String(!collapsed));
-  $("btnS2ToggleSetup").textContent = collapsed ? "Edit appeals & rules" : "Collapse setup";
+  $("btnS2ToggleSetup").textContent = collapsed ? "Edit appeals" : "Collapse";
 }
 
 function setS2BlockSwapMode(mode) {
   state.stage2.blockSwapMode = mode === "strict_lock" ? "strict_lock" : "allow_block_swaps";
   $("btnS2SwapAllow").setAttribute("aria-pressed", String(state.stage2.blockSwapMode === "allow_block_swaps"));
   $("btnS2SwapStrict").setAttribute("aria-pressed", String(state.stage2.blockSwapMode === "strict_lock"));
-  $("s2SwapHint").textContent =
-    state.stage2.blockSwapMode === "allow_block_swaps"
-      ? "100% of non-appealing students keep their exact Round 1 subjects; silent period shifts across multi-class sections are minimized and used only when needed to grant additional appeals."
-      : "Non-appealing students are strictly locked to their exact Round 1 (block -> subject) slots (0 silent block shifts). Only granted appeals can change blocks/subjects via open seats or mutual swaps.";
 }
 
 function setS2AppealPriorityMode(mode) {
   state.stage2.appealPriorityMode = mode === "merit_priority" ? "merit_priority" : "max_appeals";
   $("btnS2PrioMax").setAttribute("aria-pressed", String(state.stage2.appealPriorityMode === "max_appeals"));
   $("btnS2PrioMerit").setAttribute("aria-pressed", String(state.stage2.appealPriorityMode === "merit_priority"));
-  $("s2PrioHint").textContent =
-    state.stage2.appealPriorityMode === "max_appeals"
-      ? "Maximizes total granted appeals (primary over backup), breaking ties by subject allocation order, preference improvement, and minimal block shifts."
-      : "Ranks contested seats by per-subject allocation order on the requested Add subject (falling back to preference improvement if no order is loaded), allowing non-competing swap chains with zero justified envy among appellants.";
 }
 
 async function proceedToStage2FromScenario(slug) {
@@ -1936,47 +1964,35 @@ function applyStage2Baseline(baseline, initialAppeals = null) {
   }
 
   const srcLabels = {
-    stage1_live: "Live from Stage 1",
-    file_upload: "Reloaded Round 1 file",
-    sample: "Bundled sample cohort",
+    stage1_live: "From Stage 1",
+    file_upload: "Uploaded file",
+    sample: "Sample cohort",
   };
   const srcTag = srcLabels[baseline.source] || baseline.source;
+  const cleanLabel = formatScoringLabel(baseline.scenario_label || baseline.filename, baseline.n_blocks);
 
   $("s2SetupSummaryLine").textContent =
-    `${baseline.scenario_label || baseline.filename}: ${baseline.total_students} students across ${baseline.block_names.join(", ")} (${baseline.subjects.length} offered subjects).`;
+    `${cleanLabel} — ${baseline.total_students} students (${baseline.block_names.join(", ")})`;
+  $("s2SetupSummaryLine").hidden = false;
 
   const metaTags = [
     `<span class="tag tag--accent">${escapeHtml(srcTag)}</span>`,
-    `<span class="tag">${escapeHtml(baseline.scenario_label || baseline.filename)}</span>`,
     `<span class="tag">${baseline.total_students} students</span>`,
-    `<span class="tag">Blocks: ${escapeHtml(baseline.block_names.join(", "))}</span>`,
-    `<span class="tag">${baseline.subjects.length} offered subjects</span>`,
+    `<span class="tag">${escapeHtml(baseline.block_names.join(", "))}</span>`,
+    `<span class="tag">${baseline.subjects.length} subjects</span>`,
   ];
   if (baseline.f4_repeaters_count > 0) {
-    metaTags.push(
-      `<span class="tag tag--accent">${baseline.f4_repeaters_count} F4 repeater${baseline.f4_repeaters_count === 1 ? "" : "s"} (top priority 1..${baseline.f4_repeaters_count})</span>`
-    );
+    metaTags.push(`<span class="tag tag--accent">${baseline.f4_repeaters_count} F4 priority</span>`);
   }
   if ((baseline.excluded_students || []).length > 0) {
-    metaTags.push(
-      `<span class="tag">${baseline.excluded_students.length} excluded (0 seats)</span>`
-    );
+    metaTags.push(`<span class="tag">${baseline.excluded_students.length} excluded</span>`);
   }
   if (baseline.has_external_electives) {
-    metaTags.push(
-      `<span class="tag">${baseline.reduced_load_students} reduced-load (external 3rd)</span>`
-    );
+    metaTags.push(`<span class="tag">${baseline.reduced_load_students} external 3rd</span>`);
   }
-  metaTags.push(
-    baseline.has_preference_ranks
-      ? `<span class="tag">Full 1..${baseline.subjects.length} ranks loaded</span>`
-      : `<span class="tag">Assigned ranks only (attach choices for full ranks)</span>`
-  );
-  metaTags.push(
-    baseline.merit_active
-      ? `<span class="tag tag--accent">Allocation order active</span>`
-      : `<span class="tag">No allocation order (preference tie-break)</span>`
-  );
+  if (baseline.merit_active) {
+    metaTags.push(`<span class="tag tag--accent">Merit order active</span>`);
+  }
   $("s2BaselineMeta").innerHTML = metaTags.join("");
 
   const warns = baseline.warnings || [];
@@ -2007,18 +2023,18 @@ function renderS2OrderMeta() {
   const el = $("s2OrderMeta");
   const clearBtn = $("btnS2ClearOrder");
   if (!b || !b.order || !b.order.active) {
-    el.innerHTML = `<span class="tag">No Stage 2 allocation order attached</span>`;
+    el.innerHTML = `<span class="tag">No order attached</span>`;
     clearBtn.disabled = true;
     return;
   }
   clearBtn.disabled = false;
   const ord = b.order;
   const fmtNames = {
-    master_marksheet: "Master Marksheet (Auto-formulas)",
-    matrix_rank: "Matrix (Ranks)",
-    matrix_mark: "Matrix (Marks)",
-    ordered_lists: "Ordered Lists",
-    f4_priority_only: "F4 Priority Order",
+    master_marksheet: "Master Marksheet",
+    matrix_rank: "Ranks",
+    matrix_mark: "Marks",
+    ordered_lists: "Ordered lists",
+    f4_priority_only: "F4 priority",
   };
   const fmtLabel = fmtNames[ord.detected_format] || ord.detected_format;
   el.innerHTML = `
@@ -2186,7 +2202,7 @@ function renderS2SelectedStudentDetails(preset = null) {
 function cancelS2Edit() {
   state.stage2.editingIdx = null;
   $("s2EditingBadge").hidden = true;
-  $("btnS2SaveAppeal").textContent = "Add appeal to queue";
+  $("btnS2SaveAppeal").textContent = "Add to queue";
   $("btnS2CancelEdit").hidden = true;
   $("s2BackupSelect").value = "";
   $("s2OverrideSelect").value = "auto";
@@ -2285,10 +2301,10 @@ function renderS2QueueTable() {
   if (!appeals.length) {
     tbody.innerHTML = `
       <tr>
-        <td colspan="7"><span class="merit-note">No appeals queued yet. Use the builder above, import a spreadsheet, or load sample Stage 2 appeals.</span></td>
+        <td colspan="7" class="muted-cell">No appeals queued.</td>
       </tr>
     `;
-    $("s2QueueMeta").textContent = "0 appeals queued.";
+    $("s2QueueMeta").textContent = "0 appeals queued";
     return;
   }
 
@@ -2350,9 +2366,9 @@ function renderS2QueueTable() {
           <td class="num">${meritCell}</td>
           <td>
             <select class="select s2-override-select" aria-label="Override for ${escapeHtml(ap.name)}" data-override-idx="${idx}">
-              <option value="auto" ${ap.override === "auto" ? "selected" : ""}>Auto (Optimize)</option>
-              <option value="force_approve" ${ap.override === "force_approve" ? "selected" : ""}>Force Approve</option>
-              <option value="force_reject" ${ap.override === "force_reject" ? "selected" : ""}>Force Reject</option>
+              <option value="auto" ${ap.override === "auto" ? "selected" : ""}>Auto</option>
+              <option value="force_approve" ${ap.override === "force_approve" ? "selected" : ""}>Force approve</option>
+              <option value="force_reject" ${ap.override === "force_reject" ? "selected" : ""}>Force reject</option>
             </select>
           </td>
           <td class="s2-reason-cell">${escapeHtml(ap.note || "")}</td>
@@ -2558,15 +2574,12 @@ async function handleS2RunOptimize() {
 
   const btn = $("btnS2RunOptimize");
   btn.disabled = true;
-  btn.innerHTML = `<span class="btn__spinner" aria-hidden="true"></span>Optimizing appeals...`;
+  btn.innerHTML = `<span class="btn__spinner" aria-hidden="true"></span>Solving…`;
 
   $("s2EmptyState").hidden = true;
   $("s2ResultsSection").hidden = true;
   $("s2LoadingState").hidden = false;
-  $("s2LoadingMessage").textContent =
-    state.stage2.appealPriorityMode === "merit_priority"
-      ? "Running lexicographic merit-priority MILP with zero justified envy audit..."
-      : "Finding globally optimal direct fills, multi-way swap chains, and minimal block shifts...";
+  $("s2LoadingMessage").textContent = "Solving appeals…";
 
   try {
     const res = await apiJson("/api/stage2/solve", {
@@ -2590,7 +2603,7 @@ async function handleS2RunOptimize() {
   } finally {
     state.stage2.solving = false;
     btn.disabled = false;
-    btn.textContent = "Run Stage 2 appeal optimization";
+    btn.textContent = "Run appeals";
     $("s2LoadingState").hidden = true;
   }
 }
@@ -2604,10 +2617,10 @@ function renderStage2Results() {
   $("s2EmptyState").hidden = true;
   $("s2ResultsSection").hidden = false;
 
-  const swapTxt = res.block_swap_mode === "allow_block_swaps" ? "Allow silent block swaps" : "Strict block lock";
-  const prioTxt = res.appeal_priority_mode === "merit_priority" ? "Subject merit priority" : "Max granted appeals";
+  const swapTxt = res.block_swap_mode === "allow_block_swaps" ? "Allow block swaps" : "Lock blocks";
+  const prioTxt = res.appeal_priority_mode === "merit_priority" ? "Merit order" : "Most appeals";
   $("s2SolveNote").textContent =
-    `${swapTxt} · ${prioTxt} · Solved exact MILP in ${res.solve_seconds}s (${sm.total_changed_students} total students updated).`;
+    `${swapTxt}, ${prioTxt} — ${res.solve_seconds}s (${sm.total_changed_students} student${sm.total_changed_students === 1 ? "" : "s"} updated)`;
 
   // 1. KPI Strip
   const topDelta = sm.topk_seats_delta;
@@ -2747,9 +2760,9 @@ function renderS2ChangesTable() {
 
   const appealCnt = allChg.filter((c) => c.change_type === "appeal_subject_change").length;
   const silentCnt = allChg.filter((c) => c.change_type === "silent_block_reslot").length;
-  $("btnS2ChgAll").textContent = `All changes (${allChg.length})`;
-  $("btnS2ChgAppeals").textContent = `Appeal subject changes (${appealCnt})`;
-  $("btnS2ChgSilent").textContent = `Silent block re-slots (${silentCnt})`;
+  $("btnS2ChgAll").textContent = `All (${allChg.length})`;
+  $("btnS2ChgAppeals").textContent = `Subject changes (${appealCnt})`;
+  $("btnS2ChgSilent").textContent = `Block moves (${silentCnt})`;
   $("s2ChangesCount").textContent = `Showing ${rows.length} of ${allChg.length} changed student${allChg.length === 1 ? "" : "s"}`;
 
   if (!rows.length) {
@@ -3000,9 +3013,15 @@ function setPortalTarget(target) {
     state.portal.localConfig &&
     state.portal.localConfig.firebaseConfig &&
     state.portal.localConfig.firebaseConfig.projectId;
-  $("portalTargetSummary").textContent = isFb
-    ? `Active target: Live Cloud Firestore (${pid || "no projectId configured yet"}).`
-    : "Active target: Local simulator (in-memory offline preview at /student).";
+  const sumEl = $("portalTargetSummary");
+  if (sumEl) {
+    sumEl.textContent = isFb ? (pid || "Not configured") : "Offline simulator";
+    sumEl.hidden = true;
+  }
+  const disc = $("portalConfigDisclosure");
+  if (disc && isFb && !pid) {
+    disc.open = true;
+  }
   updateHeaderStatus();
 }
 
@@ -3082,20 +3101,27 @@ function applyPortalConfigToForm(cfg) {
 
   const tags = [];
   if (fb.projectId) {
-    tags.push(`<span class="tag tag--accent">Project: ${escapeHtml(fb.projectId)}</span>`);
+    tags.push(`<span class="tag tag--accent">${escapeHtml(fb.projectId)}</span>`);
     const liveUrl = cfg.hostingUrl || `https://${fb.projectId}.web.app`;
     $("linkOpenLivePortal").href = liveUrl;
     $("linkOpenLivePortal").hidden = false;
   } else {
-    tags.push(`<span class="tag">No Firebase project saved</span>`);
+    tags.push(`<span class="tag">Not configured</span>`);
     $("linkOpenLivePortal").hidden = true;
   }
-  if (cfg.hasConfigFile) tags.push(`<span class="tag tag--success">.portal_config.json saved</span>`);
-  if (cfg.hasHostingConfigJs) tags.push(`<span class="tag tag--success">firebase-config.js ready</span>`);
+  if (cfg.hasHostingConfigJs) tags.push(`<span class="tag tag--success">Ready</span>`);
+  if (state.portal.teacherUser && state.portal.teacherUser.email) {
+    tags.push(`<span class="tag tag--success">${escapeHtml(state.portal.teacherUser.email)}</span>`);
+  }
   $("portalConfigMeta").innerHTML = tags.join("");
 
-  const domain = cfg.schoolDomain || "wahyan.edu.hk";
-  $("btnPortalTeacherSignIn").textContent = `Sign in with Google (@${domain})`;
+  const disc = $("portalConfigDisclosure");
+  if (disc) {
+    // Auto-collapse once Firebase is configured (and stay collapsed in simulator mode)
+    disc.open = !fb.projectId && state.portal.target === "firebase";
+  }
+
+  $("btnPortalTeacherSignIn").textContent = "Sign in with Google";
   setPortalTarget(state.portal.target);
 }
 
@@ -3131,8 +3157,8 @@ async function handlePortalSaveConfig() {
     state.portal.firebaseAuth = null; // Re-initialize SDK if project changed
     applyPortalConfigToForm(saved);
     showPortalFeedback(
-      "Local configuration saved",
-      `Saved to gitignored .portal_config.json${saved.hasHostingConfigJs ? " and firebase/public/firebase-config.js" : ""}. Ready for teacher Google Sign-In or deployment.`
+      "Config saved",
+      saved.hasHostingConfigJs ? "Saved local and hosting config." : "Saved local config."
     );
   } catch (err) {
     showAlert("Invalid Firebase config", err.message);
@@ -3166,12 +3192,20 @@ function renderPortalAuthMeta() {
   const u = state.portal.teacherUser;
   if (u) {
     $("portalAuthMeta").innerHTML =
-      `<span class="tag tag--success">Signed in: ${escapeHtml(u.email || u.displayName || "Teacher")}</span>` +
-      `<span class="tag">Fresh ID token ready</span>`;
+      `<span class="tag tag--success">${escapeHtml(u.email || u.displayName || "Signed in")}</span>`;
     $("btnPortalTeacherSignOut").hidden = false;
   } else {
-    $("portalAuthMeta").innerHTML = `<span class="tag">Not signed in to Firebase</span>`;
+    $("portalAuthMeta").innerHTML = `<span class="tag">Not signed in</span>`;
     $("btnPortalTeacherSignOut").hidden = true;
+  }
+  if (state.portal.localConfig) {
+    const fb = state.portal.localConfig.firebaseConfig || {};
+    const tags = [];
+    if (fb.projectId) tags.push(`<span class="tag tag--accent">${escapeHtml(fb.projectId)}</span>`);
+    else tags.push(`<span class="tag">Not configured</span>`);
+    if (state.portal.localConfig.hasHostingConfigJs) tags.push(`<span class="tag tag--success">Ready</span>`);
+    if (u && u.email) tags.push(`<span class="tag tag--success">${escapeHtml(u.email)}</span>`);
+    $("portalConfigMeta").innerHTML = tags.join("");
   }
 }
 
@@ -3259,24 +3293,25 @@ function renderPortalStatus(data) {
 
   $("portalKpiRow").innerHTML = `
     <div class="kpi-item">
-      <span class="kpi-label">Active stage</span>
-      <span class="kpi-value">${escapeHtml(stageNames[data.stage] || data.stage || "Closed")}</span>
+      <span class="kpi-item__label">Stage</span>
+      <span class="kpi-item__value kpi-item__value--text">${escapeHtml(stageNames[data.stage] || data.stage || "Closed")}</span>
     </div>
     <div class="kpi-item">
-      <span class="kpi-label">Portal roster</span>
-      <span class="kpi-value num">${data.total_roster}</span>
+      <span class="kpi-item__label">Roster</span>
+      <span class="kpi-item__value">${data.total_roster}</span>
     </div>
     <div class="kpi-item">
-      <span class="kpi-label">Stage 1 submitted</span>
-      <span class="kpi-value num">${data.submitted_count} (${data.submitted_pct}%)</span>
+      <span class="kpi-item__label">Submitted</span>
+      <span class="kpi-item__value">${data.submitted_count}</span>
+      <span class="kpi-item__detail">${data.submitted_pct}%</span>
     </div>
     <div class="kpi-item">
-      <span class="kpi-label">Pending</span>
-      <span class="kpi-value num">${data.pending_count}</span>
+      <span class="kpi-item__label">Pending</span>
+      <span class="kpi-item__value">${data.pending_count}</span>
     </div>
     <div class="kpi-item">
-      <span class="kpi-label">Stage 2 appeals</span>
-      <span class="kpi-value num">${data.appeals_count || 0}</span>
+      <span class="kpi-item__label">Appeals</span>
+      <span class="kpi-item__value">${data.appeals_count || 0}</span>
     </div>
   `;
 
@@ -3336,12 +3371,12 @@ function refreshPortalBridgeUI() {
   const sel = $("portalScenarioSelect");
   const scenarios = (state.results && state.results.scenarios) || [];
   if (scenarios.length === 0) {
-    sel.innerHTML = `<option value="">No solved Stage 1 scenario yet</option>`;
+    sel.innerHTML = `<option value="">Solve Stage 1 first</option>`;
     sel.disabled = true;
     $("btnPortalPublishRound1").disabled = true;
   } else {
     sel.innerHTML = scenarios
-      .map((s) => `<option value="${escapeHtml(s.slug)}">${escapeHtml(s.label)}</option>`)
+      .map((s) => `<option value="${escapeHtml(s.slug)}">${escapeHtml(formatScoringLabel(s.label, s.n_blocks))}</option>`)
       .join("");
     sel.disabled = false;
     sel.value = state.activeScenarioSlug || scenarios[0].slug;
@@ -3351,14 +3386,14 @@ function refreshPortalBridgeUI() {
   const hasBaseline = Boolean(state.stage2.baseline);
   $("btnPortalPullStage2").disabled = !hasBaseline;
   $("bridgeS2PullMeta").textContent = hasBaseline
-    ? `Baseline ready: ${state.stage2.baseline.total_students} students (${state.stage2.baseline.scenario_label || state.stage2.baseline.filename}).`
-    : "Carry a Stage 1 scenario or load Round 1 Excel in Stage 2 first.";
+    ? `${state.stage2.baseline.total_students} students ready`
+    : "Needs Round 1 baseline";
 
   const hasS2Res = Boolean(state.stage2.results);
   $("btnPortalPublishFinal").disabled = !hasS2Res;
   $("bridgeS2PubMeta").textContent = hasS2Res
-    ? `Final solution ready: ${state.stage2.results.summary.granted_appeals}/${state.stage2.results.summary.total_appeals} appeal(s) granted.`
-    : "Run Stage 2 appeal optimization before publishing final results.";
+    ? `${state.stage2.results.summary.granted_appeals}/${state.stage2.results.summary.total_appeals} appeals granted`
+    : "Needs solved appeals";
 }
 
 async function handlePortalRefreshStatus(silent = false) {
@@ -3384,8 +3419,8 @@ async function handlePortalPushConfigOnly() {
       admin_emails: admins,
     });
     showPortalFeedback(
-      "Portal configuration updated",
-      `Stage set to "${res.config.stage}" with ${(res.config.offeredSubjects || []).length} offered subject(s). Zero marks transmitted.`
+      "Stage updated",
+      `Set to ${res.config.stage} (${(res.config.offeredSubjects || []).length} subjects).`
     );
     await handlePortalRefreshStatus(true);
   } catch (err) {
@@ -3415,8 +3450,8 @@ async function handlePortalPushRosterAndConfig() {
       admin_emails: splitCsvList($("portalAdminsInput").value),
     });
     showPortalFeedback(
-      "Roster & config pushed",
-      `Pushed ${res.pushed_count} stripped student identity record(s) (skipped ${res.skipped_excluded} excluded). Only studentId, class, #, name, chiName, and email were sent.`
+      "Roster pushed",
+      `Sent ${res.pushed_count} students${res.skipped_excluded ? ` (${res.skipped_excluded} excluded skipped)` : ""}.`
     );
     await handlePortalRefreshStatus(true);
   } catch (err) {
@@ -3445,9 +3480,9 @@ async function handlePortalPullStage1() {
       : "";
     const ordNote = hadOrder ? " Re-attach your local Master Marksheet in Stage 1 if needed." : "";
     showPortalFeedback(
-      "Stage 1 submissions loaded into Optimizer",
-      `Pulled ${res.submitted_count}/${res.total_roster} verified student choice submission(s) (${res.missing_count} pending).${invNote}${ordNote}`,
-      `${dlLink} <button id="btnJumpToStage1AfterPull" type="button" class="btn btn--primary btn--sm">Go to Stage 1 Optimizer</button>`
+      "Choices loaded",
+      `Pulled ${res.submitted_count}/${res.total_roster} submissions (${res.missing_count} pending).${invNote}${ordNote}`,
+      `${dlLink} <button id="btnJumpToStage1AfterPull" type="button" class="btn btn--primary btn--sm">Open Stage 1</button>`
     );
     const jumpBtn = $("btnJumpToStage1AfterPull");
     if (jumpBtn) {
@@ -3475,8 +3510,8 @@ async function handlePortalPublishRound1() {
       flip_stage: flip,
     });
     showPortalFeedback(
-      "Round 1 results published",
-      `Published ${res.published_count} stripped individual timetable(s) from "${res.scenario_label}".${res.stage ? ` Portal stage flipped to "${res.stage}".` : ""} Zero marks, averages, or merit ranks were sent.`
+      "Round 1 published",
+      `Published ${res.published_count} timetables from ${formatScoringLabel(res.scenario_label)}.`
     );
     await handlePortalRefreshStatus(true);
   } catch (err) {
@@ -3501,9 +3536,9 @@ async function handlePortalPullStage2() {
     const val = res.validation || {};
     const errNote = val.error_count ? ` (${val.error_count} invalid row(s) skipped)` : "";
     showPortalFeedback(
-      "Stage 2 appeals loaded into Queue",
-      `Pulled ${state.stage2.appeals.length} validated appeal(s) from ${res.raw_count} remote doc(s)${errNote}. Every student appeal override was strictly forced to "auto".`,
-      `<button id="btnJumpToStage2AfterPull" type="button" class="btn btn--primary btn--sm">Go to Stage 2 Queue</button>`
+      "Appeals loaded",
+      `Pulled ${state.stage2.appeals.length} appeal(s)${errNote}.`,
+      `<button id="btnJumpToStage2AfterPull" type="button" class="btn btn--primary btn--sm">Open Appeals</button>`
     );
     const jumpBtn = $("btnJumpToStage2AfterPull");
     if (jumpBtn) {
@@ -3531,7 +3566,7 @@ async function handlePortalPublishFinal() {
     });
     showPortalFeedback(
       "Final results published",
-      `Published ${res.published_count} final individual timetable(s) (${res.appeals_notified} appeal outcome(s) sanitized — no classmate swap names or merit ranks included).${res.stage ? ` Portal stage flipped to "${res.stage}".` : ""}`
+      `Published ${res.published_count} timetables (${res.appeals_notified} appeal outcomes).`
     );
     await handlePortalRefreshStatus(true);
   } catch (err) {
@@ -3544,7 +3579,7 @@ async function handlePortalLoadAuditLogs() {
   try {
     const res = await portalApiPost("/api/portal/audit-logs", { limit: 50 });
     const logs = res.logs || [];
-    $("portalAuditMeta").textContent = `Showing ${logs.length} of ${res.total} immutable audit entry(ies).`;
+    $("portalAuditMeta").textContent = `${logs.length} of ${res.total} entries`;
     const body = $("portalAuditLogsBody");
     if (logs.length === 0) {
       body.innerHTML = `<tr><td colspan="4" class="muted-cell">No audit log entries recorded yet.</td></tr>`;
@@ -3586,14 +3621,14 @@ async function handleSimSeedDemo(kind) {
     if (kind === "stage1") {
       renderPortalStatus(res);
       showPortalFeedback(
-        "Simulated Stage 1 submissions ready",
-        `Seeded ${res.submitted_count}/${res.total_roster} sample submissions into the local simulator. You can open /student or click "Pull Stage 1 Submissions → Optimizer".`
+        "Demo choices seeded",
+        `${res.submitted_count}/${res.total_roster} submissions ready.`
       );
     } else {
       renderPortalStatus(res.status);
       showPortalFeedback(
-        "Simulated Stage 2 appeals ready",
-        `Seeded ${res.seeded_appeals} sample drop/add appeal(s) into the local simulator.`
+        "Demo appeals seeded",
+        `${res.seeded_appeals} appeal(s) ready.`
       );
     }
   } catch (err) {
@@ -3674,8 +3709,10 @@ function init() {
   $("btnModeCohort").addEventListener("click", () => setAllocationMode("cohort_satisfaction"));
   $("btnModeMerit").addEventListener("click", () => setAllocationMode("strict_merit"));
   $("scoringTargetSelect").addEventListener("change", (e) => {
-    state.scoringTarget = e.target.value;
-    updateModeDescription();
+    setScoringTarget(e.target.value);
+  });
+  document.querySelectorAll("#scoringTargetToggle button[data-target-val]").forEach((btn) => {
+    btn.addEventListener("click", () => setScoringTarget(btn.dataset.targetVal));
   });
   $("btnRunOptimize").addEventListener("click", handleRunOptimize);
 
@@ -3841,7 +3878,7 @@ function init() {
     try {
       const res = await apiJson("/api/student-portal/reset-sample", { method: "POST", body: "{}" });
       renderPortalStatus(res.status);
-      showPortalFeedback("Simulator reset", "Cleared submissions, appeals, and results; re-seeded clean sample roster.");
+      showPortalFeedback("Simulator reset", "Clean sample roster restored.");
     } catch (err) {
       showAlert("Reset failed", err.message);
     }

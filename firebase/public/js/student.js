@@ -9,19 +9,19 @@ const ADD_EXTERNAL_3RD = "__EXTERNAL_3RD__";
 const FIREBASE_SDK_VERSION = "10.14.1";
 
 const STAGE_TITLES = {
-  closed: "Portal Closed",
-  stage1_open: "Stage 1 · Subject Preference Collection",
-  round1_published: "Round 1 Results Published",
-  stage2_open: "Stage 2 · Drop / Add Appeals Open",
-  final_published: "Final Elective Results Published",
+  closed: "Portal closed",
+  stage1_open: "Subject choices",
+  round1_published: "Round 1 timetable",
+  stage2_open: "Stage 2 appeal",
+  final_published: "Final timetable",
 };
 
 const STAGE_PILLS = {
   closed: { label: "Closed", cls: "pill" },
-  stage1_open: { label: "Stage 1 Open", cls: "pill pill--accent" },
-  round1_published: { label: "Round 1 Published", cls: "pill pill--success" },
-  stage2_open: { label: "Stage 2 Appeals Open", cls: "pill pill--warn" },
-  final_published: { label: "Final Results Published", cls: "pill pill--success" },
+  stage1_open: { label: "Open", cls: "pill pill--accent" },
+  round1_published: { label: "Round 1", cls: "pill pill--success" },
+  stage2_open: { label: "Appeals open", cls: "pill pill--warn" },
+  final_published: { label: "Final", cls: "pill pill--success" },
 };
 
 const state = {
@@ -83,7 +83,26 @@ function formatDateTime(val) {
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
-    second: "2-digit",
+  });
+}
+
+function formatTimeShort(val) {
+  const d = toDateObj(val);
+  if (!d) return "";
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+  }
+  return d.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
   });
 }
 
@@ -255,6 +274,10 @@ async function initLocalSimulator() {
   state.config = picker.config || null;
   populateSimPickers();
 
+  if (state.config && state.config.schoolYear) {
+    $("schoolYearSubtitle").textContent = state.config.schoolYear;
+    $("schoolYearSubtitle").hidden = false;
+  }
   if (state.config && state.config.stage) {
     $("simStageSelect").value = state.config.stage;
   }
@@ -273,7 +296,7 @@ function populateSimPickers() {
   const opts = state.simRoster
     .map(
       (s) =>
-        `<option value="${escapeHtml(s.studentId)}">${escapeHtml(s.class)} #${escapeHtml(s.num)} · ${escapeHtml(s.name)} (${escapeHtml(s.studentId)})</option>`
+        `<option value="${escapeHtml(s.studentId)}">${escapeHtml(s.class)} #${escapeHtml(s.num)} ${escapeHtml(s.name)}</option>`
     )
     .join("");
   $("simStudentSelect").innerHTML = opts;
@@ -283,7 +306,7 @@ function populateSimPickers() {
 async function loadLocalStudent(studentId) {
   clearAlert();
   setOnlyView("loadingView");
-  $("loadingViewText").textContent = "Loading simulated student record…";
+  $("loadingViewText").textContent = "Loading…";
   try {
     const data = await apiJson(`/api/student-portal/me?student_id=${encodeURIComponent(studentId)}`);
     state.simStudentId = data.student.studentId;
@@ -316,22 +339,23 @@ async function loadLocalStudent(studentId) {
 async function loadFirebaseStudent(user, explicitStudentId = null) {
   clearAlert();
   setOnlyView("loadingView");
-  $("loadingViewText").textContent = "Verifying school account and loading your record…";
+  $("loadingViewText").textContent = "Signing in…";
 
   const email = String(user.email || "").trim().toLowerCase();
   if (!user.emailVerified) {
-    showAlert("Unverified email", "Your Google account email is not verified. Please sign in with your verified school account.");
+    showAlert("Unverified email", "Sign in with your verified school Google account.");
     setOnlyView("signInView");
     return;
   }
   if (!email.endsWith(`@${state.schoolDomain}`)) {
     showAlert(
-      "Wrong account domain",
-      `Signed in as ${email}. Please sign out and use your @${state.schoolDomain} school Google account.`
+      "Wrong account",
+      `Use your @${state.schoolDomain} Google account (signed in as ${email}).`
     );
     $("identityBar").hidden = false;
-    $("identitySummary").textContent = user.displayName || "Unrecognized account";
+    $("identitySummary").textContent = user.displayName || "Wrong account";
     $("identityEmail").textContent = email;
+    $("identityEmail").hidden = false;
     setOnlyView("signInView");
     return;
   }
@@ -342,7 +366,7 @@ async function loadFirebaseStudent(user, explicitStudentId = null) {
   try {
     const pubSnap = await getDoc(doc(db, "config", "public"));
     if (!pubSnap.exists()) {
-      showAlert("Portal not configured yet", "Your teacher has not pushed the portal configuration yet. Please try again later.");
+      showAlert("Portal not ready", "Check back later.");
       setOnlyView("signInView");
       return;
     }
@@ -351,8 +375,9 @@ async function loadFirebaseStudent(user, explicitStudentId = null) {
     const candidateId = explicitStudentId || inferStudentIdFromEmail(email);
     if (!candidateId) {
       $("identityBar").hidden = false;
-      $("identitySummary").textContent = user.displayName || "Verified account";
+      $("identitySummary").textContent = user.displayName || "Signed in";
       $("identityEmail").textContent = email;
+      $("identityEmail").hidden = false;
       $("idLookupEmail").textContent = email;
       setOnlyView("idLookupView");
       return;
@@ -364,13 +389,14 @@ async function loadFirebaseStudent(user, explicitStudentId = null) {
     } catch (permErr) {
       if (explicitStudentId) {
         showAlert(
-          "Student ID could not be verified",
-          "That Student ID does not match your signed-in school email, or is not on the roster."
+          "ID didn’t match",
+          "That Student ID doesn’t match your school email."
         );
       }
       $("identityBar").hidden = false;
-      $("identitySummary").textContent = user.displayName || "Verified account";
+      $("identitySummary").textContent = user.displayName || "Signed in";
       $("identityEmail").textContent = email;
+      $("identityEmail").hidden = false;
       $("idLookupEmail").textContent = email;
       setOnlyView("idLookupView");
       return;
@@ -378,11 +404,12 @@ async function loadFirebaseStudent(user, explicitStudentId = null) {
 
     if (!stuSnap.exists()) {
       $("identityBar").hidden = false;
-      $("identitySummary").textContent = user.displayName || "Verified account";
+      $("identitySummary").textContent = user.displayName || "Signed in";
       $("identityEmail").textContent = email;
+      $("identityEmail").hidden = false;
       $("idLookupEmail").textContent = email;
       if (explicitStudentId) {
-        showAlert("Not found on roster", `Student ID "${candidateId}" was not found on this year's elective roster.`);
+        showAlert("Not found", `Student ID "${candidateId}" is not on the roster.`);
       }
       setOnlyView("idLookupView");
       return;
@@ -428,17 +455,17 @@ function updateDeadlineCountdown(deadlineVal) {
     return;
   }
   box.hidden = false;
-  $("deadlineDateText").textContent = d.toLocaleString(undefined, {
-    year: "numeric",
+  $("deadlineDateText").textContent = `Due ${d.toLocaleString(undefined, {
     month: "short",
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
-  });
+    hour12: false,
+  })}`;
   const diffMs = d.getTime() - Date.now();
   if (diffMs <= 0) {
     box.classList.add("deadline-box--expired");
-    $("deadlineCountdown").textContent = "Deadline passed — read-only";
+    $("deadlineCountdown").textContent = "Closed";
     return;
   }
   box.classList.remove("deadline-box--expired");
@@ -452,7 +479,7 @@ function updateDeadlineCountdown(deadlineVal) {
   if (hrs > 0 || days > 0) parts.push(`${hrs}h`);
   parts.push(`${mins}m`);
   if (days === 0) parts.push(`${secs}s`);
-  $("deadlineCountdown").textContent = `${parts.join(" ")} remaining`;
+  $("deadlineCountdown").textContent = `${parts.join(" ")} left`;
 }
 
 function startCountdown(deadlineVal) {
@@ -474,18 +501,33 @@ function renderWorkspace() {
   const stage = cfg.stage || "closed";
 
   // Header identity bar
-  $("schoolYearSubtitle").textContent = cfg.schoolYear ? `School Year ${cfg.schoolYear}` : "Elective Portal";
-  const chiPart = stu.chiName ? ` (${stu.chiName})` : "";
-  $("identitySummary").textContent = `${stu.class || ""} #${stu.num || ""} · ${stu.name || ""}${chiPart}`.trim();
+  if (cfg.schoolYear) {
+    $("schoolYearSubtitle").textContent = cfg.schoolYear;
+    $("schoolYearSubtitle").hidden = false;
+  } else {
+    $("schoolYearSubtitle").hidden = true;
+  }
+  const summaryEl = $("identitySummary");
+  summaryEl.textContent = `${stu.class || ""} #${stu.num || ""} · ${stu.name || ""}`.trim();
+  summaryEl.title = [stu.chiName || "", stu.email || ""].filter(Boolean).join(" — ");
   $("identityEmail").textContent = stu.email || "";
+  $("identityEmail").hidden = true;
   $("identityBar").hidden = false;
 
-  // Stage banner
-  const pillMeta = STAGE_PILLS[stage] || STAGE_PILLS.closed;
+  // Stage bar
+  let pillMeta = STAGE_PILLS[stage] || STAGE_PILLS.closed;
+  if (stage === "stage1_open" && isDeadlinePassed(cfg.stage1Deadline)) {
+    pillMeta = state.submission
+      ? { label: "Submitted", cls: "pill pill--success" }
+      : { label: "Locked", cls: "pill" };
+  } else if (stage === "stage2_open" && isDeadlinePassed(cfg.stage2Deadline)) {
+    pillMeta = { label: "Locked", cls: "pill" };
+  }
   const pillEl = $("stageStatusPill");
   pillEl.textContent = pillMeta.label;
   pillEl.className = pillMeta.cls;
-  $("stageYearTag").textContent = cfg.schoolYear ? `Cohort ${cfg.schoolYear}` : "";
+  $("stageYearTag").textContent = cfg.schoolYear || "";
+  $("stageYearTag").hidden = true;
   $("stageBannerTitle").textContent = STAGE_TITLES[stage] || STAGE_TITLES.closed;
 
   const ann = String(cfg.announcement || "").trim();
@@ -568,30 +610,31 @@ export function describePrimaryHighlight(external3rd, config = null, offeredCoun
       : `${rankOrdinal(primaryCount + 1)} and below`;
 
   const pillLabel = hasExternal3rd
-    ? `Top ${primaryCount} in-school + ${ext3}`
-    : `Top ${primaryCount} in-school`;
+    ? `Top ${primaryCount} choices (External 3rd)`
+    : `Top ${primaryCount} choices`;
 
   const tierLabel = `Top ${primaryCount}`;
-  const ext3Suffix = hasExternal3rd
-    ? ` (+ External 3rd: ${ext3}, 1 free study block)`
-    : "";
-  const ext4Suffix = ext4 ? ` (+ External 4th: ${ext4})` : "";
+  const ext4Suffix = ext4 ? `, External 4th: ${ext4}` : "";
 
   const rankerCaption = hasExternal3rd
-    ? `Top ${primaryCount} in-school electives highlighted${ext3Suffix}.${hasReserve ? ` Ranks ${reserveRange} are reserve / backup choices.` : ""}`
-    : `Top ${primaryCount} in-school electives highlighted${ext4Suffix}.${hasReserve ? ` Ranks ${reserveRange} are reserve / backup choices.` : ""}`;
+    ? `${ext3} outside school (1 free block)`
+    : ext4
+      ? `External 4th: ${ext4}`
+      : hasReserve
+        ? `${reserveRange} are backups`
+        : "";
 
-  const dividerLabel = `Reserve / backup choices (${reserveRange})`;
+  const dividerLabel = `Backup choices (${reserveRange})`;
   const dividerExtLabel = hasExternal3rd
-    ? `External 3rd: ${ext3} (1 free study block)`
+    ? `External 3rd: ${ext3}`
     : "";
 
   const receiptLoadLabel = hasExternal3rd
-    ? `Top ${primaryCount} in-school electives (+ External 3rd: ${ext3})${ext4Suffix}`
-    : `Top ${primaryCount} in-school electives${ext4Suffix}`;
+    ? `Top ${primaryCount} + ${ext3} (External 3rd)${ext4Suffix}`
+    : `Top ${primaryCount}${ext4 ? ` + ${ext4} (External 4th)` : ""}`;
 
-  const slipPrimaryNote = `Top-${primaryCount} in-school choice`;
-  const slipReserveNote = "Reserve / backup";
+  const slipPrimaryNote = `Top ${primaryCount}`;
+  const slipReserveNote = "Backup";
 
   return {
     baseBlocks,
@@ -684,16 +727,18 @@ function validateRankOrder() {
   };
 }
 
+let dragSourceIdx = null;
+
 function renderStage1Ranker() {
   const cfg = state.config || {};
   const offered = cfg.offeredSubjects || [];
   const m = offered.length;
   const expired = isDeadlinePassed(cfg.stage1Deadline);
 
-  $("maxRankLabel").textContent = m > 0 ? rankOrdinal(m) : "last";
+  $("stage1Panel").classList.toggle("panel--locked", expired);
   initOrderedSubjectsFromState();
 
-  // Populate optional selectors
+  // Populate optional selectors (preserving exact payload values)
   const askMath = cfg.askMathModule !== false;
   $("mathModuleField").hidden = !askMath;
   $("mathModuleSelect").value = (state.submission && state.submission.mathModule) || "";
@@ -701,12 +746,16 @@ function renderStage1Ranker() {
 
   const baseBlocks = getBaseInSchoolBlocks(cfg);
   const reducedBlocks = Math.max(1, baseBlocks - 1);
+  const ext3Helper = $("ext3Select").parentElement.querySelector(".field__helper");
+  if (ext3Helper) {
+    ext3Helper.textContent = `${reducedBlocks} in-school + 1 free block`;
+  }
   const ext3Opts = Array.isArray(cfg.external3rdOptions) ? [...cfg.external3rdOptions] : ["Music", "ERS", "PE"];
   const savedExt3 = normalizeExternalChoice(state.submission && state.submission.external3rd);
   if (savedExt3 && !ext3Opts.includes(savedExt3)) ext3Opts.push(savedExt3);
   $("ext3Select").innerHTML =
-    `<option value="">None (take ${baseBlocks} in-school electives)</option>` +
-    ext3Opts.map((o) => `<option value="${escapeHtml(o)}">${escapeHtml(o)} (as 3rd elective: ${reducedBlocks} in-school + 1 free block)</option>`).join("");
+    `<option value="">None</option>` +
+    ext3Opts.map((o) => `<option value="${escapeHtml(o)}">${escapeHtml(o)}</option>`).join("");
   $("ext3Select").value = savedExt3;
   $("ext3Select").disabled = expired;
 
@@ -715,28 +764,30 @@ function renderStage1Ranker() {
   if (savedExt4 && !ext4Opts.includes(savedExt4)) ext4Opts.push(savedExt4);
   $("ext4Select").innerHTML =
     `<option value="">None</option>` +
-    ext4Opts.map((o) => `<option value="${escapeHtml(o)}">${escapeHtml(o)} (as extra 4th elective, keeps ${baseBlocks} in-school)</option>`).join("");
+    ext4Opts.map((o) => `<option value="${escapeHtml(o)}">${escapeHtml(o)}</option>`).join("");
   $("ext4Select").value = savedExt4;
   $("ext4Select").disabled = expired;
 
-  // Receipt banner (reflects saved submission load: Top 2 + Ext3 vs Top 3)
+  // Compact saved receipt strip
   if (state.submission) {
     const ts = state.submission.updatedAt || state.submission.submittedAt;
-    const origTs = state.submission.submittedAt;
-    const updatedPart = origTs && ts !== origTs ? ` (first submitted ${formatDateTime(origTs)})` : "";
     const recInfo = describePrimaryHighlight(savedExt3, cfg, m, savedExt4);
     const savedOrdered = getOrderedSubjectsForSubmission(state.submission, offered);
     const savedTopList = savedOrdered.slice(0, recInfo.primaryCount).map((x) => x.subj).join(", ");
-    const topSummary = savedTopList ? `${recInfo.receiptLoadLabel}: ${savedTopList}. ` : `${recInfo.receiptLoadLabel}. `;
-    $("s1ReceiptMeta").textContent = `${topSummary}Timestamp: ${formatDateTime(ts)}${updatedPart}. Reference ID: ${state.student.studentId}.`;
+    const timeStr = formatTimeShort(ts);
+    const extPart = savedExt3 ? ` + ${savedExt3}` : "";
+    const metaEl = $("s1ReceiptMeta");
+    metaEl.textContent = [timeStr, savedTopList ? `${savedTopList}${extPart}` : ""].filter(Boolean).join(" — ");
+    metaEl.title = `Saved ${formatDateTime(ts)} (ID: ${state.student.studentId})`;
     $("s1ReceiptBanner").hidden = false;
-    $("btnSubmitStage1").textContent = "Update choices";
   } else {
     $("s1ReceiptBanner").hidden = true;
-    $("btnSubmitStage1").textContent = "Submit choices";
   }
 
+  $("btnSubmitStage1").textContent = "Save choices";
   $("btnResetDefaultOrder").disabled = expired;
+  $("btnResetDefaultOrder").hidden = expired;
+  $("btnSubmitStage1").hidden = expired;
   renderRankRows();
 }
 
@@ -754,11 +805,24 @@ function renderRankRows() {
     tierBanner.classList.toggle("rank-tier-banner--reduced", info.hasExternal3rd);
     $("rankTierPill").textContent = info.pillLabel;
     $("rankTierCaption").textContent = info.rankerCaption;
+    $("rankTierCaption").hidden = !info.rankerCaption;
   }
 
   const rankOptions = Array.from({ length: m }, (_, i) => i + 1)
     .map((r) => `<option value="${r}">${rankOrdinal(r)}</option>`)
     .join("");
+
+  const gripSvg = `
+    <span class="rank-row__grip" aria-hidden="true">
+      <svg width="12" height="16" viewBox="0 0 12 16" fill="currentColor" aria-hidden="true">
+        <circle cx="3.5" cy="3.5" r="1.2"></circle>
+        <circle cx="8.5" cy="3.5" r="1.2"></circle>
+        <circle cx="3.5" cy="8" r="1.2"></circle>
+        <circle cx="8.5" cy="8" r="1.2"></circle>
+        <circle cx="3.5" cy="12.5" r="1.2"></circle>
+        <circle cx="8.5" cy="12.5" r="1.2"></circle>
+      </svg>
+    </span>`;
 
   const rowsHtml = [];
   state.orderedSubjects.forEach((subj, idx) => {
@@ -766,28 +830,36 @@ function renderRankRows() {
     const rowState = classifyRankRow(rankNum, info.primaryCount);
     const tierBadge = rowState.isPrimary
       ? `<span class="rank-row__tier">${escapeHtml(info.tierLabel)}</span>`
-      : `<span class="rank-row__tier rank-row__tier--reserve">Reserve</span>`;
-    rowsHtml.push(`
-      <li class="rank-row ${rowState.isPrimary ? "rank-row--primary" : "rank-row--reserve"}" data-index="${idx}" data-rank="${rankNum}" data-tier="${rowState.tier}">
-        <select class="select rank-row__select" data-rank-idx="${idx}" aria-label="Rank for ${escapeHtml(subj)}" ${expired ? "disabled" : ""}>
-          ${rankOptions}
-        </select>
-        <div class="rank-row__subject">
-          <span>${escapeHtml(subj)}</span>
-          ${tierBadge}
-        </div>
+      : "";
+    const arrowsHtml = expired
+      ? ""
+      : `
         <div class="rank-row__arrows">
-          <button type="button" class="btn btn--icon" data-move-up="${idx}" aria-label="Move ${escapeHtml(subj)} up" ${idx === 0 || expired ? "disabled" : ""}>
+          <button type="button" class="btn btn--icon" data-move-up="${idx}" aria-label="Move ${escapeHtml(subj)} up" ${idx === 0 ? "disabled" : ""}>
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M4 10l4-4 4 4"></path>
             </svg>
           </button>
-          <button type="button" class="btn btn--icon" data-move-down="${idx}" aria-label="Move ${escapeHtml(subj)} down" ${idx === m - 1 || expired ? "disabled" : ""}>
+          <button type="button" class="btn btn--icon" data-move-down="${idx}" aria-label="Move ${escapeHtml(subj)} down" ${idx === m - 1 ? "disabled" : ""}>
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M4 6l4 4 4-4"></path>
             </svg>
           </button>
+        </div>`;
+
+    rowsHtml.push(`
+      <li class="rank-row ${rowState.isPrimary ? "rank-row--primary" : "rank-row--reserve"}" data-index="${idx}" data-rank="${rankNum}" data-tier="${rowState.tier}" ${expired ? "" : 'draggable="true"'}>
+        <div class="rank-row__lead">
+          ${expired ? "" : gripSvg}
+          <select class="select rank-row__select" data-rank-idx="${idx}" aria-label="Rank for ${escapeHtml(subj)}" ${expired ? "disabled" : ""}>
+            ${rankOptions}
+          </select>
         </div>
+        <div class="rank-row__subject">
+          <span>${escapeHtml(subj)}</span>
+          ${tierBadge}
+        </div>
+        ${arrowsHtml}
       </li>
     `);
     if (rankNum === info.primaryCount && info.hasReserve) {
@@ -807,7 +879,6 @@ function renderRankRows() {
     sel.addEventListener("change", () => {
       const targetIdx = Math.max(0, Math.min(m - 1, Number(sel.value) - 1));
       if (targetIdx === idx) return;
-      // Direct swap automatically resolves duplicates with zero invalid states
       const copy = [...state.orderedSubjects];
       const temp = copy[idx];
       copy[idx] = copy[targetIdx];
@@ -839,17 +910,68 @@ function renderRankRows() {
     });
   });
 
+  if (!expired) {
+    listEl.querySelectorAll("li.rank-row[draggable='true']").forEach((row) => {
+      row.addEventListener("dragstart", (e) => {
+        if (e.target && e.target.closest("select, button")) {
+          e.preventDefault();
+          return;
+        }
+        dragSourceIdx = Number(row.dataset.index);
+        row.classList.add("rank-row--dragging");
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", String(dragSourceIdx));
+        }
+      });
+      row.addEventListener("dragover", (e) => {
+        if (dragSourceIdx === null) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        row.classList.add("rank-row--dragover");
+      });
+      row.addEventListener("dragleave", () => {
+        row.classList.remove("rank-row--dragover");
+      });
+      row.addEventListener("drop", (e) => {
+        e.preventDefault();
+        row.classList.remove("rank-row--dragover");
+        const targetIdx = Number(row.dataset.index);
+        if (dragSourceIdx === null || Number.isNaN(targetIdx) || dragSourceIdx === targetIdx) {
+          dragSourceIdx = null;
+          return;
+        }
+        const copy = [...state.orderedSubjects];
+        const [moved] = copy.splice(dragSourceIdx, 1);
+        copy.splice(targetIdx, 0, moved);
+        dragSourceIdx = null;
+        state.orderedSubjects = copy;
+        renderRankRows();
+      });
+      row.addEventListener("dragend", () => {
+        dragSourceIdx = null;
+        row.classList.remove("rank-row--dragging");
+        listEl.querySelectorAll(".rank-row--dragover").forEach((el) => el.classList.remove("rank-row--dragover"));
+      });
+    });
+  }
+
   const check = validateRankOrder();
   const badge = $("rankValidityBadge");
-  badge.textContent = check.message;
-  badge.className = check.valid ? "pill pill--success" : "pill pill--error";
+  badge.hidden = check.valid;
+  if (!check.valid) {
+    badge.textContent = check.message;
+  }
   $("btnSubmitStage1").disabled = !check.valid || expired || state.busy;
+
+  const helperEl = $("s1SubmitHelper");
   if (expired) {
-    $("s1SubmitHelper").textContent = "The Stage 1 submission deadline has passed. Choices are now read-only.";
-  } else if (info.hasExternal3rd) {
-    $("s1SubmitHelper").textContent = `Submitting ${info.primaryCount} primary in-school electives + External 3rd (${info.ext3}). Ranks ${rankOrdinal(info.primaryCount + 1)}+ serve as backups if a primary class is full.`;
+    helperEl.textContent = "Deadline passed — read-only.";
+  } else if (state.submission) {
+    const ts = state.submission.updatedAt || state.submission.submittedAt;
+    helperEl.textContent = ts ? `Saved ${formatTimeShort(ts)}` : "Saved";
   } else {
-    $("s1SubmitHelper").textContent = `Submitting ${info.primaryCount} primary in-school electives${info.ext4 ? ` + External 4th (${info.ext4})` : ""}. You may update your ranking any time before the deadline.`;
+    helperEl.textContent = "";
   }
 }
 
@@ -929,11 +1051,7 @@ async function handleSubmitStage1() {
     }
 
     renderStage1Ranker();
-    showAlert(
-      isUpdate ? "Choices updated" : "Choices submitted",
-      "Your elective ranking has been saved and logged. Print the choice slip if a parent signature is required.",
-      true
-    );
+    $("s1ReceiptBanner").scrollIntoView({ behavior: "smooth", block: "nearest" });
   } catch (err) {
     showAlert("Could not save choices", err.message || String(err));
     btn.textContent = prevText;
@@ -960,7 +1078,7 @@ function renderSlotTiles(containerEl, assignments, compareMap = null) {
         const prevSubj = compareMap.get(blk);
         if (prevSubj !== subj) {
           isChanged = true;
-          changedNote = `Previously: ${prevSubj}`;
+          changedNote = `Was ${prevSubj}`;
         }
       }
       const cls = [
@@ -973,8 +1091,8 @@ function renderSlotTiles(containerEl, assignments, compareMap = null) {
       return `
         <div class="${cls}">
           <div class="slot-tile__block">
-            <span>Block ${escapeHtml(blk)}</span>
-            ${isExt ? `<span class="pill">Free / External</span>` : ""}
+            <span>${escapeHtml(blk)}</span>
+            ${isExt ? `<span class="pill">External</span>` : ""}
             ${isChanged ? `<span class="pill pill--accent">Updated</span>` : ""}
           </div>
           <div class="slot-tile__subject">${escapeHtml(subj)}</div>
@@ -989,12 +1107,8 @@ function renderResultsPanel(stage) {
   const res = state.result;
   const isFinal = stage === "final_published";
 
-  $("resultsHeading").textContent = isFinal
-    ? "Your final elective allocation"
-    : "Your Round 1 elective allocation";
-  $("resultsSubline").textContent = isFinal
-    ? "Confirmed final timetable after Stage 2 appeal resolution. Only your own record is shown."
-    : "Individual Round 1 timetable blocks. No classmate information or merit ranks are stored online.";
+  $("resultsHeading").textContent = isFinal ? "Final timetable" : "Round 1 timetable";
+  $("resultsHeading").classList.toggle("visually-hidden", stage !== "stage2_open");
 
   if (!res || (!Array.isArray(res.round1Assignments) && !Array.isArray(res.finalAssignments))) {
     $("resultMissingNote").hidden = false;
@@ -1008,7 +1122,8 @@ function renderResultsPanel(stage) {
 
   $("resultMissingNote").hidden = true;
   $("btnPrintResultSlip").hidden = false;
-  $("resultPublishedAt").textContent = res.publishedAt ? `Published ${formatDateTime(res.publishedAt)}` : "";
+  $("resultPublishedAt").textContent = res.publishedAt ? `Published ${formatTimeShort(res.publishedAt)}` : "";
+  $("resultPublishedAt").title = res.publishedAt ? `Published ${formatDateTime(res.publishedAt)}` : "";
 
   const r1List = Array.isArray(res.round1Assignments) ? res.round1Assignments : [];
   const finalList = Array.isArray(res.finalAssignments) ? res.finalAssignments : null;
@@ -1018,25 +1133,32 @@ function renderResultsPanel(stage) {
     renderSlotTiles($("finalSlotsGrid"), finalList, r1Map);
     $("finalSlotsWrap").hidden = false;
 
-    const status = String(res.appealStatus || "Confirmed").trim();
+    const status = String(res.appealStatus || "").trim();
     const sl = status.toLowerCase();
-    let pillCls = "pill pill--accent";
-    if (sl.includes("granted")) pillCls = "pill pill--success";
-    else if (sl.includes("swapped")) pillCls = "pill pill--swap";
-    else if (sl.includes("declined")) pillCls = "pill pill--error";
-    else if (sl.includes("no appeal")) pillCls = "pill";
+    if (status && sl !== "no appeal" && sl !== "confirmed") {
+      let pillCls = "pill pill--accent";
+      if (sl.includes("granted")) pillCls = "pill pill--success";
+      else if (sl.includes("swapped")) pillCls = "pill pill--swap";
+      else if (sl.includes("declined")) pillCls = "pill pill--error";
 
-    const pillEl = $("finalAppealStatusPill");
-    pillEl.textContent = status;
-    pillEl.className = pillCls;
-    $("finalOutcomeTitle").textContent =
-      sl === "no appeal" ? "No Stage 2 appeal submitted" : `Appeal outcome: ${status}`;
-    $("finalAppealExplanation").textContent =
-      res.appealExplanation || "Your final elective timetable is listed below.";
-    $("finalOutcomeBanner").hidden = false;
+      const pillEl = $("finalAppealStatusPill");
+      pillEl.textContent = status;
+      pillEl.className = pillCls;
+      $("finalOutcomeTitle").textContent = "";
+      $("finalOutcomeTitle").hidden = true;
+      $("finalAppealExplanation").textContent = res.appealExplanation || "";
+      $("finalOutcomeBanner").hidden = false;
+    } else {
+      $("finalOutcomeBanner").hidden = true;
+    }
 
-    if (r1List.length > 0) {
-      $("round1SlotsHeading").textContent = "Previous Round 1 timetable (for reference)";
+    const hasAnyDiff = r1List.some((a) => {
+      const fSlot = finalList.find((f) => f.block === a.block);
+      return fSlot && fSlot.subject !== a.subject;
+    });
+    if (r1List.length > 0 && hasAnyDiff) {
+      $("round1SlotsHeading").textContent = "Round 1";
+      $("round1SlotsHeading").hidden = false;
       renderSlotTiles($("round1SlotsGrid"), r1List);
       $("round1SlotsWrap").hidden = false;
     } else {
@@ -1045,14 +1167,14 @@ function renderResultsPanel(stage) {
   } else {
     $("finalOutcomeBanner").hidden = true;
     $("finalSlotsWrap").hidden = true;
-    $("round1SlotsHeading").textContent = "Round 1 timetable blocks";
+    $("round1SlotsHeading").hidden = true;
     renderSlotTiles($("round1SlotsGrid"), r1List);
     $("round1SlotsWrap").hidden = r1List.length === 0;
   }
 
   const extLabel = String(res.round1ExternalLabel || "").trim();
   if (extLabel) {
-    $("round1ExternalNote").textContent = `External elective recorded: ${extLabel}.`;
+    $("round1ExternalNote").textContent = `External: ${extLabel}`;
     $("round1ExternalNote").hidden = false;
   } else {
     $("round1ExternalNote").hidden = true;
@@ -1078,7 +1200,7 @@ function studentHasFreeBlock() {
 }
 
 function formatAppealToken(tok) {
-  if (tok === DROP_NONE) return "None (add 3rd in-school)";
+  if (tok === DROP_NONE) return "None (add 3rd subject)";
   if (tok === ADD_EXTERNAL_3RD) return "External 3rd (free block)";
   return tok || "—";
 }
@@ -1095,22 +1217,22 @@ function renderAppealPanel() {
   $("withdrawConfirmBox").hidden = true;
 
   // Populate Drop dropdown strictly from actual Round 1 subjects (+ None if free block)
-  const dropOpts = [`<option value="">Select subject to drop…</option>`];
+  const dropOpts = [`<option value="">Choose subject</option>`];
   held.forEach((s) => {
     dropOpts.push(`<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`);
   });
   if (hasFree) {
-    dropOpts.push(`<option value="${DROP_NONE}">None (add 3rd in-school subject)</option>`);
+    dropOpts.push(`<option value="${DROP_NONE}">None (add 3rd subject)</option>`);
   }
   $("appealDropSelect").innerHTML = dropOpts.join("");
 
   // Populate Add dropdown from other offered subjects (+ External 3rd if full load)
-  const addOpts = [`<option value="">Select subject to add…</option>`];
+  const addOpts = [`<option value="">Choose subject</option>`];
   otherOffered.forEach((s) => {
     addOpts.push(`<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`);
   });
   if (!hasFree) {
-    addOpts.push(`<option value="${ADD_EXTERNAL_3RD}">External 3rd (free study block)</option>`);
+    addOpts.push(`<option value="${ADD_EXTERNAL_3RD}">External 3rd (free block)</option>`);
   }
   $("appealAddSelect").innerHTML = addOpts.join("");
 
@@ -1135,6 +1257,7 @@ function renderAppealPanel() {
   $("appealAdd2Select").innerHTML = add2Opts.join("");
 
   const ap = state.appeal;
+  const badge = $("appealStatusBadge");
   if (ap) {
     $("appealDropSelect").value = ap.dropSubject || "";
     $("appealAddSelect").value = ap.addSubject || "";
@@ -1149,20 +1272,17 @@ function renderAppealPanel() {
     const pair2 = ap.dropSubject2 && ap.addSubject2 ? `; ${ap.dropSubject2} → ${ap.addSubject2}` : "";
     $("appealReceiptSummary").textContent = `${pair1}${bak}${pair2}`;
     const ts = ap.updatedAt || ap.submittedAt;
-    $("appealReceiptMeta").textContent = `Timestamp: ${formatDateTime(ts)}. Logged in immutable audit trail.`;
+    $("appealReceiptMeta").textContent = ts ? `Saved ${formatTimeShort(ts)}` : "";
+    $("appealReceiptMeta").title = ts ? formatDateTime(ts) : "";
     $("appealReceiptBanner").hidden = false;
 
-    const badge = $("appealStatusBadge");
-    badge.textContent = "Appeal submitted";
-    badge.className = "pill pill--success";
+    badge.hidden = true;
     $("btnSubmitAppeal").textContent = "Update appeal";
   } else {
     $("appealNoteInput").value = "";
     $("appealPair2Disclosure").open = false;
     $("appealReceiptBanner").hidden = true;
-    const badge = $("appealStatusBadge");
-    badge.textContent = "No appeal submitted";
-    badge.className = "pill";
+    badge.hidden = true;
     $("btnSubmitAppeal").textContent = "Submit appeal";
   }
 
@@ -1183,11 +1303,11 @@ function renderAppealPanel() {
   });
 
   if (noResult) {
-    $("appealValidationHint").textContent = "Appeals require a published Round 1 timetable.";
+    $("appealValidationHint").textContent = "Timetable not published yet.";
   } else if (expired) {
-    $("appealValidationHint").textContent = "The Stage 2 appeal deadline has passed. Requests are now locked.";
+    $("appealValidationHint").textContent = "Deadline passed.";
   } else {
-    $("appealValidationHint").textContent = "You may update or withdraw your appeal before the Stage 2 deadline.";
+    $("appealValidationHint").textContent = "";
   }
 }
 
@@ -1305,11 +1425,6 @@ async function handleSubmitAppeal(event) {
     }
 
     renderAppealPanel();
-    showAlert(
-      isUpdate ? "Appeal updated" : "Appeal submitted",
-      "Your Stage 2 drop/add request has been recorded and logged.",
-      true
-    );
   } catch (err) {
     showAlert("Could not submit appeal", err.message || String(err));
   } finally {
@@ -1348,7 +1463,6 @@ async function handleWithdrawAppeal() {
     state.appeal = null;
     state.appealRawSubmittedAt = null;
     renderAppealPanel();
-    showAlert("Appeal withdrawn", "Your drop/add appeal has been removed and logged. Your Round 1 subjects remain unchanged.", true);
   } catch (err) {
     showAlert("Could not withdraw appeal", err.message || String(err));
   } finally {
@@ -1370,7 +1484,8 @@ function renderReadonlyStage1Receipt(stage) {
     return;
   }
   const ts = sub.updatedAt || sub.submittedAt;
-  $("readonlyS1Timestamp").textContent = `Submitted: ${formatDateTime(ts)}`;
+  $("readonlyS1Timestamp").textContent = ts ? `Saved ${formatTimeShort(ts)}` : "";
+  $("readonlyS1Timestamp").title = ts ? formatDateTime(ts) : "";
 
   const ext3 = normalizeExternalChoice(sub.external3rd);
   const ext4 = normalizeExternalChoice(sub.external4th);
@@ -1378,7 +1493,7 @@ function renderReadonlyStage1Receipt(stage) {
 
   const tags = [`<span class="pill pill--accent">${escapeHtml(info.pillLabel)}</span>`];
   if (sub.mathModule) tags.push(`<span class="pill">Math: ${escapeHtml(sub.mathModule)}</span>`);
-  if (ext3) tags.push(`<span class="pill pill--accent">External 3rd: ${escapeHtml(ext3)} (1 free block)</span>`);
+  if (ext3) tags.push(`<span class="pill pill--accent">External 3rd: ${escapeHtml(ext3)}</span>`);
   if (ext4) tags.push(`<span class="pill">External 4th: ${escapeHtml(ext4)}</span>`);
   $("readonlyS1Meta").innerHTML = tags.join("");
 
@@ -1386,10 +1501,10 @@ function renderReadonlyStage1Receipt(stage) {
   $("readonlyS1List").innerHTML = ordered
     .map((x) => {
       const rowState = classifyRankRow(x.rank, info.primaryCount);
-      const label = rowState.isPrimary ? info.tierLabel : "Reserve";
-      return `<li class="readonly-ranks__item--${rowState.tier}"><strong>${escapeHtml(rankOrdinal(x.rank))}</strong>: ${escapeHtml(x.subj)} <span class="mono-meta">(${escapeHtml(label)})</span></li>`;
+      return `<li class="readonly-ranks__item--${rowState.tier}"><span class="mono-meta">${escapeHtml(rankOrdinal(x.rank))}</span> ${escapeHtml(x.subj)}</li>`;
     })
     .join("");
+  disc.open = stage === "closed";
   disc.hidden = false;
 }
 
@@ -1415,9 +1530,9 @@ export function buildChoicePrintSlipMarkup({ student, config, submission, ordere
       : "Not submitted yet";
   const mathVal = sub ? sub.mathModule || "Not specified" : "Not specified";
   const ext3Val = ext3
-    ? `${ext3} (${info.primaryCount} in-school electives + 1 free block)`
-    : `None (${info.primaryCount} in-school electives)`;
-  const ext4Val = ext4 ? `${ext4} (keeps ${info.primaryCount} in-school electives)` : "None";
+    ? `${ext3} (${info.primaryCount} in-school + 1 free block)`
+    : "None";
+  const ext4Val = ext4 || "None";
 
   const rowsHtml = ordered
     .map((item) => {
@@ -1436,50 +1551,48 @@ export function buildChoicePrintSlipMarkup({ student, config, submission, ordere
     <div class="slip-header">
       <div>
         <div class="slip-title">Elective Subject Choice Slip</div>
-        <div>School Year ${escapeHtml(cfg.schoolYear || "")} · Parent / Guardian Confirmation</div>
+        <div>${escapeHtml(cfg.schoolYear || "")} Parent / Guardian Sign-Off</div>
       </div>
       <div style="text-align:right;font-size:9pt;">
-        <div>Reference ID: <strong>${escapeHtml(stu.studentId || "")}</strong></div>
-        <div>Submitted: ${escapeHtml(ts)}</div>
+        <div>ID: <strong>${escapeHtml(stu.studentId || "")}</strong></div>
+        <div>Saved: ${escapeHtml(ts)}</div>
       </div>
     </div>
 
     <div class="slip-meta-grid">
-      <div><strong>Student Name:</strong> ${escapeHtml(stu.name || "")} ${stu.chiName ? `(${escapeHtml(stu.chiName)})` : ""}</div>
+      <div><strong>Student:</strong> ${escapeHtml(stu.name || "")} ${stu.chiName ? `(${escapeHtml(stu.chiName)})` : ""}</div>
       <div><strong>Class &amp; No.:</strong> ${escapeHtml(stu.class || "")} #${escapeHtml(stu.num || "")}</div>
-      <div><strong>School Email:</strong> ${escapeHtml(stu.email || "")}</div>
-      <div><strong>Math Extended Part:</strong> ${escapeHtml(mathVal)}</div>
-      <div><strong>External 3rd Elective:</strong> ${escapeHtml(ext3Val)}</div>
-      <div><strong>External 4th Elective:</strong> ${escapeHtml(ext4Val)}</div>
+      <div><strong>Email:</strong> ${escapeHtml(stu.email || "")}</div>
+      <div><strong>Math module:</strong> ${escapeHtml(mathVal)}</div>
+      <div><strong>External 3rd:</strong> ${escapeHtml(ext3Val)}</div>
+      <div><strong>External 4th:</strong> ${escapeHtml(ext4Val)}</div>
     </div>
 
     <div class="slip-load-note">
-      <strong>Elective Load Summary:</strong> ${escapeHtml(info.receiptLoadLabel)}.
-      ${info.hasReserve ? `Ranks ${escapeHtml(rankOrdinal(info.primaryCount + 1))} to ${escapeHtml(rankOrdinal(ordered.length))} are recorded as reserve / backup choices.` : ""}
+      <strong>Summary:</strong> ${escapeHtml(info.receiptLoadLabel)}
     </div>
 
     <table class="slip-table">
       <thead>
         <tr>
-          <th style="width:90px;">Preference</th>
-          <th>Elective Subject</th>
-          <th style="width:190px;">Priority Tier</th>
+          <th style="width:80px;">Rank</th>
+          <th>Subject</th>
+          <th style="width:120px;">Tier</th>
         </tr>
       </thead>
       <tbody>${rowsHtml}</tbody>
     </table>
 
-    <p style="font-size:9.5pt;">
-      I confirm that I have reviewed the above preference ranking submitted online by my child/ward.
-      Please note that actual placement depends on timetable block feasibility, class capacity, and school allocation rules.
+    <p style="font-size:9pt;">
+      I have reviewed the elective choices submitted above. Final placement depends on timetable blocks and class capacity.
     </p>
 
     <div class="slip-signatures">
       <div>
-        <div class="slip-sig-line">Student Signature &amp; Date</div>
+        <div class="slip-sig-line">Student signature &amp; date</div>
       </div>
       <div>
-        <div class="slip-sig-line">Parent / Guardian Signature &amp; Date</div>
+        <div class="slip-sig-line">Parent / Guardian signature &amp; date</div>
       </div>
     </div>
   `;
@@ -1722,8 +1835,8 @@ async function boot() {
   state.firebaseConfig = cfg;
 
   const domainText = `@${state.schoolDomain}`;
-  $("signInLead").innerHTML = `Use your verified school Google account (<code>${escapeHtml(domainText)}</code>). Your identity is verified automatically against the school roster.`;
-  $("btnGoogleSignIn").querySelector("span").textContent = `Sign in with Google (${domainText})`;
+  $("signInLead").innerHTML = `Use your <code>${escapeHtml(domainText)}</code> Google account.`;
+  $("btnGoogleSignIn").querySelector("span").textContent = "Continue with Google";
 
   try {
     const { auth, authMod } = await initFirebaseSdk(cfg);

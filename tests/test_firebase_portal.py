@@ -996,13 +996,14 @@ const ext3Info = describePrimaryHighlight("ERS", {{}}, 10, "");
 assert.equal(ext3Info.primaryCount, 2);
 assert.equal(ext3Info.hasExternal3rd, true);
 assert.equal(ext3Info.tierLabel, "Top 2");
-assert.equal(ext3Info.pillLabel, "Top 2 in-school + ERS");
-assert.ok(ext3Info.rankerCaption.includes("Top 2 in-school electives"));
-assert.ok(ext3Info.rankerCaption.includes("External 3rd: ERS"));
-assert.ok(ext3Info.rankerCaption.includes("3rd to 10th"));
+assert.equal(ext3Info.pillLabel, "Top 2 choices (External 3rd)");
+assert.ok(ext3Info.rankerCaption.includes("ERS"));
+assert.ok(ext3Info.rankerCaption.includes("1 free block"));
 assert.ok(ext3Info.dividerLabel.includes("3rd to 10th"));
-assert.equal(ext3Info.slipPrimaryNote, "Top-2 in-school choice");
-assert.equal(ext3Info.receiptLoadLabel, "Top 2 in-school electives (+ External 3rd: ERS)");
+assert.equal(ext3Info.dividerExtLabel, "External 3rd: ERS");
+assert.equal(ext3Info.slipPrimaryNote, "Top 2");
+assert.equal(ext3Info.slipReserveNote, "Backup");
+assert.equal(ext3Info.receiptLoadLabel, "Top 2 + ERS (External 3rd)");
 
 assert.deepEqual(classifyRankRow(1, ext3Info.primaryCount), {{ isPrimary: true, isReserve: false, tier: "primary" }});
 assert.deepEqual(classifyRankRow(2, ext3Info.primaryCount), {{ isPrimary: true, isReserve: false, tier: "primary" }});
@@ -1013,9 +1014,10 @@ const ext4Only = describePrimaryHighlight("", {{}}, 10, "VA");
 assert.equal(ext4Only.primaryCount, 3);
 assert.equal(ext4Only.hasExternal3rd, false);
 assert.equal(ext4Only.tierLabel, "Top 3");
-assert.ok(ext4Only.rankerCaption.includes("Top 3 in-school electives"));
-assert.ok(ext4Only.rankerCaption.includes("4th to 10th"));
-assert.equal(ext4Only.slipPrimaryNote, "Top-3 in-school choice");
+assert.equal(ext4Only.pillLabel, "Top 3 choices");
+assert.ok(ext4Only.rankerCaption.includes("External 4th: VA"));
+assert.ok(ext4Only.dividerLabel.includes("4th to 10th"));
+assert.equal(ext4Only.slipPrimaryNote, "Top 3");
 assert.equal(classifyRankRow(3, ext4Only.primaryCount).isPrimary, true);
 assert.equal(classifyRankRow(4, ext4Only.primaryCount).isReserve, true);
 
@@ -1023,11 +1025,12 @@ assert.equal(classifyRankRow(4, ext4Only.primaryCount).isReserve, true);
 const restored = describePrimaryHighlight("None", {{}}, 10, "");
 assert.equal(restored.primaryCount, 3);
 assert.equal(restored.tierLabel, "Top 3");
+assert.ok(restored.rankerCaption.includes("4th to 10th"));
 
 // Both External 3rd + External 4th -> Top 2 highlighted, both noted in receipt
 const bothExt = describePrimaryHighlight("Music", {{}}, 10, "VA");
 assert.equal(bothExt.primaryCount, 2);
-assert.ok(bothExt.receiptLoadLabel.includes("External 3rd: Music"));
+assert.ok(bothExt.receiptLoadLabel.includes("Music (External 3rd)"));
 assert.ok(bothExt.receiptLoadLabel.includes("External 4th: VA"));
 
 // Printable Parent Sign-Off Slip markup checks
@@ -1040,9 +1043,9 @@ const slipExt3 = buildChoicePrintSlipMarkup({{
 }});
 assert.equal((slipExt3.match(/slip-row--primary/g) || []).length, 2);
 assert.equal((slipExt3.match(/slip-row--reserve/g) || []).length, 8);
-assert.ok(slipExt3.includes("Top-2 in-school choice"));
-assert.ok(!slipExt3.includes("Top-3 in-school choice"));
-assert.ok(slipExt3.includes("Top 2 in-school electives (+ External 3rd: ERS)"));
+assert.ok(slipExt3.includes("<td>Top 2</td>"));
+assert.ok(!slipExt3.includes("<td>Top 3</td>"));
+assert.ok(slipExt3.includes("Top 2 + ERS (External 3rd)"));
 
 const slipExt4 = buildChoicePrintSlipMarkup({{
   student,
@@ -1051,8 +1054,8 @@ const slipExt4 = buildChoicePrintSlipMarkup({{
 }});
 assert.equal((slipExt4.match(/slip-row--primary/g) || []).length, 3);
 assert.equal((slipExt4.match(/slip-row--reserve/g) || []).length, 7);
-assert.ok(slipExt4.includes("Top-3 in-school choice"));
-assert.ok(!slipExt4.includes("Top-2 in-school choice"));
+assert.ok(slipExt4.includes("<td>Top 3</td>"));
+assert.ok(!slipExt4.includes("<td>Top 2</td>"));
 
 const slipDraft = buildChoicePrintSlipMarkup({{
   student,

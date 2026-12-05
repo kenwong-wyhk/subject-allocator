@@ -119,7 +119,7 @@ def _seed_local_portal_sample(store: LocalPortalStore, include_results: bool = F
                     "stage": "stage1_open",
                     "stage1Deadline": None,
                     "stage2Deadline": None,
-                    "announcement": "Local preview cohort loaded (synthetic data — zero marks stored).",
+                    "announcement": "",
                 },
             )
             push_roster(store, cohort["students"], domain=DEFAULT_SCHOOL_DOMAIN)
@@ -967,7 +967,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                     "external4thOptions": list(DEFAULT_EXTERNAL_4TH_OPTIONS),
                     "askMathModule": True,
                     "stage": "stage1_open",
-                    "announcement": "Simulated Stage 1 preference window (offline testing).",
+                    "announcement": "",
                 },
             )
             push_roster(store, students, domain=DEFAULT_SCHOOL_DOMAIN)
