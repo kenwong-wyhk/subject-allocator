@@ -15,7 +15,7 @@ echo
 if ! command -v npx >/dev/null 2>&1; then
   echo "Error: Node.js / npx was not found."
   echo "Install Node.js LTS from https://nodejs.org/ and run this script again."
-  read -r -p "Press Enter to close..."
+  read -r -p "Press Enter to close..." || true
   exit 1
 fi
 
@@ -46,29 +46,31 @@ PY
   else
     echo "Error: Missing firebase/public/firebase-config.js (and no .portal_config.json found)."
     echo "Follow FIREBASE_SETUP.md or save your firebaseConfig in Subject Allocator first."
-    read -r -p "Press Enter to close..."
+    read -r -p "Press Enter to close..." || true
     exit 1
   fi
 fi
 
-PROJECT_ARGS=()
+PROJECT_ID=""
 if [[ -f "$FIREBASE_DIR/.firebaserc" ]]; then
   echo "Using project from firebase/.firebaserc."
 else
-  read -r -p "Enter your Firebase Project ID (e.g. wyhk-electives-2026): " PROJECT_ID
-  if [[ -n "$PROJECT_ID" ]]; then
-    PROJECT_ARGS=(--project "$PROJECT_ID")
-  fi
+  read -r -p "Enter your Firebase Project ID (e.g. wyhk-electives-2026): " PROJECT_ID || true
+  PROJECT_ID="${PROJECT_ID:-}"
 fi
 
 echo
 echo "Step 1: Sign in to Firebase CLI if needed..."
-npx --yes firebase-tools login --no-localhost || npx --yes firebase-tools login
+npx --yes firebase-tools login
 
 echo
 echo "Step 2: Deploying Firestore Rules, Indexes, and Hosting..."
-npx --yes firebase-tools deploy --only firestore:rules,firestore:indexes,hosting "${PROJECT_ARGS[@]}"
+if [[ -n "$PROJECT_ID" ]]; then
+  npx --yes firebase-tools deploy --only firestore:rules,firestore:indexes,hosting --project "$PROJECT_ID"
+else
+  npx --yes firebase-tools deploy --only firestore:rules,firestore:indexes,hosting
+fi
 
 echo
 echo "Deployment complete!"
-read -r -p "Press Enter to close..."
+read -r -p "Press Enter to close..." || true

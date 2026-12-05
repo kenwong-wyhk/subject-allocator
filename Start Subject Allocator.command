@@ -17,7 +17,7 @@ done
 
 if [[ -z "$PYTHON_BIN" ]]; then
   echo "Python 3 was not found. Please install Python 3 from python.org."
-  read -r -p "Press Enter to close..."
+  read -r -p "Press Enter to close..." || true
   exit 1
 fi
 

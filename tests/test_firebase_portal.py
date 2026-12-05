@@ -2330,5 +2330,171 @@ console.log('PREVIEW_HELPER_OK');
         self.assertIn("PREVIEW_HELPER_OK", proc.stdout)
 
 
+class TestDeployFirebaseLauncher(unittest.TestCase):
+    """Regression tests for macOS /bin/bash 3.2 compatibility in .command launchers."""
+
+    def _run_deploy_script(
+        self,
+        *,
+        with_firebaserc: bool,
+        stdin_text: str | None = None,
+        via_root_launcher: bool = False,
+    ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+        bash_bin = Path("/bin/bash")
+        if not bash_bin.is_file():
+            self.skipTest("/bin/bash not available")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fb_dir = root / "firebase"
+            pub_dir = fb_dir / "public"
+            bin_dir = root / "bin"
+            pub_dir.mkdir(parents=True)
+            bin_dir.mkdir(parents=True)
+
+            script_dst = fb_dir / "deploy_firebase.command"
+            shutil.copy2(REPO_ROOT / "firebase" / "deploy_firebase.command", script_dst)
+            script_dst.chmod(0o755)
+
+            target_script = script_dst
+            run_cwd = fb_dir
+            if via_root_launcher:
+                wrapper_dst = root / "Deploy Firebase Portal.command"
+                shutil.copy2(REPO_ROOT / "Deploy Firebase Portal.command", wrapper_dst)
+                wrapper_dst.chmod(0o755)
+                target_script = wrapper_dst
+                run_cwd = root
+
+            (pub_dir / "firebase-config.js").write_text(
+                "window.__FIREBASE_CONFIG__ = { projectId: 'wyhk-stub' };\n",
+                encoding="utf-8",
+            )
+            if with_firebaserc:
+                (fb_dir / ".firebaserc").write_text(
+                    json.dumps({"projects": {"default": "wyhk-stub"}}) + "\n",
+                    encoding="utf-8",
+                )
+
+            log_path = root / "npx_calls.jsonl"
+            stub_npx = bin_dir / "npx"
+            stub_npx.write_text(
+                "#!/bin/sh\n"
+                'exec "$STUB_PYTHON" -c \''
+                "import json, os, sys; "
+                'f = open(os.environ["STUB_NPX_LOG"], "a", encoding="utf-8"); '
+                'f.write(json.dumps(sys.argv[1:]) + "\\n"); '
+                "f.close()' \"$@\"\n",
+                encoding="utf-8",
+            )
+            stub_npx.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env["STUB_PYTHON"] = sys.executable
+            env["STUB_NPX_LOG"] = str(log_path)
+
+            run_kwargs: dict[str, Any] = {
+                "cwd": str(run_cwd),
+                "env": env,
+                "capture_output": True,
+                "text": True,
+                "timeout": 15,
+                "check": False,
+            }
+            if stdin_text is None:
+                run_kwargs["stdin"] = subprocess.DEVNULL
+            else:
+                run_kwargs["input"] = stdin_text
+
+            proc = subprocess.run([str(bash_bin), str(target_script)], **run_kwargs)
+            calls = (
+                [
+                    json.loads(line)
+                    for line in log_path.read_text(encoding="utf-8").splitlines()
+                    if line
+                ]
+                if log_path.is_file()
+                else []
+            )
+            return proc, calls
+
+    def test_command_launchers_pass_bash_syntax_check(self) -> None:
+        bash_bin = Path("/bin/bash")
+        if not bash_bin.is_file():
+            self.skipTest("/bin/bash not available")
+        for rel_path in (
+            "Start Subject Allocator.command",
+            "Deploy Firebase Portal.command",
+            "firebase/deploy_firebase.command",
+        ):
+            with self.subTest(script=rel_path):
+                proc = subprocess.run(
+                    [str(bash_bin), "-n", str(REPO_ROOT / rel_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(proc.stderr, "")
+
+    def test_deploy_firebase_command_with_firebaserc_and_devnull(self) -> None:
+        for via_root in (False, True):
+            with self.subTest(via_root_launcher=via_root):
+                proc, calls = self._run_deploy_script(
+                    with_firebaserc=True,
+                    stdin_text=None,
+                    via_root_launcher=via_root,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+                self.assertNotIn("unbound variable", proc.stderr.lower())
+                self.assertEqual(proc.stderr, "")
+                self.assertIn("Using project from firebase/.firebaserc.", proc.stdout)
+                self.assertIn("Deployment complete!", proc.stdout)
+                self.assertEqual(
+                    calls,
+                    [
+                        ["--yes", "firebase-tools", "login"],
+                        [
+                            "--yes",
+                            "firebase-tools",
+                            "deploy",
+                            "--only",
+                            "firestore:rules,firestore:indexes,hosting",
+                        ],
+                    ],
+                )
+
+    def test_deploy_firebase_command_without_firebaserc_prompts_project_id(self) -> None:
+        for label, stdin_text, expected_extra in (
+            ("newline", "wyhk-electives-2026\n", ["--project", "wyhk-electives-2026"]),
+            ("eof_no_newline", "wyhk-electives-2026", ["--project", "wyhk-electives-2026"]),
+            ("empty_eof", None, []),
+        ):
+            with self.subTest(case=label):
+                proc, calls = self._run_deploy_script(
+                    with_firebaserc=False,
+                    stdin_text=stdin_text,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+                self.assertNotIn("unbound variable", proc.stderr.lower())
+                self.assertEqual(proc.stderr, "")
+                self.assertNotIn("Using project from firebase/.firebaserc.", proc.stdout)
+                self.assertIn("Deployment complete!", proc.stdout)
+                self.assertEqual(
+                    calls,
+                    [
+                        ["--yes", "firebase-tools", "login"],
+                        [
+                            "--yes",
+                            "firebase-tools",
+                            "deploy",
+                            "--only",
+                            "firestore:rules,firestore:indexes,hosting",
+                            *expected_extra,
+                        ],
+                    ],
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
