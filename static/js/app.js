@@ -11,7 +11,57 @@ const DEFAULT_WEIGHT_PRESET = "steep_tail";
 export const DEFAULT_OFFERED_SUBJECTS = [
   "Phy", "Chem", "Bio", "Econ", "BAFS", "Geog", "Hist", "C.Hist", "ICT",
 ];
+const DEFAULT_CLASS_OFFERINGS = [
+  { subject: "Phy", classes: 3 },
+  { subject: "Chem", classes: 3 },
+  { subject: "Bio", classes: 2 },
+  { subject: "Econ", classes: 2 },
+  { subject: "BAFS", classes: 1 },
+  { subject: "Geog", classes: 1 },
+  { subject: "Hist", classes: 1 },
+  { subject: "C.Hist", classes: 1 },
+  { subject: "ICT", classes: 1 },
+  { subject: "VA", classes: 0 },
+];
 const DEFAULT_ZERO_CLASS_ALIASES = new Set(["va", "visual arts", "visual art"]);
+
+function buildDefaultOfferingsConfig(nBlocks = 3, defaultCap = 32) {
+  const k = Math.max(1, Number(nBlocks) || 3);
+  const cap = Math.max(1, Number(defaultCap) || 32);
+  const allBlocks = Array.from({ length: k }, (_, i) => i);
+  return DEFAULT_CLASS_OFFERINGS.map((item) => ({
+    subject: item.subject,
+    min_classes: item.classes,
+    max_classes: item.classes,
+    max_class_size: cap,
+    block_rule: "spread",
+    allowed_blocks: [...allBlocks],
+  }));
+}
+
+function mergeCustomizedOfferings(suggested, existing, nBlocks) {
+  const byKey = new Map();
+  for (const row of existing || []) {
+    const key = String(row.subject || "").trim().toLowerCase();
+    if (key) byKey.set(key, row);
+  }
+  const allBlocks = Array.from({ length: nBlocks }, (_, i) => i);
+  return (suggested || []).map((row) => {
+    const prev = byKey.get(String(row.subject || "").trim().toLowerCase());
+    if (!prev) return row;
+    const allowed = Array.isArray(prev.allowed_blocks)
+      ? prev.allowed_blocks.filter((b) => b >= 0 && b < nBlocks)
+      : [...allBlocks];
+    return {
+      ...row,
+      min_classes: Math.max(0, Number(prev.min_classes) || 0),
+      max_classes: Math.max(0, Number(prev.max_classes) || 0),
+      max_class_size: Math.max(1, Number(prev.max_class_size) || row.max_class_size || 32),
+      block_rule: prev.block_rule === "any" ? "any" : "spread",
+      allowed_blocks: allowed.length ? allowed : [...allBlocks],
+    };
+  });
+}
 
 export function isDefaultZeroClassSubject(subject) {
   let raw = String(subject ?? "").trim();
@@ -43,7 +93,10 @@ function createEmptyFormulaDraft() {
 }
 
 const state = {
-  activeStage: "initial", // "initial" | "appeals"
+  activeStage: "stage-1", // "stage-1" | "stage-2" | "stage-3" | "stage-4" | "stage-5"
+  s1SourceMode: "file",   // "file" | "portal"
+  offeringsCustomized: false,
+  quickOfferingsOpen: false,
   cohort: null,           // Parsed cohort from /api/parse or /api/sample
   order: null,            // Parsed allocation order from /api/parse-order or /api/sample
   orderRawFile: null,     // { filename, base64 } or { filename, text } so changing format/type re-parses cleanly
@@ -59,7 +112,7 @@ const state = {
   customWeightsPreset: DEFAULT_WEIGHT_PRESET, // "steep_tail" | "top_flat" | "linear" | "quadratic" | null
   customWeightsCustomized: false,        // Included automatically in Compare all when true
   customWeightsShiftExt3: true,          // Map External-3rd 3rd+ choices to 4th+ backup weights
-  subjectsConfig: [],
+  subjectsConfig: buildDefaultOfferingsConfig(3, 32),
   m1Cap: 36,
   m2Cap: 36,
   results: null,          // Response from /api/solve
@@ -85,6 +138,15 @@ const state = {
     changesFilter: "all",               // "all" | "appeal_subject_change" | "silent_block_reslot"
     setupCollapsed: false,
     solving: false,
+    autoCarryPromise: null,
+  },
+  stage5: {
+    sourcePref: "auto",     // "auto" | "final" | "round1" | "upload"
+    activeTab: "groups",    // "groups" | "master"
+    selectedBlock: "all",
+    selectedGroup: "all",
+    savedUpload: null,
+    publishedFinalAt: null,
   },
   portal: {
     target: "simulator", // "simulator" | "firebase"
@@ -94,6 +156,7 @@ const state = {
     roster: null,        // Optional roster-only upload held inside Student portal
     status: null,        // Latest fetch_submission_status payload
     loadedOnce: false,
+    openOnInit: false,
     lastSyncedLocalOfferedKey: null,
     localSyncTimer: null,
     localSyncSeq: 0,
@@ -290,7 +353,7 @@ function countRankedStudents(cohort) {
 }
 
 function getStage1OfferedSubjects() {
-  if (!state.cohort || !Array.isArray(state.subjectsConfig) || state.subjectsConfig.length === 0) {
+  if (!Array.isArray(state.subjectsConfig) || state.subjectsConfig.length === 0) {
     return null;
   }
   return deriveOfferedSubjects(state.subjectsConfig, []);
@@ -355,28 +418,59 @@ function clearAlert() {
   $("globalAlert").hidden = true;
 }
 
+const VALID_STAGES = ["stage-1", "stage-2", "stage-3", "stage-4", "stage-5"];
+
+function normalizeStageId(raw) {
+  const s = String(raw || "").trim().toLowerCase().replace(/^#/, "");
+  if (VALID_STAGES.includes(s)) return s;
+  if (s === "initial" || s === "choices" || s === "1") return "stage-1";
+  if (s === "round1" || s === "round-1" || s === "2") return "stage-2";
+  if (s === "appeals" || s === "3") return "stage-3";
+  if (s === "final" || s === "4") return "stage-4";
+  if (s === "rosters" || s === "5") return "stage-5";
+  return "stage-1";
+}
+
 function syncUrlState() {
   const url = new URL(window.location.href);
-  url.searchParams.set("stage", state.activeStage);
-  if (state.activeTab) {
+  url.searchParams.delete("stage");
+  if (state.activeTab && state.activeTab !== "summary") {
     url.searchParams.set("tab", state.activeTab);
+  } else {
+    url.searchParams.delete("tab");
   }
   if (state.activeScenarioSlug) {
     url.searchParams.set("scenario", state.activeScenarioSlug);
   } else {
     url.searchParams.delete("scenario");
   }
-  if (state.stage2.activeTab) {
+  if (state.stage2.activeTab && state.stage2.activeTab !== "audit") {
     url.searchParams.set("s2tab", state.stage2.activeTab);
+  } else {
+    url.searchParams.delete("s2tab");
   }
+  url.hash = state.activeStage;
   window.history.replaceState({}, "", url.toString());
 }
 
 function readInitialUrlState() {
+  const hashVal = String(window.location.hash || "").replace(/^#/, "").trim();
   const params = new URLSearchParams(window.location.search);
   const stg = params.get("stage");
-  if (stg === "appeals" || stg === "initial" || stg === "portal") {
-    state.activeStage = stg;
+  if (hashVal) {
+    if (hashVal === "portal") {
+      state.activeStage = "stage-1";
+      state.portal.openOnInit = true;
+    } else {
+      state.activeStage = normalizeStageId(hashVal);
+    }
+  } else if (stg) {
+    if (stg === "portal") {
+      state.activeStage = "stage-1";
+      state.portal.openOnInit = true;
+    } else {
+      state.activeStage = normalizeStageId(stg);
+    }
   }
   const tab = params.get("tab");
   if (tab === "summary" || tab === "students" || tab === "rosters") {
@@ -392,61 +486,206 @@ function readInitialUrlState() {
   }
 }
 
+function updateStepperCompletion() {
+  const hasRanked = Boolean(state.cohort && !isCohortRosterOnly(state.cohort) && countRankedStudents(state.cohort) > 0);
+  const hasR1 = Boolean(state.results && (state.results.scenarios || []).length > 0);
+  const hasBaseline = Boolean(state.stage2.baseline);
+  const hasFinal = Boolean(state.stage2.results);
+  const hasPublishedFinal = Boolean(
+    state.stage5.publishedFinalAt ||
+    (state.portal.status && state.portal.status.stage === "final_published")
+  );
+  const map = {
+    btnStage1: hasRanked,
+    btnStage2: hasR1,
+    btnStage3: hasBaseline && (state.stage2.appeals.length > 0 || (state.portal.status && (state.portal.status.stage === "stage2_open" || state.portal.status.stage === "round1_published"))),
+    btnStage4: hasFinal,
+    btnStage5: hasPublishedFinal,
+  };
+  Object.entries(map).forEach(([id, done]) => {
+    const el = $(id);
+    if (el) el.classList.toggle("is-complete", Boolean(done));
+  });
+}
+
 function updateHeaderStatus() {
   const badge = $("cohortStatusBadge");
   const topSampleBtn = $("btnLoadSampleTop");
-  if (state.activeStage === "portal") {
-    const modeLabel = state.portal.target === "firebase" ? "Firebase" : "Simulator";
-    const st = state.portal.status;
-    if (st && st.total_roster > 0) {
-      badge.textContent = `${st.submitted_count}/${st.total_roster} submitted`;
-    } else {
-      badge.textContent = modeLabel;
-    }
-    topSampleBtn.textContent = "Load sample";
-  } else if (state.activeStage === "appeals") {
+  if (!badge) return;
+
+  if (state.activeStage === "stage-3" || state.activeStage === "stage-4") {
     const b = state.stage2.baseline;
     if (b) {
-      badge.textContent = `${b.total_students} students, ${state.stage2.appeals.length} appeal${state.stage2.appeals.length === 1 ? "" : "s"}`;
+      const nAp = state.stage2.appeals.length;
+      badge.textContent = `${b.total_students} students, ${nAp} appeal${nAp === 1 ? "" : "s"}`;
+    } else if (state.cohort) {
+      const part = getActiveParticipants();
+      badge.textContent = `${part.activeAll.length} students`;
     } else {
-      badge.textContent = "No baseline";
+      badge.textContent = "No cohort";
     }
-    topSampleBtn.textContent = "Sample appeals";
+    if (topSampleBtn) topSampleBtn.textContent = "Load sample";
+  } else if (state.activeStage === "stage-5") {
+    const src = getStage5ActiveSource();
+    if (src) {
+      const n = (src.payload.students || []).length;
+      badge.textContent = src.kind === "final" ? `${n} final` : `${n} Round 1`;
+    } else {
+      badge.textContent = "No cohort";
+    }
+    if (topSampleBtn) topSampleBtn.textContent = "Load sample";
   } else {
     if (state.cohort) {
       const part = getActiveParticipants();
       if (isCohortRosterOnly(state.cohort)) {
-        badge.textContent = `${part.activeAll.length} students, roster only`;
+        badge.textContent = `${part.activeAll.length} roster only`;
       } else {
-        const offered = getStage1OfferedSubjects();
-        const subjLabel =
-          offered && offered.length < state.cohort.subjects.length
-            ? `${offered.length} offered`
-            : `${state.cohort.subjects.length} subjects`;
-        badge.textContent = `${part.activeAll.length} students, ${subjLabel}`;
+        const offered = getStage1OfferedSubjects() || [];
+        badge.textContent = `${part.activeAll.length} students, ${offered.length} subj`;
       }
     } else {
       badge.textContent = "No cohort";
     }
-    topSampleBtn.textContent = "Load sample";
+    if (topSampleBtn) topSampleBtn.textContent = "Load sample";
+  }
+  updateStepperCompletion();
+}
+
+function openPortalSettingsModal() {
+  const dlg = $("portalWorkspace");
+  if (!dlg) return;
+  const mf = $("portalModalFeedback");
+  if (mf) mf.hidden = true;
+  refreshPortalBridgeUI();
+  if (!state.portal.loadedOnce) {
+    loadPortalLocalConfig();
+  }
+  if (!dlg.open) {
+    if (typeof dlg.showModal === "function") dlg.showModal();
+    else dlg.setAttribute("open", "");
+  }
+  if ($("btnStagePortal")) $("btnStagePortal").setAttribute("aria-expanded", "true");
+}
+
+function closePortalSettingsModal() {
+  const dlg = $("portalWorkspace");
+  if (!dlg) return;
+  if (dlg.open) {
+    if (typeof dlg.close === "function") dlg.close();
+    else dlg.removeAttribute("open");
+  }
+  if ($("btnStagePortal")) $("btnStagePortal").setAttribute("aria-expanded", "false");
+}
+
+function setS1SourceMode(mode) {
+  state.s1SourceMode = mode === "portal" ? "portal" : "file";
+  const isPortal = state.s1SourceMode === "portal";
+  if ($("btnSourceFile")) $("btnSourceFile").setAttribute("aria-pressed", String(!isPortal));
+  if ($("btnSourcePortal")) $("btnSourcePortal").setAttribute("aria-pressed", String(isPortal));
+  if ($("s1SourceFilePane")) $("s1SourceFilePane").hidden = isPortal;
+  if ($("s1SourcePortalPane")) $("s1SourcePortalPane").hidden = !isPortal;
+  if ($("s1PortalModeBar")) $("s1PortalModeBar").hidden = !isPortal;
+  if (isPortal) {
+    refreshPortalBridgeUI();
+    if (!state.portal.loadedOnce) {
+      loadPortalLocalConfig();
+    } else if (state.portal.target === "simulator") {
+      handlePortalRefreshStatus(true);
+    }
   }
 }
 
+async function ensureAutoBaselineFromStage2() {
+  if (state.stage2.baseline) return true;
+  const sc = getActiveScenario();
+  if (!sc) return false;
+  if (state.stage2.autoCarryPromise) {
+    return state.stage2.autoCarryPromise;
+  }
+  state.stage2.autoCarryPromise = (async () => {
+    try {
+      const effectiveOrder =
+        state.results && state.results.effective_order && state.results.effective_order.active
+          ? state.results.effective_order
+          : state.order && state.order.active
+            ? state.order
+            : null;
+      const data = await apiJson("/api/stage2/baseline-from-scenario", {
+        method: "POST",
+        body: JSON.stringify({
+          scenario: sc,
+          order: effectiveOrder,
+          cohort: state.cohort,
+        }),
+      });
+      state.stage2.orderRawFile =
+        effectiveOrder && effectiveOrder.detected_format === "master_marksheet" && state.orderRawFile
+          ? { ...state.orderRawFile }
+          : null;
+      state.stage2.orderFormulaDraft = createEmptyFormulaDraft();
+      applyStage2Baseline(data.baseline, []);
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      state.stage2.autoCarryPromise = null;
+    }
+  })();
+  return state.stage2.autoCarryPromise;
+}
+
 function setActiveStage(stageName, shouldSync = true) {
-  state.activeStage =
-    stageName === "appeals" ? "appeals" : stageName === "portal" ? "portal" : "initial";
-  $("stage1Workspace").hidden = state.activeStage !== "initial";
-  $("stage2Workspace").hidden = state.activeStage !== "appeals";
-  $("portalWorkspace").hidden = state.activeStage !== "portal";
-  $("btnStage1").setAttribute("aria-pressed", String(state.activeStage === "initial"));
-  $("btnStage2").setAttribute("aria-pressed", String(state.activeStage === "appeals"));
-  $("btnStagePortal").setAttribute("aria-pressed", String(state.activeStage === "portal"));
-  if (state.activeStage === "portal") {
+  if (stageName === "portal") {
+    openPortalSettingsModal();
+    return;
+  }
+  const next = normalizeStageId(stageName);
+  if (next !== state.activeStage) clearPortalFeedback();
+  state.activeStage = next;
+
+  const panels = [
+    ["stage-1", "stage1Workspace", "btnStage1"],
+    ["stage-2", "stage2Round1Workspace", "btnStage2"],
+    ["stage-3", "stage3Workspace", "btnStage3"],
+    ["stage-4", "stage4Workspace", "btnStage4"],
+    ["stage-5", "stage5Workspace", "btnStage5"],
+  ];
+  for (const [key, wsId, btnId] of panels) {
+    const isAct = next === key;
+    if ($(wsId)) $(wsId).hidden = !isAct;
+    if ($(btnId)) $(btnId).setAttribute("aria-pressed", String(isAct));
+  }
+
+  if (next === "stage-1") {
+    renderSubjectsConfigTable();
+    renderS1DemandSummary();
+  } else if (next === "stage-2") {
+    renderR1OfferingsBar();
+    updateR1CohortBanner();
+  } else if (next === "stage-3") {
+    refreshPortalBridgeUI();
+    if (!state.stage2.baseline && getActiveScenario()) {
+      ensureAutoBaselineFromStage2();
+    }
+    if (!state.portal.loadedOnce) {
+      loadPortalLocalConfig();
+    } else if (state.portal.target === "simulator") {
+      handlePortalRefreshStatus(true);
+    }
+  } else if (next === "stage-4") {
+    if (!state.stage2.baseline && getActiveScenario()) {
+      ensureAutoBaselineFromStage2().then(() => renderStage4Setup());
+    } else {
+      renderStage4Setup();
+    }
+  } else if (next === "stage-5") {
     refreshPortalBridgeUI();
     if (!state.portal.loadedOnce) {
       loadPortalLocalConfig();
     }
+    renderStage5();
   }
+
   updateHeaderStatus();
   if (shouldSync) syncUrlState();
 }
@@ -587,9 +826,17 @@ function applyCohort(cohortData) {
   });
 
   const nBlocks = state.blockNames.length;
-  state.subjectsConfig = rosterOnly
-    ? []
-    : buildSuggestedSubjectsConfig(cohortData, nBlocks, Number($("defaultCapInput").value) || 32);
+  const defCap = Number($("defaultCapInput").value) || 32;
+  if (rosterOnly) {
+    if (!state.subjectsConfig.length) {
+      state.subjectsConfig = buildDefaultOfferingsConfig(nBlocks, defCap);
+    }
+  } else {
+    const suggested = buildSuggestedSubjectsConfig(cohortData, nBlocks, defCap);
+    state.subjectsConfig = state.offeringsCustomized
+      ? mergeCustomizedOfferings(suggested, state.subjectsConfig, nBlocks)
+      : suggested;
+  }
 
   // Update header badge & summary line
   const classCounts = cohortData.class_counts || {};
@@ -597,10 +844,17 @@ function applyCohort(cohortData) {
     .map(([cls, cnt]) => `${cls} ${cnt}`)
     .join(", ");
   updateHeaderStatus();
-  $("setupSummaryLine").textContent = rosterOnly
+  const sumTxt = rosterOnly
     ? `${cohortData.filename}: ${cohortData.total_students} roster only (${clsSummary})`
     : `${cohortData.filename}: ${cohortData.total_students} students (${clsSummary})`;
-  $("setupSummaryLine").hidden = false;
+  if ($("setupSummaryLine")) {
+    $("setupSummaryLine").textContent = sumTxt;
+    $("setupSummaryLine").hidden = false;
+  }
+  if ($("r1CohortSummaryLine")) {
+    $("r1CohortSummaryLine").textContent = sumTxt;
+    $("r1CohortSummaryLine").hidden = false;
+  }
 
   // Render choices meta tags
   const rankedCount = countRankedStudents(cohortData);
@@ -665,7 +919,7 @@ function applyCohort(cohortData) {
   }
 
   $("configBand").hidden = false;
-  $("emptyState").hidden = true;
+  $("emptyState").hidden = !rosterOnly;
   $("resultsSection").hidden = true;
   $("btnToggleSetup").hidden = true;
   setSetupCollapsed(false);
@@ -695,6 +949,9 @@ function applyCohort(cohortData) {
   updateScoringTargetLabels();
   renderCustomWeightsBand();
   updateCapacitySummary();
+  renderS1DemandSummary();
+  renderR1OfferingsBar();
+  updateR1CohortBanner();
   refreshPortalBridgeUI();
   if (!rosterOnly) {
     scheduleLocalOfferedSubjectsSync({ immediate: true, force: true });
@@ -1585,6 +1842,7 @@ function renderOrderMeta({ preserveFormulaOpen = false } = {}) {
   el.innerHTML = html;
 
   renderStage1FormulaEditor({ preserveOpen: preserveFormulaOpen });
+  updateR1CohortBanner();
 }
 
 // ---------------------------------------------------------------------------
@@ -1592,7 +1850,12 @@ function renderOrderMeta({ preserveFormulaOpen = false } = {}) {
 // ---------------------------------------------------------------------------
 
 function renderRepeatersUI() {
-  if (!state.cohort) return;
+  if (!state.cohort) {
+    if ($("excludedChecklist")) $("excludedChecklist").innerHTML = `<span class="merit-note">None flagged.</span>`;
+    if ($("excludeStudentSelect")) $("excludeStudentSelect").innerHTML = `<option value="">Load choices first</option>`;
+    if ($("f4RanksGrid")) $("f4RanksGrid").innerHTML = `<span class="merit-note">Load choices to set subject ranks.</span>`;
+    return;
+  }
   const part = getActiveParticipants();
 
   // Badges on summary bar & column headers
@@ -2205,12 +2468,11 @@ function handleBlockCountChange() {
     nextNames.push(state.blockNames[i] || `X${i + 1}`);
   }
   state.blockNames = nextNames;
-  if (state.cohort) {
-    state.subjectsConfig = state.subjectsConfig.map((sc) => ({
-      ...sc,
-      allowed_blocks: Array.from({ length: n }, (_, i) => i),
-    }));
-  }
+  state.subjectsConfig = state.subjectsConfig.map((sc) => ({
+    ...sc,
+    allowed_blocks: Array.from({ length: n }, (_, i) => i),
+  }));
+  state.offeringsCustomized = true;
   renderBlockNameInputs();
   renderSubjectsConfigTable();
   renderChoicesPreview();
@@ -2221,29 +2483,335 @@ function handleBlockCountChange() {
   if (state.results) setStage1ResultsStale(true);
 }
 
+function setMathCapSynced(which, rawVal, { markStale = true } = {}) {
+  const v = parseMathCapInput(rawVal, DEFAULT_MATH_CAP);
+  if (which === "m1") {
+    const changed = state.m1Cap !== v;
+    state.m1Cap = v;
+    state.stage2.m1Cap = v;
+    ["m1CapInput", "r1QuickM1CapInput", "portalM1CapInput", "s2M1CapInput"].forEach((id) => {
+      if ($(id)) $(id).value = String(v);
+    });
+    if (changed && markStale && state.results) setStage1ResultsStale(true);
+  } else {
+    const changed = state.m2Cap !== v;
+    state.m2Cap = v;
+    state.stage2.m2Cap = v;
+    ["m2CapInput", "r1QuickM2CapInput", "portalM2CapInput", "s2M2CapInput"].forEach((id) => {
+      if ($(id)) $(id).value = String(v);
+    });
+    if (changed && markStale && state.results) setStage1ResultsStale(true);
+  }
+  renderS1OfferingsSummaryMeta();
+  renderS1DemandSummary();
+  renderR1OfferingsBar();
+  if (state.stage2.baseline) renderS2SelectedStudentDetails();
+}
+
+function syncAnnouncementInputs(val, sourceId = null) {
+  const txt = String(val ?? "");
+  ["portalAnnouncementInput", "s3AnnouncementInput", "s5AnnouncementInput"].forEach((id) => {
+    if (id !== sourceId && $(id) && $(id).value !== txt) {
+      $(id).value = txt;
+    }
+  });
+}
+
+function syncGlobalBlockRuleButtons() {
+  const spreadBtn = $("btnLayoutSpread");
+  const flexBtn = $("btnLayoutFlexible");
+  if (!spreadBtn || !flexBtn) return;
+  const active = (state.subjectsConfig || []).filter((sc) => Number(sc.max_classes) > 0);
+  const allFlexible = active.length > 0 && active.every((sc) => sc.block_rule === "any");
+  const allSpread = active.length === 0 || active.every((sc) => sc.block_rule !== "any");
+  spreadBtn.setAttribute("aria-pressed", String(allSpread));
+  flexBtn.setAttribute("aria-pressed", String(allFlexible));
+  const blkRange = state.blockNames.length > 1
+    ? `${state.blockNames[0]} to ${state.blockNames[state.blockNames.length - 1]}`
+    : (state.blockNames[0] || "X1");
+  spreadBtn.textContent = `Spread multi-class (${blkRange})`;
+}
+
+function renderS1OfferingsSummaryMeta() {
+  const el = $("s1OfferingsSummaryMeta");
+  if (!el) return;
+  const cfgs = state.subjectsConfig || [];
+  const minClasses = cfgs.reduce((acc, sc) => acc + sc.min_classes, 0);
+  const maxClasses = cfgs.reduce((acc, sc) => acc + sc.max_classes, 0);
+  const minSeats = cfgs.reduce((acc, sc) => acc + sc.min_classes * sc.max_class_size, 0);
+  const maxSeats = cfgs.reduce((acc, sc) => acc + sc.max_classes * sc.max_class_size, 0);
+  const offSubjs = cfgs.filter((sc) => sc.max_classes === 0).map((sc) => sc.subject);
+  const clsTxt = minClasses === maxClasses ? `${minClasses}` : `${minClasses}–${maxClasses}`;
+  const seatTxt = minSeats === maxSeats ? `${minSeats}` : `${minSeats}–${maxSeats}`;
+  const tags = [
+    `<span class="tag">${clsTxt} classes</span>`,
+    `<span class="tag">${seatTxt} seats</span>`,
+    `<span class="tag">M1 ${state.m1Cap}, M2 ${state.m2Cap}</span>`,
+  ];
+  if (offSubjs.length > 0) {
+    tags.push(`<span class="tag tag--off">${escapeHtml(offSubjs.join(", "))} off</span>`);
+  }
+  el.innerHTML = tags.join("");
+}
+
+function renderS1DemandSummary() {
+  const emptyEl = $("emptyState");
+  const contentEl = $("s1DemandContent");
+  const btnCont = $("btnContinueStage2");
+  const fwdMeta = $("s1ForwardMeta");
+  const hasRanked = Boolean(state.cohort && !isCohortRosterOnly(state.cohort) && countRankedStudents(state.cohort) > 0);
+
+  if (emptyEl) emptyEl.hidden = hasRanked;
+  if (contentEl) contentEl.hidden = !hasRanked;
+  if (btnCont) btnCont.disabled = !hasRanked;
+
+  if (!hasRanked) {
+    if (fwdMeta) {
+      fwdMeta.textContent = state.cohort && isCohortRosterOnly(state.cohort)
+        ? "Roster loaded; push to portal and pull submissions to continue"
+        : "Load ranked choices to continue";
+    }
+    return;
+  }
+
+  const part = getActiveParticipants();
+  const activeStudents = part.activeAll;
+  const k = state.blockNames.length;
+  let neededSeats = 0;
+  let m1First = 0;
+  let m2First = 0;
+  let m1Bak = 0;
+  let m2Bak = 0;
+  const ext3Counts = {};
+  const ext4Counts = {};
+  let ext3Students = 0;
+  let ext4Students = 0;
+
+  for (const st of activeStudents) {
+    neededSeats += studentRequiredElectives(st, k);
+    const mc = normalizeMathChoiceClient(st.math_module_choice || st.math_module);
+    if (mc === "M1") m1First += 1;
+    else if (mc === "M2") m2First += 1;
+    else if (mc === "M1>M2") {
+      m1First += 1;
+      m2Bak += 1;
+    } else if (mc === "M2>M1") {
+      m2First += 1;
+      m1Bak += 1;
+    }
+    const e3 = Array.isArray(st.external_3rd) ? st.external_3rd.filter(Boolean) : [];
+    const e4 = Array.isArray(st.external_4th) ? st.external_4th.filter(Boolean) : [];
+    if (e3.length > 0) {
+      ext3Students += 1;
+      e3.forEach((s) => { ext3Counts[s] = (ext3Counts[s] || 0) + 1; });
+    }
+    if (e4.length > 0) {
+      ext4Students += 1;
+      e4.forEach((s) => { ext4Counts[s] = (ext4Counts[s] || 0) + 1; });
+    }
+  }
+
+  const maxSeats = state.subjectsConfig.reduce((acc, sc) => acc + sc.max_classes * sc.max_class_size, 0);
+  const offSubjs = state.subjectsConfig.filter((sc) => sc.max_classes === 0).map((sc) => sc.subject);
+  const kpiEl = $("s1ChoiceKpiRow");
+  if (kpiEl) {
+    const seatDetail = maxSeats < neededSeats ? `Short ${neededSeats - maxSeats}` : `${maxSeats - neededSeats} spare`;
+    kpiEl.innerHTML = `
+      <div class="kpi-item">
+        <span class="kpi-item__label">Active students</span>
+        <span class="kpi-item__value">${activeStudents.length}</span>
+      </div>
+      <div class="kpi-item">
+        <span class="kpi-item__label">Excluded</span>
+        <span class="kpi-item__value">${part.excludedIds.length}</span>
+      </div>
+      <div class="kpi-item">
+        <span class="kpi-item__label">F4 repeaters</span>
+        <span class="kpi-item__value">${part.f4List.length}</span>
+      </div>
+      <div class="kpi-item">
+        <span class="kpi-item__label">Seats needed / cap</span>
+        <span class="kpi-item__value">${neededSeats}/${maxSeats}</span>
+        <span class="kpi-item__detail">${escapeHtml(seatDetail)}</span>
+      </div>
+      <div class="kpi-item">
+        <span class="kpi-item__label">Unoffered</span>
+        <span class="kpi-item__value kpi-item__value--text">${offSubjs.length ? escapeHtml(offSubjs.join(", ")) : "None"}</span>
+      </div>
+    `;
+  }
+
+  const mathBody = $("s1MathDemandBody");
+  if (mathBody) {
+    const mathRows = [
+      { mod: "M1", first: m1First, bak: m1Bak, cap: state.m1Cap },
+      { mod: "M2", first: m2First, bak: m2Bak, cap: state.m2Cap },
+    ];
+    mathBody.innerHTML = mathRows
+      .map((r) => {
+        let statusHtml = `<span class="tag tag--success">Within cap</span>`;
+        if (r.cap === 0) statusHtml = `<span class="tag tag--off">Closed</span>`;
+        else if (r.first > r.cap) statusHtml = `<span class="tag tag--backup">+${r.first - r.cap} over cap</span>`;
+        else if (r.first === 0 && r.bak === 0) statusHtml = `<span class="tag tag--muted">No requests</span>`;
+        return `
+          <tr>
+            <td class="subj-name">${r.mod}</td>
+            <td class="num">${r.first}</td>
+            <td class="num">${r.bak}</td>
+            <td class="num">${r.cap}</td>
+            <td>${statusHtml}</td>
+          </tr>
+        `;
+      })
+      .join("");
+  }
+
+  const extMeta = $("s1ExternalDemandMeta");
+  if (extMeta) {
+    const extTags = [];
+    if (ext3Students > 0) {
+      const detail = Object.entries(ext3Counts).map(([s, n]) => `${s} ${n}`).join(", ");
+      extTags.push(`<span class="tag tag--accent">External 3rd: ${ext3Students} (${escapeHtml(detail)})</span>`);
+    } else {
+      extTags.push(`<span class="tag tag--muted">External 3rd: 0</span>`);
+    }
+    if (ext4Students > 0) {
+      const detail = Object.entries(ext4Counts).map(([s, n]) => `${s} ${n}`).join(", ");
+      extTags.push(`<span class="tag">External 4th: ${ext4Students} (${escapeHtml(detail)})</span>`);
+    } else {
+      extTags.push(`<span class="tag tag--muted">External 4th: 0</span>`);
+    }
+    extMeta.innerHTML = extTags.join("");
+  }
+
+  if (fwdMeta) {
+    const srcLabel = state.cohort.portal_pull ? "Student portal" : escapeHtml(state.cohort.filename || "Imported file");
+    fwdMeta.innerHTML = `${activeStudents.length} active students ready (${srcLabel})`;
+  }
+}
+
+function updateR1CohortBanner() {
+  const banner = $("r1NoCohortBanner");
+  const hasRanked = Boolean(state.cohort && !isCohortRosterOnly(state.cohort) && countRankedStudents(state.cohort) > 0);
+  if (banner) banner.hidden = hasRanked;
+  const runBtn = $("btnRunOptimize");
+  if (runBtn && !state.solving) runBtn.disabled = !hasRanked;
+  const hint = $("r1RunHint");
+  if (hint) {
+    if (!hasRanked) {
+      hint.textContent = "Load ranked choices in Stage 1 first";
+    } else {
+      const ordTxt = state.order && state.order.active ? "Marksheet active" : "Preferences only";
+      const part = getActiveParticipants();
+      hint.textContent = `${part.activeAll.length} students, ${ordTxt}`;
+    }
+  }
+}
+
+function renderR1OfferingsBar() {
+  const chipsEl = $("r1OfferingsChips");
+  const totalsEl = $("r1OfferingsTotals");
+  const gridEl = $("r1QuickSubjectsGrid");
+  if (!chipsEl) return;
+
+  const cfgs = state.subjectsConfig || [];
+  const minClasses = cfgs.reduce((acc, sc) => acc + sc.min_classes, 0);
+  const maxClasses = cfgs.reduce((acc, sc) => acc + sc.max_classes, 0);
+  const minSeats = cfgs.reduce((acc, sc) => acc + sc.min_classes * sc.max_class_size, 0);
+  const maxSeats = cfgs.reduce((acc, sc) => acc + sc.max_classes * sc.max_class_size, 0);
+  if (totalsEl) {
+    const cStr = minClasses === maxClasses ? `${minClasses}` : `${minClasses}–${maxClasses}`;
+    const sStr = minSeats === maxSeats ? `${minSeats}` : `${minSeats}–${maxSeats}`;
+    totalsEl.textContent = `${cStr} classes, ${sStr} seats`;
+  }
+
+  const defCap = Number($("defaultCapInput") && $("defaultCapInput").value) || 32;
+  const allSameCap = cfgs.length > 0 && cfgs.every((sc) => sc.max_class_size === cfgs[0].max_class_size);
+  const capText = allSameCap && cfgs[0] ? `Cap ${cfgs[0].max_class_size}` : `Cap ${defCap}`;
+
+  const subjChips = cfgs.map((sc) => {
+    if (sc.max_classes === 0) {
+      return `<span class="offering-chip offering-chip--off"><span>${escapeHtml(sc.subject)}</span><span class="offering-chip__count">off</span></span>`;
+    }
+    const cnt = sc.min_classes === sc.max_classes ? `${sc.max_classes}` : `${sc.min_classes}–${sc.max_classes}`;
+    return `<span class="offering-chip"><span>${escapeHtml(sc.subject)}</span><span class="offering-chip__count">${cnt}</span></span>`;
+  });
+  subjChips.push(`<span class="offering-chip offering-chip--meta">${escapeHtml(capText)}</span>`);
+  subjChips.push(`<span class="offering-chip offering-chip--meta">M1 ${state.m1Cap}</span>`);
+  subjChips.push(`<span class="offering-chip offering-chip--meta">M2 ${state.m2Cap}</span>`);
+  chipsEl.innerHTML = subjChips.join("");
+
+  if ($("r1QuickCapInput")) $("r1QuickCapInput").value = String(allSameCap && cfgs[0] ? cfgs[0].max_class_size : defCap);
+  if ($("r1QuickM1CapInput")) $("r1QuickM1CapInput").value = String(state.m1Cap);
+  if ($("r1QuickM2CapInput")) $("r1QuickM2CapInput").value = String(state.m2Cap);
+
+  if (gridEl) {
+    gridEl.innerHTML = cfgs
+      .map(
+        (sc, idx) => `
+          <label class="quick-subj-cell${sc.max_classes === 0 ? " is-off" : ""}">
+            <span>${escapeHtml(sc.subject)}</span>
+            <input type="number" class="input input--num" min="0" max="15" value="${sc.max_classes}"
+              data-quick-subj-idx="${idx}" aria-label="${escapeHtml(sc.subject)} classes" inputmode="numeric">
+          </label>
+        `
+      )
+      .join("");
+    gridEl.querySelectorAll("input[data-quick-subj-idx]").forEach((inp) => {
+      inp.addEventListener("change", () => {
+        const idx = Number(inp.dataset.quickSubjIdx);
+        const sc = state.subjectsConfig[idx];
+        if (!sc) return;
+        const wasOff = sc.max_classes === 0;
+        const val = Math.max(0, Math.min(15, parseInt(inp.value, 10) || 0));
+        inp.value = String(val);
+        if (sc.min_classes !== val || sc.max_classes !== val) {
+          sc.min_classes = val;
+          sc.max_classes = val;
+          state.offeringsCustomized = true;
+          if (state.results) setStage1ResultsStale(true);
+        }
+        const nowOff = sc.max_classes === 0;
+        renderSubjectsConfigTable();
+        updateCapacitySummary();
+        renderS1DemandSummary();
+        if (wasOff !== nowOff) {
+          renderChoicesPreview();
+          renderCustomWeightsBand();
+          renderF4RanksGrid();
+          renderF4Table();
+          updateStage1FormulaOffStates();
+          scheduleLocalOfferedSubjectsSync({ immediate: false });
+        }
+      });
+    });
+  }
+}
+
 function renderSubjectsConfigTable() {
-  if (!state.cohort) return;
   const k = state.blockNames.length;
   const topKey = `top_${k}`;
   const tbody = $("subjectsConfigBody");
-  if (isCohortRosterOnly(state.cohort) || state.subjectsConfig.length === 0) {
-    $("thTopK").textContent = "Primary";
-    tbody.innerHTML = `<tr><td colspan="12" class="muted-cell">No ranked subjects loaded yet.</td></tr>`;
-    return;
+  if (!tbody) return;
+  if (!state.subjectsConfig.length) {
+    state.subjectsConfig = buildDefaultOfferingsConfig(k, Number($("defaultCapInput") && $("defaultCapInput").value) || 32);
   }
-  const part = getActiveParticipants();
-  const hasReduced = part.activeAll.some((st) => studentRequiredElectives(st, k) < k);
+  const hasRanked = Boolean(state.cohort && !isCohortRosterOnly(state.cohort) && countRankedStudents(state.cohort) > 0);
+  const part = hasRanked ? getActiveParticipants() : { activeAll: [] };
+  const hasReduced = hasRanked && part.activeAll.some((st) => studentRequiredElectives(st, k) < k);
   const thTopK = $("thTopK");
-  thTopK.textContent = hasReduced ? "Primary" : `Top-${k}`;
-  thTopK.title = hasReduced
-    ? `1st–${rankOrdinal(k)} (1st–${rankOrdinal(Math.max(1, k - 1))} for External-3rd)`
-    : `1st–${rankOrdinal(k)}`;
-  const liveDemand = computeLiveDemand(part.activeAll, state.cohort.subjects || []);
+  if (thTopK) {
+    thTopK.textContent = hasRanked ? (hasReduced ? "Primary" : `Top-${k}`) : "Primary";
+    thTopK.title = hasReduced
+      ? `1st–${rankOrdinal(k)} (1st–${rankOrdinal(Math.max(1, k - 1))} for External-3rd)`
+      : `1st–${rankOrdinal(k)}`;
+  }
+  const liveDemand = hasRanked ? computeLiveDemand(part.activeAll, state.cohort.subjects || []) : {};
 
   tbody.innerHTML = state.subjectsConfig
     .map((sc, idx) => {
-      const d = liveDemand[sc.subject] || state.cohort.demand[sc.subject] || {};
-      const topVal = d[topKey] !== undefined ? d[topKey] : 0;
+      const d = hasRanked ? (liveDemand[sc.subject] || (state.cohort.demand && state.cohort.demand[sc.subject]) || {}) : null;
+      const topVal = d && d[topKey] !== undefined ? d[topKey] : 0;
       const blkChecks = state.blockNames
         .map((bn, bIdx) => {
           const checked = sc.allowed_blocks.includes(bIdx) ? "checked" : "";
@@ -2254,20 +2822,23 @@ function renderSubjectsConfigTable() {
       const isOff = sc.max_classes === 0;
       const isOptional = sc.min_classes === 0 && sc.max_classes > 0;
       const statusBadge = isOff
-        ? ` <span class="tag tag--off" title="Excluded; student ranks shift up automatically">Off</span>`
+        ? ` <span class="tag tag--off" title="Unoffered in school; student ranks shift up automatically">Off</span>`
         : isOptional
           ? ` <span class="tag tag--muted" title="May run 0 to ${sc.max_classes} classes">Optional</span>`
           : "";
+      const minSeat = sc.min_classes * sc.max_class_size;
+      const maxSeat = sc.max_classes * sc.max_class_size;
+      const seatsText = isOff ? "0" : (minSeat === maxSeat ? String(maxSeat) : `${minSeat}–${maxSeat}`);
 
       return `
         <tr class="${isOff ? "is-subject-off" : ""}" data-subj-row="${idx}">
           <td class="subj-name"><span class="subj-cell"><span>${escapeHtml(sc.subject)}</span><span data-subj-badge="${idx}">${statusBadge}</span></span></td>
-          <td class="num">${d["1st"] ?? 0}</td>
-          <td class="num">${d["2nd"] ?? 0}</td>
-          <td class="num">${d["3rd"] ?? 0}</td>
-          <td class="num"><strong>${topVal}</strong></td>
-          <td class="num">${d["4th"] ?? 0}</td>
-          <td class="num">${d["5th"] ?? 0}</td>
+          <td class="num">${d ? (d["1st"] ?? 0) : "—"}</td>
+          <td class="num">${d ? (d["2nd"] ?? 0) : "—"}</td>
+          <td class="num">${d ? (d["3rd"] ?? 0) : "—"}</td>
+          <td class="num">${d ? `<strong>${topVal}</strong>` : "—"}</td>
+          <td class="num">${d ? (d["4th"] ?? 0) : "—"}</td>
+          <td class="num">${d ? (d["5th"] ?? 0) : "—"}</td>
           <td>
             <input type="number" class="input input--num" min="0" max="15" value="${sc.min_classes}"
               aria-label="${escapeHtml(sc.subject)} minimum classes" data-field="min_classes" data-subj-idx="${idx}">
@@ -2280,6 +2851,7 @@ function renderSubjectsConfigTable() {
             <input type="number" class="input input--num" min="1" max="200" value="${sc.max_class_size}"
               aria-label="${escapeHtml(sc.subject)} max class size" data-field="max_class_size" data-subj-idx="${idx}">
           </td>
+          <td class="num" data-subj-seats="${idx}">${seatsText}</td>
           <td>
             <select class="select select--compact" aria-label="${escapeHtml(sc.subject)} placement" data-field="block_rule" data-subj-idx="${idx}">
               <option value="spread" ${sc.block_rule === "spread" ? "selected" : ""}>Spread</option>
@@ -2300,9 +2872,12 @@ function renderSubjectsConfigTable() {
     if (field === "block_rule") {
       if (sc.block_rule !== el.value) {
         sc.block_rule = el.value;
+        state.offeringsCustomized = true;
         if (state.results) setStage1ResultsStale(true);
       }
+      syncGlobalBlockRuleButtons();
       updateCapacitySummary();
+      renderR1OfferingsBar();
       return;
     }
     const rawStr = String(el.value ?? "").trim();
@@ -2328,25 +2903,32 @@ function renderSubjectsConfigTable() {
       const minInp = tbody.querySelector(`input[data-field="min_classes"][data-subj-idx="${idx}"]`);
       if (minInp) minInp.value = String(val);
     }
-    if (
-      state.results &&
-      (sc.min_classes !== prevMin || sc.max_classes !== prevMax || sc.max_class_size !== prevCap)
-    ) {
-      setStage1ResultsStale(true);
+    if (sc.min_classes !== prevMin || sc.max_classes !== prevMax || sc.max_class_size !== prevCap) {
+      state.offeringsCustomized = true;
+      if (state.results) setStage1ResultsStale(true);
     }
     const row = tbody.querySelector(`tr[data-subj-row="${idx}"]`);
     const badgeSlot = tbody.querySelector(`span[data-subj-badge="${idx}"]`);
+    const seatsSlot = tbody.querySelector(`td[data-subj-seats="${idx}"]`);
     const nowOff = sc.max_classes === 0;
     const nowOpt = sc.min_classes === 0 && sc.max_classes > 0;
     if (row) row.classList.toggle("is-subject-off", nowOff);
     if (badgeSlot) {
       badgeSlot.innerHTML = nowOff
-        ? `<span class="tag tag--off" title="Excluded; student ranks shift up automatically">Off</span>`
+        ? `<span class="tag tag--off" title="Unoffered in school; student ranks shift up automatically">Off</span>`
         : nowOpt
           ? `<span class="tag tag--muted" title="May run 0 to ${sc.max_classes} classes">Optional</span>`
           : "";
     }
+    if (seatsSlot) {
+      const mn = sc.min_classes * sc.max_class_size;
+      const mx = sc.max_classes * sc.max_class_size;
+      seatsSlot.textContent = nowOff ? "0" : (mn === mx ? String(mx) : `${mn}–${mx}`);
+    }
+    syncGlobalBlockRuleButtons();
     updateCapacitySummary();
+    renderS1DemandSummary();
+    renderR1OfferingsBar();
     if (wasOff !== nowOff) {
       renderChoicesPreview();
       renderCustomWeightsBand();
@@ -2373,24 +2955,40 @@ function renderSubjectsConfigTable() {
       if (cb.checked) set.add(bIdx);
       else set.delete(bIdx);
       sc.allowed_blocks = Array.from(set).sort((a, b) => a - b);
+      state.offeringsCustomized = true;
       if (state.results) setStage1ResultsStale(true);
       updateCapacitySummary();
+      renderR1OfferingsBar();
     });
   });
+
+  syncGlobalBlockRuleButtons();
+  renderS1OfferingsSummaryMeta();
+  renderR1OfferingsBar();
 }
 
 function updateCapacitySummary() {
-  if (!state.cohort) return;
+  renderS1OfferingsSummaryMeta();
+  const capEl = $("capacityCheckMeta");
+  const r1CapEl = $("r1CapacityMeta");
+  const runBtn = $("btnRunOptimize");
+  if (!state.cohort) {
+    if (capEl) capEl.innerHTML = "";
+    if (r1CapEl) r1CapEl.innerHTML = "";
+    if (runBtn && !state.solving) runBtn.disabled = true;
+    return;
+  }
   const part = getActiveParticipants();
   const students = part.activeAll;
-  const runBtn = $("btnRunOptimize");
   if (isCohortRosterOnly(state.cohort)) {
     const tags = [
       `<span class="tag">${students.length} students</span>`,
       `<span class="tag tag--backup">Roster only</span>`,
     ];
     if (part.excludedIds.length > 0) tags.push(`<span class="tag">-${part.excludedIds.length} excluded</span>`);
-    $("capacityCheckMeta").innerHTML = tags.join("");
+    const html = tags.join("");
+    if (capEl) capEl.innerHTML = html;
+    if (r1CapEl) r1CapEl.innerHTML = html;
     if (runBtn && !state.solving) runBtn.disabled = true;
     return;
   }
@@ -2420,7 +3018,11 @@ function updateCapacitySummary() {
   if (maxSeats < needed) {
     tags.push(`<span class="tag tag--error">Short ${needed - maxSeats} seats</span>`);
   }
-  $("capacityCheckMeta").innerHTML = tags.join("");
+  const html = tags.join("");
+  if (capEl) capEl.innerHTML = html;
+  if (r1CapEl) r1CapEl.innerHTML = html;
+  renderS1DemandSummary();
+  updateR1CohortBanner();
 }
 
 function getOfferedSubjectCount() {
@@ -2713,7 +3315,7 @@ function setSetupCollapsed(collapsed) {
   state.setupCollapsed = collapsed;
   $("setupContent").hidden = collapsed;
   $("btnToggleSetup").setAttribute("aria-expanded", String(!collapsed));
-  $("btnToggleSetup").textContent = collapsed ? "Edit setup" : "Collapse";
+  $("btnToggleSetup").textContent = collapsed ? "Edit setup" : "Collapse setup";
 }
 
 // ---------------------------------------------------------------------------
@@ -2795,6 +3397,7 @@ async function handleRunOptimize() {
     });
 
     state.results = result;
+    state.stage5.savedUpload = null;
     setStage1ResultsStale(false);
     const validSlugs = result.scenarios.map((s) => s.slug);
     if (!state.activeScenarioSlug || !validSlugs.includes(state.activeScenarioSlug)) {
@@ -2808,15 +3411,15 @@ async function handleRunOptimize() {
     $("btnToggleSetup").hidden = false;
     setSetupCollapsed(true);
     renderResults();
+    updateHeaderStatus();
     syncUrlState();
   } catch (err) {
-    $("emptyState").hidden = Boolean(state.results || state.cohort);
     $("resultsSection").hidden = !state.results;
     showAlert("Allocation failed", err.message);
   } finally {
     state.solving = false;
     btn.disabled = Boolean(!state.cohort || isCohortRosterOnly(state.cohort));
-    btn.textContent = "Run allocation";
+    btn.textContent = "Generate 1st round result";
     $("loadingState").hidden = true;
   }
 }
@@ -2956,7 +3559,9 @@ function renderScenarioStrip() {
             </span>
           </button>
           <div class="scenario-card__footer">
-            <button type="button" class="btn btn--sm" data-proceed-slug="${escapeHtml(sc.slug)}">Use for appeals</button>
+            ${active
+              ? `<span class="tag tag--accent">Selected for Stage 3</span>`
+              : `<button type="button" class="btn btn--sm" data-select-stage3-slug="${escapeHtml(sc.slug)}">Use for Stage 3</button>`}
           </div>
         </div>
       `;
@@ -2969,13 +3574,18 @@ function renderScenarioStrip() {
       renderScenarioStrip();
       renderActiveScenarioViews(getActiveScenario());
       refreshPortalBridgeUI();
+      if (state.activeStage === "stage-5") renderStage5();
       syncUrlState();
     });
   });
 
-  strip.querySelectorAll("button[data-proceed-slug]").forEach((btn) => {
+  strip.querySelectorAll("button[data-select-stage3-slug]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      proceedToStage2FromScenario(btn.dataset.proceedSlug);
+      state.activeScenarioSlug = btn.dataset.selectStage3Slug;
+      renderScenarioStrip();
+      renderActiveScenarioViews(getActiveScenario());
+      refreshPortalBridgeUI();
+      syncUrlState();
     });
   });
 }
@@ -3610,9 +4220,11 @@ function getS2MeritInfo(studentId, subjectName) {
 
 function setS2SetupCollapsed(collapsed) {
   state.stage2.setupCollapsed = collapsed;
-  $("s2SetupContent").hidden = collapsed;
-  $("btnS2ToggleSetup").setAttribute("aria-expanded", String(!collapsed));
-  $("btnS2ToggleSetup").textContent = collapsed ? "Edit appeals" : "Collapse";
+  if ($("s2SetupContent")) $("s2SetupContent").hidden = collapsed;
+  if ($("btnS2ToggleSetup")) {
+    $("btnS2ToggleSetup").setAttribute("aria-expanded", String(!collapsed));
+    $("btnS2ToggleSetup").textContent = collapsed ? "Edit rules & overrides" : "Collapse setup";
+  }
 }
 
 function setS2BlockSwapMode(mode) {
@@ -3653,45 +4265,129 @@ async function proceedToStage2FromScenario(slug) {
         : null;
     state.stage2.orderFormulaDraft = createEmptyFormulaDraft();
     applyStage2Baseline(data.baseline, []);
-    setActiveStage("appeals", true);
+    setActiveStage("stage-3", true);
     window.scrollTo({ top: 0, behavior: "smooth" });
   } catch (err) {
-    showAlert("Could not carry scenario to Stage 2", err.message);
+    showAlert("Could not carry scenario to Stage 3", err.message);
   }
+}
+
+function normalizeAppealSource(raw, fallback = "manual") {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "portal" || s === "firebase" || s === "student_portal") return "portal";
+  if (s === "file" || s === "csv" || s === "xlsx" || s === "spreadsheet" || s === "sample") return "file";
+  if (s === "manual") return "manual";
+  return fallback;
+}
+
+function appealSourceBadgeHtml(src) {
+  const norm = normalizeAppealSource(src);
+  if (norm === "portal") return `<span class="tag tag--source-portal">Portal</span>`;
+  if (norm === "file") return `<span class="tag tag--source-file">File</span>`;
+  return `<span class="tag tag--source-manual">Manual</span>`;
+}
+
+function appealMatchKey(ap) {
+  return `${ap.student_id || ""}|${ap.drop_subject || ""}|${ap.add_subject || ""}|${ap.math_appeal || ""}`;
+}
+
+function mergeAppealsWithSource(existing, incoming, source, { replace = false, replaceSource = false } = {}) {
+  const srcNorm = normalizeAppealSource(source);
+  const incomingTagged = (incoming || []).map((ap) => ({
+    ...ap,
+    source: srcNorm,
+    override: ap.override || "auto",
+  }));
+
+  if (replace) {
+    return { merged: incomingTagged, added: incomingTagged.length, updated: 0, skippedDup: 0 };
+  }
+
+  // Preserve overrides from previous rows of the same key
+  const prevOverrideByKey = new Map();
+  for (const ap of existing || []) {
+    if (ap.override && ap.override !== "auto") {
+      prevOverrideByKey.set(appealMatchKey(ap), ap.override);
+    }
+  }
+
+  const base = replaceSource
+    ? (existing || []).filter((ap) => normalizeAppealSource(ap.source) !== srcNorm)
+    : [...(existing || [])];
+
+  const idxByKey = new Map();
+  base.forEach((ap, i) => idxByKey.set(appealMatchKey(ap), i));
+
+  let added = 0;
+  let updated = 0;
+  let skippedDup = 0;
+  for (const ap of incomingTagged) {
+    const k = appealMatchKey(ap);
+    const savedOv = prevOverrideByKey.get(k);
+    if (savedOv && (!ap.override || ap.override === "auto")) {
+      ap.override = savedOv;
+      ap.math_override = savedOv;
+    }
+    if (idxByKey.has(k)) {
+      if (replaceSource) {
+        const ei = idxByKey.get(k);
+        base[ei] = { ...ap, override: base[ei].override || ap.override || "auto" };
+        updated += 1;
+      } else {
+        skippedDup += 1;
+      }
+    } else {
+      idxByKey.set(k, base.length);
+      base.push(ap);
+      added += 1;
+    }
+  }
+  return { merged: base, added, updated, skippedDup };
 }
 
 function applyStage2Baseline(baseline, initialAppeals = null, { preserveFormulaOpen = false } = {}) {
   state.stage2.baseline = baseline;
   state.stage2.capsOverride = {};
   const bMs = (baseline && baseline.math_summary) || {};
-  state.stage2.m1Cap = parseMathCapInput(
+  const m1Init = parseMathCapInput(
     baseline && baseline.m1_cap !== undefined && baseline.m1_cap !== null ? baseline.m1_cap : bMs.m1_cap,
-    DEFAULT_MATH_CAP
+    state.m1Cap ?? DEFAULT_MATH_CAP
   );
-  state.stage2.m2Cap = parseMathCapInput(
+  const m2Init = parseMathCapInput(
     baseline && baseline.m2_cap !== undefined && baseline.m2_cap !== null ? baseline.m2_cap : bMs.m2_cap,
-    DEFAULT_MATH_CAP
+    state.m2Cap ?? DEFAULT_MATH_CAP
   );
-  if ($("s2M1CapInput")) $("s2M1CapInput").value = String(state.stage2.m1Cap);
-  if ($("s2M2CapInput")) $("s2M2CapInput").value = String(state.stage2.m2Cap);
+  setMathCapSynced("m1", m1Init, { markStale: false });
+  setMathCapSynced("m2", m2Init, { markStale: false });
   state.stage2.results = null;
   state.stage2.editingIdx = null;
+  state.stage5.savedUpload = null;
   syncFormulaDraftFromOrder(state.stage2.orderFormulaDraft, baseline ? baseline.order : null);
   if (initialAppeals !== null) {
-    state.stage2.appeals = initialAppeals;
+    const defaultSrc = baseline && baseline.source === "sample" ? "file" : "manual";
+    state.stage2.appeals = (initialAppeals || []).map((ap) => ({
+      ...ap,
+      source: normalizeAppealSource(ap.source, defaultSrc),
+    }));
   }
 
   const srcLabels = {
-    stage1_live: "From Stage 1",
+    stage1_live: "From Stage 2",
     file_upload: "Uploaded file",
     sample: "Sample cohort",
   };
   const srcTag = srcLabels[baseline.source] || baseline.source;
   const cleanLabel = formatScoringLabel(baseline.scenario_label || baseline.filename, baseline.n_blocks);
 
-  $("s2SetupSummaryLine").textContent =
-    `${cleanLabel}: ${baseline.total_students} students (${baseline.block_names.join(", ")})`;
-  $("s2SetupSummaryLine").hidden = false;
+  const summaryText = `${cleanLabel}: ${baseline.total_students} students (${baseline.block_names.join(", ")})`;
+  if ($("s2SetupSummaryLine")) {
+    $("s2SetupSummaryLine").textContent = summaryText;
+    $("s2SetupSummaryLine").hidden = false;
+  }
+  if ($("s4SummaryLine")) {
+    $("s4SummaryLine").textContent = summaryText;
+    $("s4SummaryLine").hidden = false;
+  }
 
   const metaTags = [
     `<span class="tag tag--accent">${escapeHtml(srcTag)}</span>`,
@@ -3718,7 +4414,9 @@ function applyStage2Baseline(baseline, initialAppeals = null, { preserveFormulaO
   } else if (baseline.merit_active) {
     metaTags.push(`<span class="tag">R1 cut-offs loaded</span>`);
   }
-  $("s2BaselineMeta").innerHTML = metaTags.join("");
+  const metaHtml = metaTags.join("");
+  $("s2BaselineMeta").innerHTML = metaHtml;
+  if ($("s4BaselineMeta")) $("s4BaselineMeta").innerHTML = metaHtml;
 
   const warns = baseline.warnings || [];
   if (warns.length > 0) {
@@ -3740,8 +4438,10 @@ function applyStage2Baseline(baseline, initialAppeals = null, { preserveFormulaO
   cancelS2Edit();
   renderS2StudentPicker();
   renderS2QueueTable();
+  renderStage4Setup();
   updateHeaderStatus();
   refreshPortalBridgeUI();
+  if (state.activeStage === "stage-5") renderStage5();
 }
 
 function renderStage2FormulaEditor({ preserveOpen = false } = {}) {
@@ -4035,7 +4735,6 @@ function renderS2SelectedStudentDetails(preset = null) {
     $("s2AddSelect").value = preset.add_subject || "";
     $("s2BackupSelect").value = preset.backup_add || "";
     if (s2MathSel) s2MathSel.value = preset.math_appeal || "";
-    $("s2OverrideSelect").value = preset.override || "auto";
     $("s2NoteInput").value = preset.note || "";
     $("s2Drop2Select").value = preset.drop_subject_2 || "";
     $("s2Add2Select").value = preset.add_subject_2 || "";
@@ -4046,19 +4745,18 @@ function renderS2SelectedStudentDetails(preset = null) {
 
 function cancelS2Edit() {
   state.stage2.editingIdx = null;
-  $("s2EditingBadge").hidden = true;
-  $("btnS2SaveAppeal").textContent = "Add to queue";
-  $("btnS2CancelEdit").hidden = true;
-  $("s2DropSelect").value = "";
-  $("s2AddSelect").value = "";
-  $("s2BackupSelect").value = "";
+  if ($("s2EditingBadge")) $("s2EditingBadge").hidden = true;
+  if ($("btnS2SaveAppeal")) $("btnS2SaveAppeal").textContent = "Add appeal";
+  if ($("btnS2CancelEdit")) $("btnS2CancelEdit").hidden = true;
+  if ($("s2DropSelect")) $("s2DropSelect").value = "";
+  if ($("s2AddSelect")) $("s2AddSelect").value = "";
+  if ($("s2BackupSelect")) $("s2BackupSelect").value = "";
   if ($("s2MathAppealSelect")) $("s2MathAppealSelect").value = "";
-  $("s2OverrideSelect").value = "auto";
-  $("s2NoteInput").value = "";
-  $("s2Drop2Select").value = "";
-  $("s2Add2Select").value = "";
-  $("s2Pair2Disclosure").open = false;
-  $("s2BuilderHelper").textContent = "";
+  if ($("s2NoteInput")) $("s2NoteInput").value = "";
+  if ($("s2Drop2Select")) $("s2Drop2Select").value = "";
+  if ($("s2Add2Select")) $("s2Add2Select").value = "";
+  if ($("s2Pair2Disclosure")) $("s2Pair2Disclosure").open = false;
+  if ($("s2BuilderHelper")) $("s2BuilderHelper").textContent = "";
 }
 
 async function handleS2SaveAppeal() {
@@ -4069,7 +4767,9 @@ async function handleS2SaveAppeal() {
   const add1 = $("s2AddSelect").value;
   const backup1 = $("s2BackupSelect").value || null;
   const mathAppeal = $("s2MathAppealSelect") ? $("s2MathAppealSelect").value : "";
-  const override = $("s2OverrideSelect").value || "auto";
+  const existingEdit = state.stage2.editingIdx !== null ? state.stage2.appeals[state.stage2.editingIdx] : null;
+  const override = existingEdit && existingEdit.override ? existingEdit.override : "auto";
+  const sourceTag = existingEdit && existingEdit.source ? existingEdit.source : "manual";
   const note = $("s2NoteInput").value.trim();
   const drop2 = $("s2Drop2Select").value || null;
   const add2 = $("s2Add2Select").value || null;
@@ -4080,8 +4780,8 @@ async function handleS2SaveAppeal() {
 
   const candidate = {
     appeal_id:
-      state.stage2.editingIdx !== null
-        ? state.stage2.appeals[state.stage2.editingIdx].appeal_id
+      existingEdit
+        ? existingEdit.appeal_id
         : `AP-${String(state.stage2.appeals.length + 1).padStart(3, "0")}`,
     student_id: studentId,
     drop_subject: drop1,
@@ -4104,7 +4804,7 @@ async function handleS2SaveAppeal() {
       helper.textContent = res.validation.errors[0].message;
       return;
     }
-    const cleanItem = res.appeals[0];
+    const cleanItem = { ...res.appeals[0], source: sourceTag };
     if (state.stage2.editingIdx !== null) {
       state.stage2.appeals[state.stage2.editingIdx] = cleanItem;
       cancelS2Edit();
@@ -4118,17 +4818,17 @@ async function handleS2SaveAppeal() {
           (a.math_appeal || "") === (cleanItem.math_appeal || "")
       );
       if (dupIdx >= 0) {
-        state.stage2.appeals[dupIdx] = cleanItem;
-        helper.textContent = "Updated existing matching appeal in queue.";
+        const prevOv = state.stage2.appeals[dupIdx].override || "auto";
+        state.stage2.appeals[dupIdx] = { ...cleanItem, override: prevOv, math_override: prevOv };
+        helper.textContent = "Updated existing matching appeal.";
       } else {
         state.stage2.appeals.push(cleanItem);
-        helper.textContent = "Appeal added to queue.";
+        helper.textContent = "Appeal added to list.";
       }
       $("s2DropSelect").value = "";
       $("s2AddSelect").value = "";
       $("s2BackupSelect").value = "";
       if ($("s2MathAppealSelect")) $("s2MathAppealSelect").value = "";
-      $("s2OverrideSelect").value = "auto";
       $("s2NoteInput").value = "";
       $("s2Drop2Select").value = "";
       $("s2Add2Select").value = "";
@@ -4145,26 +4845,101 @@ async function handleS2SaveAppeal() {
   }
 }
 
+function buildAppealRequestCells(ap, b) {
+  const st = getS2StudentById(ap.student_id);
+  const stMath = st
+    ? (st.assigned_math_module === "M1" || st.assigned_math_module === "M2"
+        ? st.assigned_math_module
+        : st.math_module === "M1" || st.math_module === "M2"
+          ? st.math_module
+          : "")
+    : (ap.round1_math_module || "");
+  const r1TextBase = st
+    ? st.round1_assignments.map((a) => `${a.block}: ${a.is_external ? "Free" : a.subject}`).join(", ")
+    : "";
+  const r1Text = ap.math_appeal ? `${r1TextBase}${r1TextBase ? "; " : ""}Math: ${stMath || "Core"}` : r1TextBase;
+  const hasElec = Boolean(ap.drop_subject && ap.add_subject);
+  const mainMoveHtml = hasElec
+    ? `<div class="subj-name">${escapeHtml(`${formatAppealSubjectDisplay(ap.drop_subject)} to ${formatAppealSubjectDisplay(ap.add_subject)}`)}</div>`
+    : "";
+  const bakHtml = ap.backup_add
+    ? `<div class="merit-note">Backup: ${escapeHtml(formatAppealSubjectDisplay(ap.backup_add))}</div>`
+    : "";
+  const pair2Html =
+    ap.drop_subject_2 && ap.add_subject_2
+      ? `<div class="merit-note">2nd change: ${escapeHtml(formatAppealSubjectDisplay(ap.drop_subject_2))} to ${escapeHtml(formatAppealSubjectDisplay(ap.add_subject_2))}</div>`
+      : "";
+  const mathApLbl = ap.math_appeal
+    ? (ap.math_appeal_display || formatMathAppealText(ap.math_appeal, stMath))
+    : "";
+  const mathApHtml = mathApLbl
+    ? `<div class="${hasElec ? "merit-note" : "subj-name"}"><span class="tag tag--accent">Math</span> ${escapeHtml(mathApLbl)}</div>`
+    : "";
+
+  let meritCell = "—";
+  if (hasElec && b && b.merit_active) {
+    const mi = getS2MeritInfo(ap.student_id, ap.add_subject);
+    if (mi && mi.rank !== null && mi.rank !== undefined) {
+      const rankStr = formatOrderValue(mi.rank, mi.raw, mi.valueType);
+      const cutStr =
+        mi.cutoffRank !== null && mi.cutoffRank !== undefined
+          ? ` / cut ${formatOrderValue(mi.cutoffRank, mi.cutoffRaw, mi.valueType)}`
+          : "";
+      const badge =
+        mi.met === true
+          ? `<span class="tag tag--success">Met R1</span>`
+          : mi.met === false
+            ? `<span class="tag tag--error">Below R1</span>`
+            : "";
+      meritCell = `${escapeHtml(rankStr + cutStr)} ${badge}`;
+    }
+  } else if (ap.math_appeal && st && st.math_order_rank !== null && st.math_order_rank !== undefined) {
+    const mvt = (b && b.math_summary && b.math_summary.math_value_type) || (b && b.merit_value_type);
+    meritCell = escapeHtml(`Math ${formatOrderValue(st.math_order_rank, st.math_raw_score, mvt)}`);
+  }
+
+  return { r1Text, moveHtml: `${mainMoveHtml}${bakHtml}${pair2Html}${mathApHtml}`, meritCell };
+}
+
 function renderS2QueueTable() {
   const b = state.stage2.baseline;
   const tbody = $("s2QueueBody");
   const appeals = state.stage2.appeals;
   const clearBtn = $("btnS2ClearQueue");
-  clearBtn.disabled = appeals.length === 0;
+  if (clearBtn) clearBtn.disabled = appeals.length === 0;
+
+  // Source counts & per-student duplicate counts
+  const srcCounts = { portal: 0, manual: 0, file: 0 };
+  const stuCounts = {};
+  appeals.forEach((a) => {
+    const s = normalizeAppealSource(a.source);
+    srcCounts[s] += 1;
+    stuCounts[a.student_id] = (stuCounts[a.student_id] || 0) + 1;
+  });
+
+  const breakdownEl = $("s3SourceBreakdown");
+  if (breakdownEl) {
+    const bTags = [];
+    if (srcCounts.portal) bTags.push(`<span class="tag tag--source-portal">${srcCounts.portal} portal</span>`);
+    if (srcCounts.manual) bTags.push(`<span class="tag tag--source-manual">${srcCounts.manual} manual</span>`);
+    if (srcCounts.file) bTags.push(`<span class="tag tag--source-file">${srcCounts.file} file</span>`);
+    breakdownEl.innerHTML = bTags.join("");
+  }
 
   if (!appeals.length) {
-    tbody.innerHTML = `
-      <tr>
-        <td colspan="7" class="muted-cell">No appeals queued.</td>
-      </tr>
-    `;
-    $("s2QueueMeta").textContent = "0 appeals queued";
+    if (tbody) {
+      tbody.innerHTML = `
+        <tr>
+          <td colspan="6" class="muted-cell">No appeals collected yet. Pull from Student portal, add inline, or import a file.</td>
+        </tr>
+      `;
+    }
+    if ($("s2QueueMeta")) $("s2QueueMeta").textContent = "0 appeals collected";
+    renderS4OverridesTable();
     return;
   }
 
   const distinctStu = new Set(appeals.map((a) => a.student_id)).size;
-  const forcedAppr = appeals.filter((a) => a.override === "force_approve").length;
-  const forcedRej = appeals.filter((a) => a.override === "force_reject").length;
   const totalPairs = appeals.reduce(
     (acc, a) =>
       acc +
@@ -4173,93 +4948,147 @@ function renderS2QueueTable() {
       (a.math_appeal ? 1 : 0),
     0
   );
+  if ($("s2QueueMeta")) {
+    $("s2QueueMeta").textContent = `${totalPairs} appeal request${totalPairs === 1 ? "" : "s"} across ${distinctStu} student${distinctStu === 1 ? "" : "s"}`;
+  }
+
+  if (tbody) {
+    tbody.innerHTML = appeals
+      .map((ap, idx) => {
+        const { r1Text, moveHtml } = buildAppealRequestCells(ap, b);
+        const dupTag = (stuCounts[ap.student_id] || 0) > 1
+          ? ` <span class="tag tag--dup" title="This student has multiple entries in the appeals list">Duplicate</span>`
+          : "";
+        const rowCls = state.stage2.editingIdx === idx ? ' class="is-active-row"' : "";
+        return `
+          <tr${rowCls}>
+            <td>
+              <div class="subj-name">${escapeHtml(ap.class)} #${ap.num} ${escapeHtml(ap.name)}</div>
+              <div class="merit-note">${escapeHtml(ap.student_id)} ${escapeHtml(ap.chi_name || "")}</div>
+            </td>
+            <td>${appealSourceBadgeHtml(ap.source)}${dupTag}</td>
+            <td class="s2-slots-mono">${escapeHtml(r1Text)}</td>
+            <td>${moveHtml}</td>
+            <td class="s2-reason-cell">${escapeHtml(ap.note || "")}</td>
+            <td>
+              <div class="s2-actions-cell">
+                <button type="button" class="btn btn--sm" data-edit-idx="${idx}">Edit</button>
+                <button type="button" class="btn btn--sm btn--ghost" data-remove-idx="${idx}">Remove</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    tbody.querySelectorAll("button[data-edit-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.editIdx);
+        const ap = state.stage2.appeals[idx];
+        if (!ap) return;
+        state.stage2.editingIdx = idx;
+        $("s2StudentSearch").value = "";
+        renderS2StudentPicker(ap.student_id);
+        renderS2SelectedStudentDetails(ap);
+        $("s2EditingBadge").hidden = false;
+        $("btnS2SaveAppeal").textContent = "Update appeal";
+        $("btnS2CancelEdit").hidden = false;
+        renderS2QueueTable();
+      });
+    });
+
+    tbody.querySelectorAll("button[data-remove-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.removeIdx);
+        state.stage2.appeals.splice(idx, 1);
+        if (state.stage2.editingIdx === idx) cancelS2Edit();
+        else if (state.stage2.editingIdx !== null && state.stage2.editingIdx > idx) {
+          state.stage2.editingIdx -= 1;
+        }
+        renderS2QueueTable();
+        updateHeaderStatus();
+      });
+    });
+  }
+
+  renderS4OverridesTable();
+}
+
+function renderStage4Setup() {
+  const hasBaseline = Boolean(state.stage2.baseline);
+  if ($("s4EmptyState")) $("s4EmptyState").hidden = hasBaseline;
+  if ($("s4SetupPanel")) $("s4SetupPanel").hidden = !hasBaseline;
+  if (!hasBaseline) {
+    if ($("s2ResultsSection")) $("s2ResultsSection").hidden = true;
+    return;
+  }
+  renderS4OverridesTable();
+}
+
+function renderS4OverridesTable() {
+  const b = state.stage2.baseline;
+  const tbody = $("s4OverridesBody");
+  const appeals = state.stage2.appeals;
+  const countTag = $("s4OverrideCountTag");
+  const metaEl = $("s4OverrideMeta");
+  const skipBtn = $("btnS4SkipToRosters");
+
+  if (countTag) {
+    countTag.textContent = `${appeals.length} appeal${appeals.length === 1 ? "" : "s"}`;
+  }
+  if (skipBtn) {
+    skipBtn.hidden = appeals.length > 0 || !b;
+  }
+
+  if (!tbody) return;
+  if (!appeals.length) {
+    tbody.innerHTML = `
+      <tr>
+        <td colspan="7" class="muted-cell">No appeals collected. Generate final result to finalize Round 1 unchanged, or skip to Stage 5: Rosters.</td>
+      </tr>
+    `;
+    if (metaEl) metaEl.textContent = "0 appeals queued";
+    return;
+  }
+
+  const stuCounts = {};
+  appeals.forEach((a) => {
+    stuCounts[a.student_id] = (stuCounts[a.student_id] || 0) + 1;
+  });
+
+  const forcedAppr = appeals.filter((a) => a.override === "force_approve").length;
+  const forcedRej = appeals.filter((a) => a.override === "force_reject").length;
+  const distinctStu = new Set(appeals.map((a) => a.student_id)).size;
   const forcedNote =
     forcedAppr || forcedRej ? `, ${forcedAppr} force approve, ${forcedRej} force reject` : "";
-  $("s2QueueMeta").textContent = `${totalPairs} appeal request${totalPairs === 1 ? "" : "s"} across ${distinctStu} student${distinctStu === 1 ? "" : "s"}${forcedNote}.`;
+  if (metaEl) {
+    metaEl.textContent = `${appeals.length} appeal${appeals.length === 1 ? "" : "s"} across ${distinctStu} student${distinctStu === 1 ? "" : "s"}${forcedNote}`;
+  }
 
   tbody.innerHTML = appeals
     .map((ap, idx) => {
-      const st = getS2StudentById(ap.student_id);
-      const stMath = st
-        ? (st.assigned_math_module === "M1" || st.assigned_math_module === "M2"
-            ? st.assigned_math_module
-            : st.math_module === "M1" || st.math_module === "M2"
-              ? st.math_module
-              : "")
-        : (ap.round1_math_module || "");
-      const r1TextBase = st
-        ? st.round1_assignments.map((a) => `${a.block}: ${a.is_external ? "Free" : a.subject}`).join(", ")
+      const { r1Text, moveHtml, meritCell } = buildAppealRequestCells(ap, b);
+      const dupTag = (stuCounts[ap.student_id] || 0) > 1
+        ? ` <span class="tag tag--dup">Duplicate</span>`
         : "";
-      const r1Text = ap.math_appeal ? `${r1TextBase}${r1TextBase ? "; " : ""}Math: ${stMath || "Core"}` : r1TextBase;
-      const hasElec = Boolean(ap.drop_subject && ap.add_subject);
-      const mainMoveHtml = hasElec
-        ? `<div class="subj-name">${escapeHtml(`${formatAppealSubjectDisplay(ap.drop_subject)} to ${formatAppealSubjectDisplay(ap.add_subject)}`)}</div>`
-        : "";
-      const bakHtml = ap.backup_add
-        ? `<div class="merit-note">Backup: ${escapeHtml(formatAppealSubjectDisplay(ap.backup_add))}</div>`
-        : "";
-      const pair2Html =
-        ap.drop_subject_2 && ap.add_subject_2
-          ? `<div class="merit-note">Pair 2: ${escapeHtml(formatAppealSubjectDisplay(ap.drop_subject_2))} to ${escapeHtml(formatAppealSubjectDisplay(ap.add_subject_2))}</div>`
-          : "";
-      const mathApLbl = ap.math_appeal
-        ? (ap.math_appeal_display || formatMathAppealText(ap.math_appeal, stMath))
-        : "";
-      const mathApHtml = mathApLbl
-        ? `<div class="${hasElec ? "merit-note" : "subj-name"}"><span class="tag tag--accent">Math</span> ${escapeHtml(mathApLbl)}</div>`
-        : "";
-
-      let meritCell = "—";
-      if (hasElec && b && b.merit_active) {
-        const mi = getS2MeritInfo(ap.student_id, ap.add_subject);
-        if (mi && mi.rank !== null && mi.rank !== undefined) {
-          const rankStr = formatOrderValue(mi.rank, mi.raw, mi.valueType);
-          const cutStr =
-            mi.cutoffRank !== null && mi.cutoffRank !== undefined
-              ? ` / cut ${formatOrderValue(mi.cutoffRank, mi.cutoffRaw, mi.valueType)}`
-              : "";
-          const badge =
-            mi.met === true
-              ? `<span class="tag tag--success">Met R1</span>`
-              : mi.met === false
-                ? `<span class="tag tag--error">Below R1</span>`
-                : "";
-          meritCell = `${escapeHtml(rankStr + cutStr)} ${badge}`;
-        }
-      } else if (ap.math_appeal && st && st.math_order_rank !== null && st.math_order_rank !== undefined) {
-        const mvt = (b && b.math_summary && b.math_summary.math_value_type) || (b && b.merit_value_type);
-        meritCell = escapeHtml(`Math ${formatOrderValue(st.math_order_rank, st.math_raw_score, mvt)}`);
-      }
-
-      const rowCls = state.stage2.editingIdx === idx ? ' class="is-active-row"' : "";
       return `
-        <tr${rowCls}>
+        <tr>
           <td>
             <div class="subj-name">${escapeHtml(ap.class)} #${ap.num} ${escapeHtml(ap.name)}</div>
             <div class="merit-note">${escapeHtml(ap.student_id)} ${escapeHtml(ap.chi_name || "")}</div>
           </td>
+          <td>${appealSourceBadgeHtml(ap.source)}${dupTag}</td>
           <td class="s2-slots-mono">${escapeHtml(r1Text)}</td>
-          <td>
-            ${mainMoveHtml}
-            ${bakHtml}
-            ${pair2Html}
-            ${mathApHtml}
-          </td>
+          <td>${moveHtml}</td>
           <td class="num">${meritCell}</td>
           <td>
             <select class="select s2-override-select" aria-label="Override for ${escapeHtml(ap.name)}" data-override-idx="${idx}">
-              <option value="auto" ${ap.override === "auto" ? "selected" : ""}>Auto</option>
+              <option value="auto" ${ap.override === "auto" || !ap.override ? "selected" : ""}>Auto</option>
               <option value="force_approve" ${ap.override === "force_approve" ? "selected" : ""}>Force approve</option>
               <option value="force_reject" ${ap.override === "force_reject" ? "selected" : ""}>Force reject</option>
             </select>
           </td>
           <td class="s2-reason-cell">${escapeHtml(ap.note || "")}</td>
-          <td>
-            <div class="s2-actions-cell">
-              <button type="button" class="btn btn--sm" data-edit-idx="${idx}">Edit</button>
-              <button type="button" class="btn btn--sm btn--ghost" data-remove-idx="${idx}">Remove</button>
-            </div>
-          </td>
         </tr>
       `;
     })
@@ -4270,36 +5099,7 @@ function renderS2QueueTable() {
       const idx = Number(sel.dataset.overrideIdx);
       state.stage2.appeals[idx].override = sel.value;
       state.stage2.appeals[idx].math_override = sel.value;
-      renderS2QueueTable();
-    });
-  });
-
-  tbody.querySelectorAll("button[data-edit-idx]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const idx = Number(btn.dataset.editIdx);
-      const ap = state.stage2.appeals[idx];
-      if (!ap) return;
-      state.stage2.editingIdx = idx;
-      $("s2StudentSearch").value = "";
-      renderS2StudentPicker(ap.student_id);
-      renderS2SelectedStudentDetails(ap);
-      $("s2EditingBadge").hidden = false;
-      $("btnS2SaveAppeal").textContent = "Update appeal";
-      $("btnS2CancelEdit").hidden = false;
-      renderS2QueueTable();
-    });
-  });
-
-  tbody.querySelectorAll("button[data-remove-idx]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const idx = Number(btn.dataset.removeIdx);
-      state.stage2.appeals.splice(idx, 1);
-      if (state.stage2.editingIdx === idx) cancelS2Edit();
-      else if (state.stage2.editingIdx !== null && state.stage2.editingIdx > idx) {
-        state.stage2.editingIdx -= 1;
-      }
-      renderS2QueueTable();
-      updateHeaderStatus();
+      renderS4OverridesTable();
     });
   });
 }
@@ -4405,28 +5205,21 @@ async function handleS2ImportAppealsSource(source) {
     });
 
     const replace = Boolean($("s2ImportReplaceCheck").checked);
-    if (replace) {
-      state.stage2.appeals = res.appeals || [];
-    } else {
-      const existingKeys = new Set(
-        state.stage2.appeals.map((a) => `${a.student_id}|${a.drop_subject}|${a.add_subject}`)
-      );
-      for (const ap of res.appeals || []) {
-        const k = `${ap.student_id}|${ap.drop_subject}|${ap.add_subject}`;
-        if (!existingKeys.has(k)) {
-          existingKeys.add(k);
-          state.stage2.appeals.push(ap);
-        }
-      }
-    }
+    const mergedRes = mergeAppealsWithSource(state.stage2.appeals, res.appeals || [], "file", {
+      replace,
+      replaceSource: false,
+    });
+    state.stage2.appeals = mergedRes.merged;
 
     const val = res.validation;
     const box = $("s2AppealValidationBox");
+    const dupNote = mergedRes.skippedDup ? `, ${mergedRes.skippedDup} duplicate(s) skipped` : "";
     if (val && (val.error_count > 0 || val.warning_count > 0)) {
       box.hidden = false;
       box.classList.toggle("alert--info", val.error_count === 0);
       $("s2AppealValidationTitle").textContent =
         `Imported ${val.valid_count} valid appeal(s)` +
+        dupNote +
         (val.error_count ? `, ${val.error_count} invalid row(s) skipped` : "") +
         (val.warning_count ? `, ${val.warning_count} warning(s)` : "");
       const msgs = [
@@ -4437,7 +5230,7 @@ async function handleS2ImportAppealsSource(source) {
     } else {
       box.hidden = false;
       box.classList.add("alert--info");
-      $("s2AppealValidationTitle").textContent = `Imported ${val ? val.valid_count : 0} valid appeal(s)`;
+      $("s2AppealValidationTitle").textContent = `Imported ${mergedRes.added} appeal(s)${dupNote}`;
       $("s2AppealValidationBody").textContent = "All appeal rows passed strict Round 1 validation.";
     }
 
@@ -4451,20 +5244,25 @@ async function handleS2ImportAppealsSource(source) {
 async function handleS2LoadSample() {
   clearAlert();
   const btn = $("btnS2LoadSample");
-  const origTxt = btn.textContent;
-  btn.disabled = true;
-  btn.innerHTML = `<span class="btn__spinner" aria-hidden="true"></span>Loading sample...`;
+  const origTxt = btn ? btn.textContent : "Sample appeals";
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = `<span class="btn__spinner" aria-hidden="true"></span>Loading sample...`;
+  }
   try {
     const data = await apiJson("/api/stage2/sample");
     state.stage2.orderRawFile = null;
     state.stage2.orderFormulaDraft = createEmptyFormulaDraft();
-    setActiveStage("appeals", true);
+    const stayStage4 = state.activeStage === "stage-4";
     applyStage2Baseline(data.baseline, data.appeals || []);
+    setActiveStage(stayStage4 ? "stage-4" : "stage-3", true);
   } catch (err) {
-    showAlert("Could not load sample Stage 2 appeals", err.message);
+    showAlert("Could not load sample appeals", err.message);
   } finally {
-    btn.disabled = false;
-    btn.textContent = origTxt;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origTxt;
+    }
   }
 }
 
@@ -4478,7 +5276,6 @@ async function handleS2RunOptimize() {
   btn.disabled = true;
   btn.innerHTML = `<span class="btn__spinner" aria-hidden="true"></span>Solving…`;
 
-  $("s2EmptyState").hidden = true;
   $("s2ResultsSection").hidden = true;
   $("s2LoadingState").hidden = false;
   $("s2LoadingMessage").textContent = "Solving appeals…";
@@ -4497,17 +5294,20 @@ async function handleS2RunOptimize() {
       }),
     });
     state.stage2.results = res;
+    state.stage5.savedUpload = null;
+    state.stage5.sourcePref = "auto";
     $("btnS2ToggleSetup").hidden = false;
     setS2SetupCollapsed(true);
     renderStage2Results();
+    updateHeaderStatus();
     syncUrlState();
   } catch (err) {
-    const title = err.status === 409 ? "Conflicting Force Approve overrides or class capacity" : "Stage 2 appeal optimization failed";
+    const title = err.status === 409 ? "Conflicting Force Approve overrides or class capacity" : "Final appeal optimization failed";
     showAlert(title, err.message);
   } finally {
     state.stage2.solving = false;
     btn.disabled = false;
-    btn.textContent = "Run appeals";
+    btn.textContent = "Generate final result";
     $("s2LoadingState").hidden = true;
   }
 }
@@ -5007,14 +5807,21 @@ function triggerStage2ExportDownload(endpoint, extraParams = {}) {
 const PORTAL_FB_SDK_VERSION = "10.14.1";
 
 function showPortalFeedback(title, message, linksHtml = "") {
-  $("portalFeedbackTitle").textContent = title;
-  $("portalFeedbackMessage").textContent = message;
-  $("portalFeedbackLinks").innerHTML = linksHtml;
-  $("portalFeedbackBox").hidden = false;
+  if ($("portalFeedbackTitle")) $("portalFeedbackTitle").textContent = title;
+  if ($("portalFeedbackMessage")) $("portalFeedbackMessage").textContent = message;
+  if ($("portalFeedbackLinks")) $("portalFeedbackLinks").innerHTML = linksHtml;
+  if ($("portalFeedbackBox")) $("portalFeedbackBox").hidden = false;
+  const dlg = $("portalWorkspace");
+  if (dlg && dlg.open && $("portalModalFeedback")) {
+    $("portalModalFeedbackTitle").textContent = title;
+    $("portalModalFeedbackMessage").textContent = message;
+    $("portalModalFeedback").hidden = false;
+  }
 }
 
 function clearPortalFeedback() {
-  $("portalFeedbackBox").hidden = true;
+  if ($("portalFeedbackBox")) $("portalFeedbackBox").hidden = true;
+  if ($("portalModalFeedback")) $("portalModalFeedback").hidden = true;
 }
 
 function setPortalTarget(target) {
@@ -5027,6 +5834,10 @@ function setPortalTarget(target) {
     state.portal.localConfig &&
     state.portal.localConfig.firebaseConfig &&
     state.portal.localConfig.firebaseConfig.projectId;
+  const modePill = isFb ? (pid ? `Firebase (${pid})` : "Live Firebase") : "Simulator";
+  ["s1PortalModeTag", "s3PortalModeTag", "s5PortalModeTag"].forEach((id) => {
+    if ($(id)) $(id).textContent = modePill;
+  });
   const sumEl = $("portalTargetSummary");
   if (sumEl) {
     sumEl.textContent = isFb ? (pid || "Not configured") : "Offline simulator";
@@ -5228,7 +6039,7 @@ function applyPortalConfigToForm(cfg) {
   }
   $("portalS1DeadlineInput").value = isoToDatetimeLocal(ps.stage1Deadline);
   $("portalS2DeadlineInput").value = isoToDatetimeLocal(ps.stage2Deadline);
-  $("portalAnnouncementInput").value = ps.announcement || "";
+  syncAnnouncementInputs(ps.announcement || "");
 
   const tags = [];
   if (fb.projectId) {
@@ -5430,6 +6241,26 @@ function renderPortalStatus(data, statusTarget = state.portal.target) {
 
   if (data.config && data.config.stage) {
     $("portalStageSelect").value = data.config.stage;
+  }
+  if (data.config && typeof data.config.announcement === "string" && !$("portalAnnouncementInput").value) {
+    syncAnnouncementInputs(data.config.announcement);
+  }
+  const s3StatsEl = $("s3PortalAppealStats");
+  if (s3StatsEl) {
+    const apCnt = Number(data.appeals_count || 0);
+    const stgLabel = stageNames[data.stage] || data.stage || "Closed";
+    const rCnt = Number(data.total_roster || 0);
+    s3StatsEl.innerHTML = [
+      `<span class="tag">${escapeHtml(stgLabel)}</span>`,
+      `<span class="tag${apCnt > 0 ? " tag--accent" : ""}">${apCnt} portal appeal${apCnt === 1 ? "" : "s"}</span>`,
+      rCnt > 0 ? `<span class="tag">${rCnt} on roster</span>` : "",
+    ].join("");
+  }
+  const s5PubTag = $("s5PublishStatusTag");
+  if (s5PubTag) {
+    const isFinalPub = data.stage === "final_published" || Boolean(state.stage5.publishedFinalAt);
+    s5PubTag.textContent = isFinalPub ? "Published" : "Not published";
+    s5PubTag.className = isFinalPub ? "tag tag--success" : "tag";
   }
 
   $("portalKpiRow").innerHTML = `
@@ -5689,31 +6520,46 @@ function refreshPortalBridgeUI() {
   renderPortalRosterControls();
 
   const sel = $("portalScenarioSelect");
+  const wrap = $("s3ScenarioPickerWrap");
   const scenarios = (state.results && state.results.scenarios) || [];
-  if (scenarios.length === 0) {
-    sel.innerHTML = `<option value="">Solve Stage 1 first</option>`;
-    sel.disabled = true;
-    $("btnPortalPublishRound1").disabled = true;
-  } else {
-    sel.innerHTML = scenarios
-      .map((s) => `<option value="${escapeHtml(s.slug)}">${escapeHtml(formatScoringLabel(s.label, s.n_blocks))}</option>`)
-      .join("");
-    sel.disabled = false;
-    sel.value = state.activeScenarioSlug || scenarios[0].slug;
-    $("btnPortalPublishRound1").disabled = false;
+  const hasBaseline = Boolean(state.stage2.baseline);
+  if (sel) {
+    if (scenarios.length === 0) {
+      sel.innerHTML = `<option value="">Solve Stage 2 first</option>`;
+      sel.disabled = true;
+      if (wrap) wrap.hidden = true;
+    } else {
+      sel.innerHTML = scenarios
+        .map((s) => `<option value="${escapeHtml(s.slug)}">${escapeHtml(formatScoringLabel(s.label, s.n_blocks))}</option>`)
+        .join("");
+      sel.disabled = false;
+      sel.value = state.activeScenarioSlug || scenarios[0].slug;
+      if (wrap) wrap.hidden = false;
+    }
+  }
+  if ($("btnPortalPublishRound1")) {
+    $("btnPortalPublishRound1").disabled = scenarios.length === 0 && !hasBaseline;
   }
 
-  const hasBaseline = Boolean(state.stage2.baseline);
-  $("btnPortalPullStage2").disabled = !hasBaseline;
-  $("bridgeS2PullMeta").textContent = hasBaseline
-    ? `${state.stage2.baseline.total_students} students ready`
-    : "Needs Round 1 baseline";
+  if ($("btnPortalPullStage2")) $("btnPortalPullStage2").disabled = !hasBaseline;
+  if ($("bridgeS2PullMeta")) {
+    $("bridgeS2PullMeta").textContent = hasBaseline
+      ? `${state.stage2.baseline.total_students} students ready`
+      : "Needs Round 1 baseline";
+  }
 
-  const hasS2Res = Boolean(state.stage2.results);
-  $("btnPortalPublishFinal").disabled = !hasS2Res;
-  $("bridgeS2PubMeta").textContent = hasS2Res
-    ? `${state.stage2.results.summary.granted_appeals}/${state.stage2.results.summary.total_appeals} appeals granted`
-    : "Needs solved appeals";
+  const s5Src = getStage5ActiveSource();
+  if ($("btnPortalPublishFinal")) $("btnPortalPublishFinal").disabled = !s5Src;
+  if ($("bridgeS2PubMeta")) {
+    if (s5Src && s5Src.kind === "final") {
+      const sm = s5Src.payload.summary || {};
+      $("bridgeS2PubMeta").textContent = `${sm.granted_appeals || 0}/${sm.total_appeals || 0} appeals granted`;
+    } else if (s5Src) {
+      $("bridgeS2PubMeta").textContent = `${(s5Src.payload.students || []).length} students (Round 1, no appeals)`;
+    } else {
+      $("bridgeS2PubMeta").textContent = "Needs Round 1 or Final result";
+    }
+  }
 }
 
 async function handlePortalRefreshStatus(silent = false) {
@@ -5861,15 +6707,15 @@ async function handlePortalPullStage1() {
     const invNote = res.invalid_submissions.length
       ? ` Skipped ${res.invalid_submissions.length} invalid submission(s).`
       : "";
-    const ordNote = hadOrder ? " Re-attach your local Master Marksheet in Stage 1 if needed." : "";
+    const ordNote = hadOrder ? " Re-attach your local Master Marksheet in Stage 2 if needed." : "";
     showPortalFeedback(
       "Choices loaded",
       `Pulled ${res.submitted_count}/${res.total_roster} submissions (${res.missing_count} pending).${invNote}${ordNote}`,
-      `${dlLink} <button id="btnJumpToStage1AfterPull" type="button" class="btn btn--primary btn--sm">Open Stage 1</button>`
+      `${dlLink} <button id="btnJumpToStage2AfterPull" type="button" class="btn btn--sm">Go to Stage 2</button>`
     );
-    const jumpBtn = $("btnJumpToStage1AfterPull");
+    const jumpBtn = $("btnJumpToStage2AfterPull");
     if (jumpBtn) {
-      jumpBtn.addEventListener("click", () => setActiveStage("initial", true));
+      jumpBtn.addEventListener("click", () => setActiveStage("stage-2", true));
     }
   } catch (err) {
     showAlert("Could not pull Stage 1 submissions", err.message);
@@ -5880,33 +6726,44 @@ async function handlePortalPublishRound1() {
   clearAlert();
   clearPortalFeedback();
   const scenarios = (state.results && state.results.scenarios) || [];
-  const slug = $("portalScenarioSelect").value;
+  const slug = $("portalScenarioSelect") ? $("portalScenarioSelect").value : "";
   const sc = scenarios.find((s) => s.slug === slug) || getActiveScenario();
-  if (!sc) {
-    showAlert("No scenario selected", "Solve Stage 1 first before publishing Round 1 results.");
+  const bl = state.stage2.baseline;
+  if (!sc && !bl) {
+    showAlert("No Round 1 result", "Solve Stage 2 or upload a Round 1 workbook before publishing.");
     return;
   }
   const reqTarget = state.portal.target;
-  const flip = $("portalFlipRound1Check").checked ? "round1_published" : null;
+  const openAppeals = $("portalFlipRound1Check") ? $("portalFlipRound1Check").checked : true;
+  const flip = openAppeals ? "stage2_open" : "round1_published";
+  const deadlineIso = datetimeLocalToIso($("portalS2DeadlineInput") ? $("portalS2DeadlineInput").value : "");
+  const announce = ($("s3AnnouncementInput") ? $("s3AnnouncementInput").value : $("portalAnnouncementInput").value).trim();
+  syncAnnouncementInputs(announce);
   try {
-    const res = await portalApiPost("/api/portal/publish-round1", {
-      scenario: sc,
+    const payload = {
+      ...(sc ? { scenario: sc } : { baseline: bl }),
       flip_stage: flip,
-    });
-    if (reqTarget === "firebase" && flip && Array.isArray(sc.offered_subjects) && sc.offered_subjects.length > 0) {
-      state.portal.remoteOfferedSubjects = [...sc.offered_subjects];
+      stage2_deadline: deadlineIso,
+      announcement: announce,
+    };
+    const res = await portalApiPost("/api/portal/publish-round1", payload);
+    const pubOffered = (sc && Array.isArray(sc.offered_subjects) && sc.offered_subjects) || (bl && Array.isArray(bl.subjects) && bl.subjects) || [];
+    if (reqTarget === "firebase" && pubOffered.length > 0) {
+      state.portal.remoteOfferedSubjects = [...pubOffered];
       updatePortalSubjectDriftBadge();
     } else if (reqTarget === "simulator") {
-      if (flip && Array.isArray(sc.offered_subjects) && sc.offered_subjects.length > 0) {
-        state.portal.lastSyncedLocalOfferedKey = JSON.stringify(sc.offered_subjects);
+      if (pubOffered.length > 0) {
+        state.portal.lastSyncedLocalOfferedKey = JSON.stringify(pubOffered);
       }
       broadcastPortalChange("round1_published", { stage: flip });
     }
+    const stgMsg = flip === "stage2_open" ? "Portal is now open for Stage 2 appeals." : "Portal set to Round 1 published.";
     showPortalFeedback(
       "Round 1 published",
-      `Published ${res.published_count} timetables from ${formatScoringLabel(res.scenario_label)}.`
+      `Published ${res.published_count} timetables. ${stgMsg}`
     );
     await handlePortalRefreshStatus(true);
+    updateHeaderStatus();
   } catch (err) {
     showAlert("Could not publish Round 1 results", err.message);
   }
@@ -5916,58 +6773,733 @@ async function handlePortalPullStage2() {
   clearAlert();
   clearPortalFeedback();
   if (!state.stage2.baseline) {
-    showAlert("No Round 1 baseline", "Carry a solved Stage 1 scenario to Stage 2 (or upload a Round 1 workbook) first.");
+    showAlert("No Round 1 baseline", "Carry a solved Stage 2 scenario or upload a Round 1 workbook first.");
     return;
   }
   try {
     const res = await portalApiPost("/api/portal/pull-stage2", {
       baseline: state.stage2.baseline,
     });
-    state.stage2.appeals = res.appeals || [];
+    const mergedRes = mergeAppealsWithSource(state.stage2.appeals, res.appeals || [], "portal", {
+      replace: false,
+      replaceSource: true,
+    });
+    state.stage2.appeals = mergedRes.merged;
     cancelS2Edit();
     renderS2QueueTable();
+    updateHeaderStatus();
     const val = res.validation || {};
     const errNote = val.error_count ? ` (${val.error_count} invalid row(s) skipped)` : "";
+    const keepNote = mergedRes.merged.length > (res.appeals || []).length
+      ? ` Merged with ${mergedRes.merged.length - (res.appeals || []).length} manual/file appeal(s).`
+      : "";
     showPortalFeedback(
-      "Appeals loaded",
-      `Pulled ${state.stage2.appeals.length} appeal(s)${errNote}.`,
-      `<button id="btnJumpToStage2AfterPull" type="button" class="btn btn--primary btn--sm">Open Appeals</button>`
+      "Portal appeals pulled",
+      `Loaded ${(res.appeals || []).length} portal appeal(s)${errNote}.${keepNote}`
     );
-    const jumpBtn = $("btnJumpToStage2AfterPull");
-    if (jumpBtn) {
-      jumpBtn.addEventListener("click", () => setActiveStage("appeals", true));
-    }
     await handlePortalRefreshStatus(true);
   } catch (err) {
-    showAlert("Could not pull Stage 2 appeals", err.message);
+    showAlert("Could not pull portal appeals", err.message);
   }
 }
 
 async function handlePortalPublishFinal() {
   clearAlert();
   clearPortalFeedback();
-  if (!state.stage2.results) {
-    showAlert("No Stage 2 results", "Run Stage 2 appeal optimization before publishing final results.");
+  const s5Src = getStage5ActiveSource();
+  if (!s5Src) {
+    showAlert("No result ready", "Generate a Round 1 or Final result before publishing.");
     return;
   }
   const reqTarget = state.portal.target;
-  const flip = $("portalFlipFinalCheck").checked ? "final_published" : null;
+  const flip = $("portalFlipFinalCheck") && $("portalFlipFinalCheck").checked ? "final_published" : null;
+  const announce = ($("s5AnnouncementInput") ? $("s5AnnouncementInput").value : $("portalAnnouncementInput").value).trim();
+  syncAnnouncementInputs(announce);
   try {
-    const res = await portalApiPost("/api/portal/publish-final", {
-      stage2_result: state.stage2.results,
-      baseline: state.stage2.baseline,
+    const body = {
       flip_stage: flip,
-    });
+      announcement: announce,
+    };
+    if (s5Src.kind === "final") {
+      body.stage2_result = s5Src.payload;
+      body.baseline = state.stage2.baseline;
+    } else if (s5Src.kind === "round1") {
+      body.scenario = s5Src.payload;
+    } else {
+      body.baseline = s5Src.payload;
+    }
+    const res = await portalApiPost("/api/portal/publish-final", body);
+    state.stage5.publishedFinalAt = res.published_at || new Date().toISOString();
     if (reqTarget === "simulator") {
       broadcastPortalChange("final_published", { stage: flip });
     }
+    const apNote = s5Src.kind === "final" ? ` (${res.appeals_notified} appeal outcomes)` : " (Round 1, no appeals)";
     showPortalFeedback(
       "Final results published",
-      `Published ${res.published_count} timetables (${res.appeals_notified} appeal outcomes).`
+      `Published ${res.published_count} timetables${apNote}.`
     );
     await handlePortalRefreshStatus(true);
+    renderStage5();
+    updateHeaderStatus();
   } catch (err) {
     showAlert("Could not publish final results", err.message);
+  }
+}
+
+async function handlePortalTestConnection() {
+  clearAlert();
+  clearPortalFeedback();
+  const btn = $("btnPortalTestConnection");
+  const prev = btn ? btn.textContent : "Test connection";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Testing…";
+  }
+  try {
+    const data = await portalApiPost("/api/portal/status", {});
+    renderPortalStatus(data, state.portal.target);
+    const label = state.portal.target === "firebase" ? "Live Firebase" : "Local simulator";
+    showPortalFeedback(
+      "Connection ok",
+      `${label}: ${data.total_roster} roster, ${data.submitted_count} submitted, ${data.appeals_count || 0} appeals.`
+    );
+  } catch (err) {
+    showPortalFeedback("Connection failed", err.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prev;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 5: Clean Next-Year Roster Pack (strictly rank-, merit-, & score-free)
+// ---------------------------------------------------------------------------
+
+function getStage5ActiveSource() {
+  const hasFinal = Boolean(state.stage2.results && (state.stage2.results.students || []).length > 0);
+  const r1Sc = getActiveScenario();
+  const hasR1Sc = Boolean(r1Sc && (r1Sc.students || []).length > 0);
+  const hasBaseline = Boolean(state.stage2.baseline && (state.stage2.baseline.students || []).length > 0);
+  const hasUpload = Boolean(state.stage5.savedUpload && (state.stage5.savedUpload.students || []).length > 0);
+
+  if (state.stage5.sourcePref === "upload" && hasUpload) {
+    return {
+      kind: "upload",
+      label: `Saved file (${state.stage5.savedUpload.filename || "uploaded"})`,
+      shortPill: "Saved file",
+      payload: state.stage5.savedUpload,
+    };
+  }
+  if (state.stage5.sourcePref === "round1" && (hasR1Sc || hasBaseline)) {
+    return hasR1Sc
+      ? { kind: "round1", label: "Round 1 result (no appeals)", shortPill: "Round 1 result (no appeals)", payload: r1Sc }
+      : { kind: "baseline", label: "Round 1 result (no appeals)", shortPill: "Round 1 result (no appeals)", payload: state.stage2.baseline };
+  }
+  if (hasFinal) {
+    return { kind: "final", label: "Final result", shortPill: "Final result", payload: state.stage2.results };
+  }
+  if (hasUpload) {
+    return {
+      kind: "upload",
+      label: `Saved file (${state.stage5.savedUpload.filename || "uploaded"})`,
+      shortPill: "Saved file",
+      payload: state.stage5.savedUpload,
+    };
+  }
+  if (hasR1Sc) {
+    return { kind: "round1", label: "Round 1 result (no appeals)", shortPill: "Round 1 result (no appeals)", payload: r1Sc };
+  }
+  if (hasBaseline) {
+    return { kind: "baseline", label: "Round 1 result (no appeals)", shortPill: "Round 1 result (no appeals)", payload: state.stage2.baseline };
+  }
+  return null;
+}
+
+function buildClientEmailMap() {
+  const map = {};
+  const addList = (list) => {
+    for (const st of list || []) {
+      if (!st) continue;
+      const sid = String(st.id_str ?? st.id ?? st.studentId ?? "").trim().replace(/\.0$/, "");
+      const em = String(st.email || "").trim().toLowerCase();
+      if (sid && em && em.includes("@") && !map[sid]) {
+        map[sid] = em;
+      }
+    }
+  };
+  if (state.cohort) addList(state.cohort.students);
+  if (state.f4Repeaters) addList(state.f4Repeaters);
+  if (state.portal.roster) addList(state.portal.roster.students);
+  if (state.portal.status) addList(state.portal.status.missing_students);
+  return map;
+}
+
+function deriveCleanEmail(st, idStr, emailMap, domain) {
+  const raw = String(st.email || emailMap[idStr] || "").trim().toLowerCase();
+  if (raw && raw.includes("@")) return raw;
+  const dom = String(domain || "wahyan.edu.hk").trim().toLowerCase();
+  const slug = String(idStr || "").toLowerCase().replace(/[^a-z0-9._-]+/g, "");
+  if (!dom || !slug) return "";
+  return `${slug.startsWith("s") ? slug : `s${slug}`}@${dom}`;
+}
+
+const GENERIC_EXT3_RE = /^(?:external(?:\s*\(?\s*3rd\s*\)?)?|free(?:\s*\/\s*external)?)$/i;
+const GENERIC_EXT4_RE = /^(?:external(?:\s*\(?\s*4th\s*\)?)?|extra)$/i;
+
+function formatCleanExternalNote(st) {
+  const parts = [];
+  const e3 = (st.external_3rd || []).map((x) => String(x || "").trim()).filter(Boolean);
+  const e4 = (st.external_4th || []).map((x) => String(x || "").trim()).filter(Boolean);
+  e3.forEach((s) => {
+    if (GENERIC_EXT3_RE.test(s)) parts.push("External elective");
+    else {
+      const clean = s.replace(/\(\s*3rd\s*\)/gi, "").trim();
+      parts.push(clean ? `${clean} (External elective)` : "External elective");
+    }
+  });
+  e4.forEach((s) => {
+    if (GENERIC_EXT4_RE.test(s)) parts.push("Extra elective");
+    else {
+      const clean = s.replace(/\(\s*4th\s*\)/gi, "").trim();
+      parts.push(clean ? `${clean} (Extra elective)` : "Extra elective");
+    }
+  });
+  if (parts.length > 0) return parts.join("; ");
+  const raw = String(st.external_elective || "").trim();
+  if (!raw) return "";
+  if (GENERIC_EXT3_RE.test(raw)) return "External elective";
+  return raw
+    .replace(/\(\s*3rd\s*\)/gi, "(External elective)")
+    .replace(/\(\s*4th\s*\)/gi, "(Extra elective)")
+    .replace(/\bexternal\s+3rd\b/gi, "External elective")
+    .replace(/\bexternal\s+4th\b/gi, "Extra elective");
+}
+
+function isFreeExternalAsgn(asgn) {
+  if (!asgn) return true;
+  if (asgn.is_external || asgn.isExternal) return true;
+  const subj = String(asgn.subject || "").trim();
+  if (!subj) return true;
+  const low = subj.toLowerCase();
+  if (["free", "external", "free / external", "study", "none", "-", "—"].includes(low)) return true;
+  return /\s*\(external\)\s*$/i.test(subj);
+}
+
+function sortCleanStudents(a, b) {
+  const clsCmp = String(a.class || "").localeCompare(String(b.class || ""), undefined, { numeric: true });
+  if (clsCmp !== 0) return clsCmp;
+  const na = parseInt(String(a.num), 10);
+  const nb = parseInt(String(b.num), 10);
+  if (!Number.isNaN(na) && !Number.isNaN(nb) && na !== nb) return na - nb;
+  return String(a.id_str || "").localeCompare(String(b.id_str || ""), undefined, { numeric: true });
+}
+
+function buildCleanRosterDataClient(payload) {
+  const domain = ($("portalDomainInput") && $("portalDomainInput").value.trim()) || "wahyan.edu.hk";
+  const emailMap = buildClientEmailMap();
+  const blockNames = (payload.block_names || []).map((b) => String(b).trim()).filter(Boolean);
+  const blocks = blockNames.length ? blockNames : ["X1", "X2", "X3"];
+
+  const sectionMap = new Map();
+  for (const r of payload.rosters || []) {
+    const rb = String(r.block || "").trim();
+    const rs = String(r.subject || "").trim();
+    const rid = String(r.id_str ?? r.id ?? "").trim().replace(/\.0$/, "");
+    if (rb && rs && rid && !/\s*\(external\)\s*$/i.test(rs)) {
+      sectionMap.set(`${rb}::${rid}`, rs);
+    }
+  }
+
+  const subjOrder = payload.offered_subjects || payload.subjects || [];
+  const subjRank = new Map(subjOrder.map((s, i) => [String(s).trim(), i]));
+  const cmpSubj = (a, b) => {
+    const ba = a.replace(/\s*\(\d+\)\s*$/, "").trim();
+    const bb = b.replace(/\s*\(\d+\)\s*$/, "").trim();
+    const ra = subjRank.has(ba) ? subjRank.get(ba) : (subjRank.has(a) ? subjRank.get(a) : 9999);
+    const rb = subjRank.has(bb) ? subjRank.get(bb) : (subjRank.has(b) ? subjRank.get(b) : 9999);
+    if (ra !== rb) return ra - rb;
+    return a.localeCompare(b);
+  };
+
+  const blockGroups = {};
+  const freeGroups = {};
+  blocks.forEach((bn) => {
+    blockGroups[bn] = {};
+    freeGroups[bn] = [];
+  });
+  const mathGroups = { M1: [], M2: [] };
+  const cleanStudents = [];
+
+  for (const st of payload.students || []) {
+    const idStr = String(st.id_str ?? st.id ?? st.studentId ?? "").trim().replace(/\.0$/, "");
+    const rawMath = "assigned_math_module" in st ? st.assigned_math_module : (st.math_module || "");
+    const mm = String(rawMath || "").trim().toUpperCase();
+    const mathMod = mm === "M1" || mm === "M2" ? mm : "";
+    const ext3 = (st.external_3rd || []).map((x) => String(x || "").trim()).filter(Boolean);
+    const externalNote = formatCleanExternalNote(st);
+    const rawAsgns = st.assignments || st.round1_assignments || [];
+    const byBlock = {};
+    rawAsgns.forEach((a, idx) => {
+      const bn = String((a && a.block) || blocks[idx] || "").trim();
+      if (bn) byBlock[bn] = a;
+    });
+
+    const entry = {
+      class: String(st.class || st.class_name || "").trim(),
+      num: st.num ?? st.class_no ?? "",
+      id_str: idStr,
+      name: String(st.name || "").trim(),
+      chi_name: String(st.chi_name || "").trim(),
+      email: deriveCleanEmail(st, idStr, emailMap, domain),
+      blocks: {},
+      math_module: mathMod,
+      external: externalNote,
+    };
+
+    for (const bn of blocks) {
+      const a = byBlock[bn];
+      if (!a || isFreeExternalAsgn(a)) {
+        let extName = String((a && a.external_subject) || "").trim();
+        if (!extName && a && a.subject && /\s*\(external\)\s*$/i.test(String(a.subject))) {
+          extName = String(a.subject).replace(/\s*\(external\)\s*$/i, "").trim();
+        }
+        if (!extName && ext3.length) {
+          extName = ext3.filter((x) => !GENERIC_EXT3_RE.test(x)).join(", ");
+        }
+        const cleanExtName = extName && !GENERIC_EXT3_RE.test(extName)
+          ? extName.replace(/\(\s*3rd\s*\)/gi, "").trim()
+          : "";
+        entry.blocks[bn] = cleanExtName ? `Free (${cleanExtName})` : "Free / External";
+        freeGroups[bn].push(entry);
+      } else {
+        const subjLbl = sectionMap.get(`${bn}::${idStr}`) || String(a.subject || "").trim();
+        entry.blocks[bn] = subjLbl;
+        if (!blockGroups[bn][subjLbl]) blockGroups[bn][subjLbl] = [];
+        blockGroups[bn][subjLbl].push(entry);
+      }
+    }
+
+    if (mathMod === "M1" || mathMod === "M2") {
+      mathGroups[mathMod].push(entry);
+    }
+    cleanStudents.push(entry);
+  }
+
+  cleanStudents.sort(sortCleanStudents);
+
+  const groups = [];
+  for (const bn of blocks) {
+    for (const subjLbl of Object.keys(blockGroups[bn]).sort(cmpSubj)) {
+      const members = [...blockGroups[bn][subjLbl]].sort(sortCleanStudents);
+      groups.push({
+        key: `${bn}::${subjLbl}`,
+        block: bn,
+        subject: subjLbl,
+        label: `${bn} - ${subjLbl}`,
+        isFree: false,
+        students: members,
+      });
+    }
+    if (freeGroups[bn].length > 0) {
+      groups.push({
+        key: `${bn}::__FREE__`,
+        block: bn,
+        subject: "Free / External",
+        label: `${bn} - Free / External`,
+        isFree: true,
+        students: [...freeGroups[bn]].sort(sortCleanStudents),
+      });
+    }
+  }
+  for (const mod of ["M1", "M2"]) {
+    if (mathGroups[mod].length > 0) {
+      groups.push({
+        key: `Ext Math::${mod}`,
+        block: "Ext Math",
+        subject: mod,
+        label: `Ext Math - ${mod}`,
+        isFree: false,
+        students: [...mathGroups[mod]].sort(sortCleanStudents),
+      });
+    }
+  }
+
+  return {
+    blockNames: blocks,
+    students: cleanStudents,
+    groups,
+    m1Count: mathGroups.M1.length,
+    m2Count: mathGroups.M2.length,
+    emailMap,
+  };
+}
+
+function setActiveS5Tab(tabName) {
+  state.stage5.activeTab = tabName === "master" ? "master" : "groups";
+  const isMaster = state.stage5.activeTab === "master";
+  if ($("s5TabGroups")) $("s5TabGroups").setAttribute("aria-selected", String(!isMaster));
+  if ($("s5TabMaster")) $("s5TabMaster").setAttribute("aria-selected", String(isMaster));
+  if ($("s5PanelGroups")) $("s5PanelGroups").hidden = isMaster;
+  if ($("s5PanelMaster")) $("s5PanelMaster").hidden = !isMaster;
+}
+
+function renderStage5() {
+  const src = getStage5ActiveSource();
+  const pill = $("s5SourcePill");
+  const meta = $("s5SourceMeta");
+  const emptyEl = $("s5EmptyState");
+  const panelEl = $("s5RosterPanel");
+  const toggleWrap = $("s5SourceToggleWrap");
+  const pubTag = $("s5PublishStatusTag");
+  const auditBtn = $("btnS5DownloadFullAudit");
+
+  const hasFinal = Boolean(state.stage2.results && (state.stage2.results.students || []).length > 0);
+  const hasRound1 = Boolean(getActiveScenario() || state.stage2.baseline);
+  if (toggleWrap) {
+    toggleWrap.hidden = !(hasFinal && hasRound1);
+    if ($("btnS5SourceFinal")) $("btnS5SourceFinal").setAttribute("aria-pressed", String(Boolean(src && src.kind === "final")));
+    if ($("btnS5SourceRound1")) $("btnS5SourceRound1").setAttribute("aria-pressed", String(Boolean(src && (src.kind === "round1" || src.kind === "baseline"))));
+  }
+
+  const isPublished = Boolean(
+    state.stage5.publishedFinalAt ||
+    (state.portal.status && state.portal.status.stage === "final_published")
+  );
+  if (pubTag) {
+    pubTag.textContent = isPublished ? "Published" : "Not published";
+    pubTag.className = isPublished ? "tag tag--success" : "tag";
+  }
+
+  if (!src) {
+    if (pill) {
+      pill.textContent = "No result loaded";
+      pill.className = "tag";
+    }
+    if (meta) meta.innerHTML = `<span class="tag">No result loaded</span>`;
+    if (emptyEl) emptyEl.hidden = false;
+    if (panelEl) panelEl.hidden = true;
+    refreshPortalBridgeUI();
+    return;
+  }
+
+  const data = buildCleanRosterDataClient(src.payload);
+  state.stage5._lastData = data;
+  const year = ($("portalYearInput") && $("portalYearInput").value.trim()) || "2026-2027";
+
+  if (pill) {
+    pill.textContent = src.shortPill;
+    pill.className = src.kind === "final" ? "tag tag--success" : "tag tag--accent";
+  }
+  if (meta) {
+    const tags = [
+      `<span class="tag ${src.kind === "final" ? "tag--success" : "tag--accent"}">${escapeHtml(src.label)}</span>`,
+      `<span class="tag">${data.students.length} students</span>`,
+      `<span class="tag">${data.groups.length} teaching groups</span>`,
+      `<span class="tag">${escapeHtml(data.blockNames.join(", "))}</span>`,
+    ];
+    if (data.m1Count || data.m2Count) {
+      tags.push(`<span class="tag">M1 ${data.m1Count}, M2 ${data.m2Count}</span>`);
+    }
+    meta.innerHTML = tags.join("");
+  }
+
+  if ($("s5RosterSubline")) {
+    $("s5RosterSubline").textContent = `${year} (${src.label})`;
+  }
+  if (auditBtn) {
+    const canAudit = src.kind === "final" || (src.kind === "round1" && Boolean(state.results));
+    auditBtn.disabled = !canAudit;
+    auditBtn.title = canAudit
+      ? "Download full allocation committee audit workbook (includes preference ranks and marks)"
+      : "Full audit requires an in-session Stage 2 or Stage 4 solve";
+  }
+
+  if (emptyEl) emptyEl.hidden = true;
+  if (panelEl) panelEl.hidden = false;
+
+  if ($("s5KpiRow")) {
+    $("s5KpiRow").innerHTML = `
+      <div class="kpi-item">
+        <span class="kpi-item__label">Students</span>
+        <span class="kpi-item__value">${data.students.length}</span>
+      </div>
+      <div class="kpi-item">
+        <span class="kpi-item__label">Teaching groups</span>
+        <span class="kpi-item__value">${data.groups.length}</span>
+      </div>
+      <div class="kpi-item">
+        <span class="kpi-item__label">Blocks</span>
+        <span class="kpi-item__value kpi-item__value--text">${escapeHtml(data.blockNames.join(", "))}</span>
+      </div>
+      <div class="kpi-item">
+        <span class="kpi-item__label">Ext Math M1</span>
+        <span class="kpi-item__value">${data.m1Count}</span>
+      </div>
+      <div class="kpi-item">
+        <span class="kpi-item__label">Ext Math M2</span>
+        <span class="kpi-item__value">${data.m2Count}</span>
+      </div>
+    `;
+  }
+
+  // Populate block filter
+  const blkSel = $("s5BlockFilterSelect");
+  if (blkSel) {
+    const blocksPresent = [...data.blockNames];
+    if (data.m1Count || data.m2Count) blocksPresent.push("Ext Math");
+    const prevBlk = state.stage5.selectedBlock;
+    blkSel.innerHTML = [
+      `<option value="all">All blocks</option>`,
+      ...blocksPresent.map((bn) => `<option value="${escapeHtml(bn)}">${escapeHtml(bn)}</option>`),
+    ].join("");
+    state.stage5.selectedBlock = prevBlk === "all" || blocksPresent.includes(prevBlk) ? prevBlk : "all";
+    blkSel.value = state.stage5.selectedBlock;
+  }
+
+  // Populate master class filter
+  const clsSel = $("s5MasterClassSelect");
+  if (clsSel) {
+    const classes = [];
+    const seen = new Set();
+    for (const st of data.students) {
+      if (st.class && !seen.has(st.class)) {
+        seen.add(st.class);
+        classes.push(st.class);
+      }
+    }
+    const prevCls = clsSel.value || "all";
+    clsSel.innerHTML = [
+      `<option value="all">All classes</option>`,
+      ...classes.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`),
+    ].join("");
+    clsSel.value = prevCls === "all" || seen.has(prevCls) ? prevCls : "all";
+  }
+
+  setActiveS5Tab(state.stage5.activeTab);
+  renderStage5GroupView(data);
+  renderStage5MasterView(data);
+  refreshPortalBridgeUI();
+}
+
+function renderStage5GroupView(dataArg = null) {
+  const data = dataArg || state.stage5._lastData;
+  if (!data) return;
+  const blkFilter = state.stage5.selectedBlock || "all";
+  const visibleGroups = blkFilter === "all"
+    ? data.groups
+    : data.groups.filter((g) => g.block === blkFilter);
+
+  if (state.stage5.selectedGroup !== "all" && !visibleGroups.some((g) => g.key === state.stage5.selectedGroup)) {
+    state.stage5.selectedGroup = "all";
+  }
+
+  const grpSel = $("s5GroupSelect");
+  if (grpSel) {
+    grpSel.innerHTML = [
+      `<option value="all">All groups (${visibleGroups.length})</option>`,
+      ...visibleGroups.map(
+        (g) => `<option value="${escapeHtml(g.key)}">${escapeHtml(g.label)} (${g.students.length})</option>`
+      ),
+    ].join("");
+    grpSel.value = state.stage5.selectedGroup;
+  }
+
+  const chipBar = $("s5GroupChipBar");
+  if (chipBar) {
+    const allChip = `<button type="button" class="group-chip" data-s5-group="all" aria-pressed="${state.stage5.selectedGroup === "all"}">All groups <span class="group-chip__count">${visibleGroups.length}</span></button>`;
+    const itemChips = visibleGroups
+      .map(
+        (g) => `<button type="button" class="group-chip" data-s5-group="${escapeHtml(g.key)}" aria-pressed="${state.stage5.selectedGroup === g.key}">${escapeHtml(g.label)} <span class="group-chip__count">${g.students.length}</span></button>`
+      )
+      .join("");
+    chipBar.innerHTML = allChip + itemChips;
+    chipBar.querySelectorAll("button[data-s5-group]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.stage5.selectedGroup = btn.dataset.s5Group;
+        renderStage5GroupView(data);
+      });
+    });
+  }
+
+  const q = (($("s5GroupSearchInput") && $("s5GroupSearchInput").value) || "").trim().toLowerCase();
+  const activeGroups = state.stage5.selectedGroup === "all"
+    ? visibleGroups
+    : visibleGroups.filter((g) => g.key === state.stage5.selectedGroup);
+
+  const flatRows = [];
+  for (const g of activeGroups) {
+    for (const st of g.students) {
+      if (q) {
+        const hay = `${g.label} ${st.class} #${st.num} ${st.id_str} ${st.name} ${st.chi_name} ${st.email}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      flatRows.push({ g, st });
+    }
+  }
+
+  if ($("s5GroupCount")) {
+    $("s5GroupCount").textContent = `${flatRows.length} seat assignment${flatRows.length === 1 ? "" : "s"}`;
+  }
+
+  const tbody = $("s5GroupTableBody");
+  if (!tbody) return;
+  if (flatRows.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="9" class="muted-cell">No matching teaching group entries.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = flatRows
+    .map(
+      ({ g, st }) => `
+        <tr>
+          <td>${escapeHtml(g.block)}</td>
+          <td class="subj-name">${escapeHtml(g.subject)}</td>
+          <td>${escapeHtml(st.class)}</td>
+          <td class="num">${escapeHtml(st.num)}</td>
+          <td class="num">${escapeHtml(st.id_str)}</td>
+          <td>${escapeHtml(st.name)}</td>
+          <td>${escapeHtml(st.chi_name)}</td>
+          <td class="s2-slots-mono">${escapeHtml(st.email)}</td>
+          <td>${escapeHtml(g.isFree ? st.external : "")}</td>
+        </tr>
+      `
+    )
+    .join("");
+}
+
+function renderStage5MasterView(dataArg = null) {
+  const data = dataArg || state.stage5._lastData;
+  if (!data) return;
+  const thead = $("s5MasterTableHead");
+  const tbody = $("s5MasterTableBody");
+  if (!thead || !tbody) return;
+
+  thead.innerHTML = `
+    <tr>
+      <th scope="col">Class</th>
+      <th scope="col" class="num">#</th>
+      <th scope="col" class="num">ID</th>
+      <th scope="col">Name</th>
+      <th scope="col">姓名</th>
+      <th scope="col">Email</th>
+      ${data.blockNames.map((bn) => `<th scope="col">${escapeHtml(bn)}</th>`).join("")}
+      <th scope="col">Mathematics module</th>
+      <th scope="col">External</th>
+    </tr>
+  `;
+
+  const clsFilter = ($("s5MasterClassSelect") && $("s5MasterClassSelect").value) || "all";
+  const q = (($("s5MasterSearchInput") && $("s5MasterSearchInput").value) || "").trim().toLowerCase();
+  const filtered = data.students.filter((st) => {
+    if (clsFilter !== "all" && st.class !== clsFilter) return false;
+    if (!q) return true;
+    const hay = `${st.class} #${st.num} ${st.id_str} ${st.name} ${st.chi_name} ${st.email} ${Object.values(st.blocks).join(" ")} ${st.math_module} ${st.external}`.toLowerCase();
+    return hay.includes(q);
+  });
+
+  if ($("s5MasterCount")) {
+    $("s5MasterCount").textContent = filtered.length === data.students.length
+      ? `${data.students.length} students`
+      : `${filtered.length} of ${data.students.length}`;
+  }
+
+  const colSpan = 8 + data.blockNames.length;
+  if (filtered.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="${colSpan}" class="muted-cell">No matching students.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = filtered
+    .map(
+      (st) => `
+        <tr>
+          <td>${escapeHtml(st.class)}</td>
+          <td class="num">${escapeHtml(st.num)}</td>
+          <td class="num">${escapeHtml(st.id_str)}</td>
+          <td>${escapeHtml(st.name)}</td>
+          <td>${escapeHtml(st.chi_name)}</td>
+          <td class="s2-slots-mono">${escapeHtml(st.email)}</td>
+          ${data.blockNames.map((bn) => `<td>${escapeHtml(st.blocks[bn] || "")}</td>`).join("")}
+          <td>${st.math_module ? `<span class="tag tag--accent">${escapeHtml(st.math_module)}</span>` : ""}</td>
+          <td>${escapeHtml(st.external || "")}</td>
+        </tr>
+      `
+    )
+    .join("");
+}
+
+async function handleS5RosterExport(fmt) {
+  const src = getStage5ActiveSource();
+  if (!src) {
+    showAlert("No result ready", "Load or generate an allocation result before downloading rosters.");
+    return;
+  }
+  clearAlert();
+  const schoolYear = ($("portalYearInput") && $("portalYearInput").value.trim()) || "2026-2027";
+  const schoolDomain = ($("portalDomainInput") && $("portalDomainInput").value.trim()) || "wahyan.edu.hk";
+  const emails = buildClientEmailMap();
+  const body = {
+    format: fmt,
+    school_year: schoolYear,
+    school_domain: schoolDomain,
+    source_label: src.label,
+    emails,
+  };
+  if (src.kind === "final") body.stage2_result = src.payload;
+  else if (src.kind === "round1") body.scenario = src.payload;
+  else body.baseline = src.payload;
+
+  try {
+    const resp = await fetch("/api/rosters/export", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) {
+      let msg = `Export failed (${resp.status})`;
+      try {
+        const errJson = await resp.json();
+        if (errJson && errJson.error) msg = errJson.error;
+      } catch (_) {
+        // fallback message
+      }
+      throw new Error(msg);
+    }
+    const blob = await resp.blob();
+    const disp = resp.headers.get("Content-Disposition") || "";
+    const fnMatch = disp.match(/filename="?([^"]+)"?/i);
+    const defaultName = fmt === "zip"
+      ? `Next_Year_Teaching_Groups_${schoolYear}.zip`
+      : `Next_Year_Roster_Pack_${schoolYear}.xlsx`;
+    const filename = (fnMatch && fnMatch[1]) || defaultName;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch (err) {
+    showAlert("Roster export failed", err.message);
+  }
+}
+
+async function handleS5UploadSavedResult(file) {
+  clearAlert();
+  try {
+    const b64 = await readFileAsBase64(file);
+    const data = await apiJson("/api/stage2/parse-round1", {
+      method: "POST",
+      body: JSON.stringify({ filename: file.name, content_base64: b64 }),
+    });
+    state.stage5.savedUpload = data.baseline;
+    state.stage5.sourcePref = "upload";
+    renderStage5();
+    updateHeaderStatus();
+  } catch (err) {
+    showAlert("Could not parse saved allocation file", err.message);
   }
 }
 
@@ -6046,14 +7578,78 @@ async function handleSimSeedDemo(kind) {
 function init() {
   readInitialUrlState();
 
-  $("btnStage1").addEventListener("click", () => setActiveStage("initial", true));
-  $("btnStage2").addEventListener("click", () => setActiveStage("appeals", true));
-  $("btnStagePortal").addEventListener("click", () => setActiveStage("portal", true));
-  $("btnS2BackToStage1").addEventListener("click", () => setActiveStage("initial", true));
+  // --- 5-stage free-jump stepper & hash routing ---
+  $("btnStage1").addEventListener("click", () => setActiveStage("stage-1", true));
+  $("btnStage2").addEventListener("click", () => setActiveStage("stage-2", true));
+  $("btnStage3").addEventListener("click", () => setActiveStage("stage-3", true));
+  $("btnStage4").addEventListener("click", () => setActiveStage("stage-4", true));
+  $("btnStage5").addEventListener("click", () => setActiveStage("stage-5", true));
+  window.addEventListener("hashchange", () => {
+    const h = String(window.location.hash || "").replace(/^#/, "").trim();
+    if (!h) return;
+    if (h === "portal") {
+      openPortalSettingsModal();
+      return;
+    }
+    const target = normalizeStageId(h);
+    if (target !== state.activeStage) {
+      setActiveStage(target, false);
+    }
+  });
+
+  // --- Portal settings native <dialog> ---
+  $("btnStagePortal").addEventListener("click", openPortalSettingsModal);
+  $("btnClosePortalModal").addEventListener("click", closePortalSettingsModal);
+  document.querySelectorAll("[data-open-portal-settings]").forEach((btn) => {
+    btn.addEventListener("click", openPortalSettingsModal);
+  });
+  const portalDlg = $("portalWorkspace");
+  if (portalDlg) {
+    portalDlg.addEventListener("click", (e) => {
+      if (e.target === portalDlg) closePortalSettingsModal();
+    });
+    portalDlg.addEventListener("close", () => {
+      if ($("btnStagePortal")) $("btnStagePortal").setAttribute("aria-expanded", "false");
+    });
+  }
+
+  // --- Stage forward & back navigation CTAs ---
+  $("btnContinueStage2").addEventListener("click", () => {
+    setActiveStage("stage-2", true);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+  $("btnR1BackToStage1").addEventListener("click", () => setActiveStage("stage-1", true));
+  $("btnR1LoadSample").addEventListener("click", handleLoadSample);
+  $("btnEditOfferingsStage1").addEventListener("click", () => {
+    setActiveStage("stage-1", true);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+  $("btnS2BackToStage1").addEventListener("click", () => setActiveStage("stage-2", true));
+  $("btnProceedStage4").addEventListener("click", () => {
+    setActiveStage("stage-4", true);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+  $("btnS4BackToStage3").addEventListener("click", () => setActiveStage("stage-3", true));
+  $("btnS4GoStage3").addEventListener("click", () => setActiveStage("stage-3", true));
+  $("btnS4LoadSample").addEventListener("click", handleS2LoadSample);
+  $("btnS4SkipToRosters").addEventListener("click", () => {
+    setActiveStage("stage-5", true);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+  $("btnProceedStage5").addEventListener("click", () => {
+    state.stage5.sourcePref = "final";
+    setActiveStage("stage-5", true);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+  $("btnS5GoStage2").addEventListener("click", () => setActiveStage("stage-2", true));
+  $("btnS5LoadSample").addEventListener("click", async () => {
+    await handleLoadSample();
+    setActiveStage("stage-2", true);
+  });
 
   $("btnDismissAlert").addEventListener("click", clearAlert);
   $("btnLoadSampleTop").addEventListener("click", () => {
-    if (state.activeStage === "appeals") handleS2LoadSample();
+    if (state.activeStage === "stage-3" || state.activeStage === "stage-4") handleS2LoadSample();
     else handleLoadSample();
   });
   $("btnLoadSampleEmpty").addEventListener("click", handleLoadSample);
@@ -6063,10 +7659,53 @@ function init() {
     if (sc) proceedToStage2FromScenario(sc.slug);
   });
 
+  // --- Stage 1 source switch (Import file vs Student portal) ---
+  $("btnSourceFile").addEventListener("click", () => setS1SourceMode("file"));
+  $("btnSourcePortal").addEventListener("click", () => setS1SourceMode("portal"));
+
+  // --- Stage 1 global block layout toggle ---
+  const applyGlobalBlockRule = (rule) => {
+    let changed = false;
+    state.subjectsConfig.forEach((sc) => {
+      if (sc.block_rule !== rule) {
+        sc.block_rule = rule;
+        changed = true;
+      }
+    });
+    state.offeringsCustomized = true;
+    if (changed && state.results) setStage1ResultsStale(true);
+    renderSubjectsConfigTable();
+    updateCapacitySummary();
+  };
+  $("btnLayoutSpread").addEventListener("click", () => applyGlobalBlockRule("spread"));
+  $("btnLayoutFlexible").addEventListener("click", () => applyGlobalBlockRule("any"));
+
+  // --- Stage 2 compact offerings quick-edit drawer ---
+  $("btnToggleQuickOfferings").addEventListener("click", () => {
+    state.quickOfferingsOpen = !state.quickOfferingsOpen;
+    $("r1QuickOfferingsDrawer").hidden = !state.quickOfferingsOpen;
+    $("btnToggleQuickOfferings").setAttribute("aria-expanded", String(state.quickOfferingsOpen));
+    $("btnToggleQuickOfferings").textContent = state.quickOfferingsOpen ? "Hide edit" : "Quick edit";
+  });
+  $("r1QuickCapInput").addEventListener("change", () => {
+    const cap = Math.max(1, Math.min(200, parseInt($("r1QuickCapInput").value, 10) || 32));
+    $("r1QuickCapInput").value = String(cap);
+    $("defaultCapInput").value = String(cap);
+    state.subjectsConfig.forEach((sc) => {
+      sc.max_class_size = cap;
+    });
+    state.offeringsCustomized = true;
+    if (state.results) setStage1ResultsStale(true);
+    renderSubjectsConfigTable();
+    updateCapacitySummary();
+  });
+
+  // --- File dropzones ---
   wireDropzone($("choicesDropzone"), $("choicesFileInput"), handleChoicesUpload);
   wireDropzone($("orderDropzone"), $("orderFileInput"), handleOrderUpload);
   wireDropzone($("f4Dropzone"), $("f4FileInput"), handleF4FileUpload);
   wireDropzone($("portalRosterDropzone"), $("portalRosterFileInput"), handlePortalRosterUpload);
+  wireDropzone($("s5UploadDropzone"), $("s5UploadFileInput"), handleS5UploadSavedResult);
 
   $("choicesPreviewClassSelect").addEventListener("change", renderChoicesPreview);
   $("choicesPreviewSearchInput").addEventListener("input", renderChoicesPreview);
@@ -6107,18 +7746,32 @@ function init() {
 
   $("blockCountSelect").addEventListener("change", handleBlockCountChange);
   $("btnApplyDefaultCap").addEventListener("click", () => {
-    const cap = Math.max(1, parseInt($("defaultCapInput").value, 10) || 32);
+    const cap = Math.max(1, Math.min(200, parseInt($("defaultCapInput").value, 10) || 32));
+    $("defaultCapInput").value = String(cap);
     state.subjectsConfig.forEach((sc) => {
       sc.max_class_size = cap;
     });
+    state.offeringsCustomized = true;
     if (state.results) setStage1ResultsStale(true);
     renderSubjectsConfigTable();
     updateCapacitySummary();
   });
   $("btnResetSuggested").addEventListener("click", () => {
-    if (!state.cohort || isCohortRosterOnly(state.cohort)) return;
+    state.offeringsCustomized = false;
     const cap = Math.max(1, parseInt($("defaultCapInput").value, 10) || 32);
-    state.subjectsConfig = buildSuggestedSubjectsConfig(state.cohort, state.blockNames.length, cap);
+    if (state.cohort && !isCohortRosterOnly(state.cohort)) {
+      state.subjectsConfig = buildSuggestedSubjectsConfig(state.cohort, state.blockNames.length, cap);
+    } else {
+      state.blockNames = ["X1", "X2", "X3"];
+      $("blockCountSelect").value = "3";
+      $("defaultCapInput").value = "32";
+      state.subjectsConfig = buildDefaultOfferingsConfig(3, 32);
+      setMathCapSynced("m1", DEFAULT_MATH_CAP, { markStale: false });
+      setMathCapSynced("m2", DEFAULT_MATH_CAP, { markStale: false });
+      $("portalExt3Input").value = "Music, ERS, PE";
+      $("portalExt4Input").value = "VA, Music, ERS, PE";
+      renderBlockNameInputs();
+    }
     if (state.results) setStage1ResultsStale(true);
     renderSubjectsConfigTable();
     renderChoicesPreview();
@@ -6130,19 +7783,24 @@ function init() {
     scheduleLocalOfferedSubjectsSync({ immediate: true });
   });
 
-  const syncStage1MathCap = (inputId, stateKey, portalInputId) => {
-    const el = $(inputId);
+  // Two-way sync M1 & M2 caps across Stage 1, Stage 2 quick-edit, Portal modal, and Stage 4
+  ["m1CapInput", "r1QuickM1CapInput", "portalM1CapInput", "s2M1CapInput"].forEach((id) => {
+    const el = $(id);
     if (!el) return;
-    el.addEventListener("change", () => {
-      const v = parseMathCapInput(el.value, DEFAULT_MATH_CAP);
-      el.value = String(v);
-      state[stateKey] = v;
-      if ($(portalInputId)) $(portalInputId).value = String(v);
-      if (state.results) setStage1ResultsStale(true);
-    });
-  };
-  syncStage1MathCap("m1CapInput", "m1Cap", "portalM1CapInput");
-  syncStage1MathCap("m2CapInput", "m2Cap", "portalM2CapInput");
+    el.addEventListener("change", () => setMathCapSynced("m1", el.value, { markStale: id !== "s2M1CapInput" }));
+  });
+  ["m2CapInput", "r1QuickM2CapInput", "portalM2CapInput", "s2M2CapInput"].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("change", () => setMathCapSynced("m2", el.value, { markStale: id !== "s2M2CapInput" }));
+  });
+
+  // Two-way sync banner notice inputs across Stage 1, Stage 3, and Stage 5
+  ["portalAnnouncementInput", "s3AnnouncementInput", "s5AnnouncementInput"].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("input", () => syncAnnouncementInputs(el.value, id));
+  });
 
   $("btnModeCohort").addEventListener("click", () => setAllocationMode("cohort_satisfaction"));
   $("btnModeMerit").addEventListener("click", () => setAllocationMode("strict_merit"));
@@ -6181,10 +7839,22 @@ function init() {
   $("btnDownloadRostersCsv").addEventListener("click", () => triggerExportDownload("/api/export/csv", { kind: "rosters" }));
   $("btnDownloadComparisonCsv").addEventListener("click", () => triggerExportDownload("/api/export/csv", { kind: "comparison" }));
 
-  // --- Stage 2 event wiring ---
+  // --- Stage 3 & Stage 4 (Appeals & Final) event wiring ---
   $("btnS2LoadSample").addEventListener("click", handleS2LoadSample);
   $("btnS2LoadSampleEmpty").addEventListener("click", handleS2LoadSample);
   $("btnS2ToggleSetup").addEventListener("click", () => setS2SetupCollapsed(!state.stage2.setupCollapsed));
+  $("portalScenarioSelect").addEventListener("change", async (e) => {
+    const slug = e.target.value;
+    if (!slug || !state.results) return;
+    state.activeScenarioSlug = slug;
+    renderScenarioStrip();
+    const sc = getActiveScenario();
+    if (sc) {
+      renderActiveScenarioViews(sc);
+      await proceedToStage2FromScenario(sc.slug);
+    }
+  });
+  $("btnS3RefreshPortal").addEventListener("click", () => handlePortalRefreshStatus(false));
 
   wireDropzone($("s2Round1Dropzone"), $("s2Round1FileInput"), handleS2Round1Upload);
   wireDropzone($("s2ChoicesDropzone"), $("s2ChoicesFileInput"), handleS2ChoicesUpload);
@@ -6223,29 +7893,16 @@ function init() {
   $("btnS2SwapStrict").addEventListener("click", () => setS2BlockSwapMode("strict_lock"));
   $("btnS2PrioMax").addEventListener("click", () => setS2AppealPriorityMode("max_appeals"));
   $("btnS2PrioMerit").addEventListener("click", () => setS2AppealPriorityMode("merit_priority"));
-  const syncS2MathCap = (inputId, stateKey) => {
-    const el = $(inputId);
-    if (!el) return;
-    el.addEventListener("change", () => {
-      const v = parseMathCapInput(el.value, DEFAULT_MATH_CAP);
-      el.value = String(v);
-      state.stage2[stateKey] = v;
-      renderS2SelectedStudentDetails();
-    });
-  };
-  syncS2MathCap("s2M1CapInput", "m1Cap");
-  syncS2MathCap("s2M2CapInput", "m2Cap");
 
   $("btnS2ResetCaps").addEventListener("click", () => {
     state.stage2.capsOverride = {};
     const b = state.stage2.baseline;
     const bMs = (b && b.math_summary) || {};
-    state.stage2.m1Cap = parseMathCapInput(b && b.m1_cap !== undefined ? b.m1_cap : bMs.m1_cap, DEFAULT_MATH_CAP);
-    state.stage2.m2Cap = parseMathCapInput(b && b.m2_cap !== undefined ? b.m2_cap : bMs.m2_cap, DEFAULT_MATH_CAP);
-    if ($("s2M1CapInput")) $("s2M1CapInput").value = String(state.stage2.m1Cap);
-    if ($("s2M2CapInput")) $("s2M2CapInput").value = String(state.stage2.m2Cap);
+    const m1 = parseMathCapInput(b && b.m1_cap !== undefined ? b.m1_cap : bMs.m1_cap, DEFAULT_MATH_CAP);
+    const m2 = parseMathCapInput(b && b.m2_cap !== undefined ? b.m2_cap : bMs.m2_cap, DEFAULT_MATH_CAP);
+    setMathCapSynced("m1", m1, { markStale: false });
+    setMathCapSynced("m2", m2, { markStale: false });
     renderS2CapsTable();
-    renderS2SelectedStudentDetails();
   });
 
   $("s2StudentSearch").addEventListener("input", () => renderS2StudentPicker());
@@ -6310,7 +7967,42 @@ function init() {
   $("btnS2DownloadChangesCsv").addEventListener("click", () => triggerStage2ExportDownload("/api/stage2/export/csv", { kind: "changes" }));
   $("btnS2DownloadStudentsCsv").addEventListener("click", () => triggerStage2ExportDownload("/api/stage2/export/csv", { kind: "students" }));
 
-  // --- Student Portal · Firebase Sync event wiring ---
+  // --- Stage 5 (Publish & Next-Year Rosters) event wiring ---
+  $("btnS5SourceFinal").addEventListener("click", () => {
+    state.stage5.sourcePref = "final";
+    renderStage5();
+    updateHeaderStatus();
+  });
+  $("btnS5SourceRound1").addEventListener("click", () => {
+    state.stage5.sourcePref = "round1";
+    renderStage5();
+    updateHeaderStatus();
+  });
+  document.querySelectorAll(".tab-btn[data-s5tab]").forEach((btn) => {
+    btn.addEventListener("click", () => setActiveS5Tab(btn.dataset.s5tab));
+  });
+  $("s5BlockFilterSelect").addEventListener("change", (e) => {
+    state.stage5.selectedBlock = e.target.value;
+    state.stage5.selectedGroup = "all";
+    renderStage5GroupView();
+  });
+  $("s5GroupSelect").addEventListener("change", (e) => {
+    state.stage5.selectedGroup = e.target.value;
+    renderStage5GroupView();
+  });
+  $("s5GroupSearchInput").addEventListener("input", () => renderStage5GroupView());
+  $("s5MasterClassSelect").addEventListener("change", () => renderStage5MasterView());
+  $("s5MasterSearchInput").addEventListener("input", () => renderStage5MasterView());
+  $("btnS5DownloadRosterXlsx").addEventListener("click", () => handleS5RosterExport("xlsx"));
+  $("btnS5DownloadRosterZip").addEventListener("click", () => handleS5RosterExport("zip"));
+  $("btnS5DownloadFullAudit").addEventListener("click", () => {
+    const src = getStage5ActiveSource();
+    if (!src) return;
+    if (src.kind === "final") triggerStage2ExportDownload("/api/stage2/export/xlsx");
+    else if (src.kind === "round1" && state.results) triggerExportDownload("/api/export/xlsx");
+  });
+
+  // --- Student Portal / Firebase Sync event wiring ---
   $("btnDismissPortalFeedback").addEventListener("click", clearPortalFeedback);
   $("btnPortalTargetSim").addEventListener("click", () => {
     setPortalTarget("simulator");
@@ -6324,9 +8016,25 @@ function init() {
     $("linkOpenStudentPreview").href = `/student?stage=${encodeURIComponent(e.target.value)}`;
   });
   $("btnPortalRefreshStatus").addEventListener("click", () => handlePortalRefreshStatus(false));
-  $("btnPortalPushConfigOnly").addEventListener("click", handlePortalPushConfigOnly);
-  $("btnPortalPushRoster").addEventListener("click", handlePortalPushRosterAndConfig);
-  $("btnPortalClear").addEventListener("click", handlePortalClear);
+  $("btnPortalRefreshModal").addEventListener("click", () => handlePortalRefreshStatus(false));
+  $("btnPortalTestConnection").addEventListener("click", handlePortalTestConnection);
+  $("btnPortalPushConfigOnly").addEventListener("click", () => {
+    if ($("portalStageSelect")) $("portalStageSelect").value = "stage1_open";
+    handlePortalPushConfigOnly();
+  });
+  $("btnPortalApplyStageModal").addEventListener("click", handlePortalPushConfigOnly);
+  $("btnPortalPushRoster").addEventListener("click", () => {
+    if ($("portalStageSelect") && $("portalStageSelect").value === "closed") {
+      $("portalStageSelect").value = "stage1_open";
+    }
+    handlePortalPushRosterAndConfig();
+  });
+  $("btnPortalClear").addEventListener("click", async () => {
+    state.stage5.publishedFinalAt = null;
+    await handlePortalClear();
+    if (state.activeStage === "stage-5") renderStage5();
+    updateHeaderStatus();
+  });
   $("btnPortalCopyMissingEmails").addEventListener("click", async () => {
     const missing = (state.portal.status && state.portal.status.missing_students) || [];
     const emails = missing.map((m) => m.email).filter(Boolean).join(", ");
@@ -6346,8 +8054,22 @@ function init() {
   $("btnSimSeedStage1").addEventListener("click", () => handleSimSeedDemo("stage1"));
   $("btnSimSeedStage2").addEventListener("click", () => handleSimSeedDemo("stage2"));
 
+  // Initial empty-cohort render (default Class offerings table visible with VA = 0, zero sample students)
+  renderBlockNameInputs();
+  renderSubjectsConfigTable();
+  renderS1DemandSummary();
+  renderR1OfferingsBar();
+  updateR1CohortBanner();
+  renderRepeatersUI();
+  syncPortalSubjectsField();
+  setS1SourceMode("file");
+
   // Apply initial stage visibility
   setActiveStage(state.activeStage, false);
+  if (state.portal.openOnInit) {
+    state.portal.openOnInit = false;
+    openPortalSettingsModal();
+  }
 }
 
 if (typeof document !== "undefined" && typeof window !== "undefined") {

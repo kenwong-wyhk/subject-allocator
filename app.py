@@ -33,6 +33,8 @@ from allocator.exporter import (
     build_stage2_xlsx_bytes,
     build_students_csv_bytes,
     build_xlsx_bytes,
+    export_next_year_roster_xlsx,
+    export_next_year_roster_zip,
 )
 from allocator.firebase_sync import (
     DEFAULT_EXTERNAL_3RD_OPTIONS,
@@ -703,6 +705,54 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
 
+        if path in ("/api/rosters/export", "/api/rosters/export/xlsx", "/api/rosters/export/zip"):
+            try:
+                fmt = "zip" if path.endswith("/zip") else str(qs.get("format", ["xlsx"])[0]).strip().lower()
+                s2_run_id = qs.get("stage2_run_id", [""])[0]
+                run_id = qs.get("run_id", [""])[0]
+                slug = qs.get("scenario", [""])[0]
+                school_year = qs.get("school_year", ["2026-2027"])[0]
+                school_domain = qs.get("school_domain", [DEFAULT_SCHOOL_DOMAIN])[0]
+                payload: dict[str, Any] | None = None
+                src_label: str | None = None
+                email_map: dict[str, str] = {}
+                if s2_run_id:
+                    payload = _get_stage2_run(s2_run_id)
+                    if payload is None:
+                        self._send_json({"error": "Final run expired or not found."}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    src_label = "Final result"
+                elif run_id:
+                    cached = _get_run(run_id)
+                    if cached is None:
+                        self._send_json({"error": "Round 1 run expired or not found."}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    scenarios = cached.get("scenarios") or []
+                    if not scenarios:
+                        raise ValueError("No scenarios available to export.")
+                    payload = next((s for s in scenarios if s.get("slug") == slug), scenarios[0])
+                    src_label = "Round 1 result (no appeals)"
+                    cached_inputs = _get_run_inputs(run_id)
+                    if cached_inputs and isinstance(cached_inputs.get("students"), list):
+                        for st in cached_inputs["students"]:
+                            sid = str(st.get("id_str") or st.get("id") or "").strip()
+                            em = str(st.get("email") or "").strip()
+                            if sid and em and "@" in em:
+                                email_map[sid] = em
+                else:
+                    raise ValueError("Provide 'stage2_run_id' or 'run_id' to download clean rosters.")
+                self._dispatch_rosters_export(
+                    payload,
+                    fmt=fmt,
+                    email_map=email_map,
+                    school_domain=school_domain,
+                    school_year=school_year,
+                    source_label=src_label,
+                )
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
         if path in ("/api/export/xlsx", "/api/export/csv", "/api/export/zip"):
             try:
                 run_id = qs.get("run_id", [""])[0]
@@ -823,6 +873,8 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                 self._handle_student_portal_withdraw_appeal()
             elif path == "/api/student-portal/reset-sample":
                 self._handle_student_portal_reset_sample()
+            elif path in ("/api/rosters/export", "/api/rosters/export/xlsx", "/api/rosters/export/zip"):
+                self._handle_rosters_export(path)
             elif path in ("/api/stage2/export/xlsx", "/api/stage2/export/csv", "/api/stage2/export/zip"):
                 body = self._read_json_body()
                 kind = str(body.get("kind", "audit"))
@@ -1321,6 +1373,122 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                 fname = f"{tag}_appeal_audit.csv"
             self._send_bytes(raw, "text/csv; charset=utf-8", filename=fname)
 
+    def _dispatch_rosters_export(
+        self,
+        payload: dict[str, Any],
+        *,
+        fmt: str = "xlsx",
+        email_map: dict[str, str] | None = None,
+        school_domain: str = DEFAULT_SCHOOL_DOMAIN,
+        school_year: str = "2026-2027",
+        source_label: str | None = None,
+    ) -> None:
+        safe_year = _safe_filename(str(school_year or "2026-2027"), fallback="next_year")
+        if fmt == "zip":
+            raw = export_next_year_roster_zip(
+                payload,
+                email_map=email_map,
+                school_domain=school_domain,
+                source_label=source_label,
+                school_year=school_year,
+            )
+            self._send_bytes(
+                raw,
+                "application/zip",
+                filename=f"Next_Year_Teaching_Groups_{safe_year}_CSV.zip",
+            )
+        elif fmt == "xlsx":
+            raw = export_next_year_roster_xlsx(
+                payload,
+                email_map=email_map,
+                school_domain=school_domain,
+                source_label=source_label,
+                school_year=school_year,
+            )
+            self._send_bytes(
+                raw,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                filename=f"Next_Year_Roster_Pack_{safe_year}.xlsx",
+            )
+        else:
+            raise ValueError(f"Unsupported roster export format '{fmt}'. Expected 'xlsx' or 'zip'.")
+
+    def _handle_rosters_export(self, path: str) -> None:
+        body = self._read_json_body()
+        if path.endswith("/zip"):
+            fmt = "zip"
+        elif path.endswith("/xlsx"):
+            fmt = "xlsx"
+        else:
+            fmt = str(body.get("format") or "xlsx").strip().lower()
+
+        school_year = str(body.get("school_year") or body.get("schoolYear") or "2026-2027").strip() or "2026-2027"
+        school_domain = str(body.get("school_domain") or body.get("schoolDomain") or DEFAULT_SCHOOL_DOMAIN).strip()
+        source_label = body.get("source_label")
+        email_map: dict[str, str] = {}
+        if isinstance(body.get("emails"), dict):
+            for k, v in body["emails"].items():
+                ks = str(k or "").strip()
+                vs = str(v or "").strip()
+                if ks and vs and "@" in vs:
+                    email_map[ks] = vs
+        cohort_obj = body.get("cohort")
+        if isinstance(cohort_obj, dict) and isinstance(cohort_obj.get("students"), list):
+            for st in cohort_obj["students"]:
+                sid = str(st.get("id_str") or st.get("id") or "").strip()
+                em = str(st.get("email") or "").strip()
+                if sid and em and "@" in em and sid not in email_map:
+                    email_map[sid] = em
+
+        payload: dict[str, Any] | None = None
+        if isinstance(body.get("stage2_result"), dict):
+            payload = body["stage2_result"]
+            source_label = source_label or "Final result"
+        elif isinstance(body.get("result"), dict):
+            payload = body["result"]
+            source_label = source_label or "Final result"
+        elif body.get("stage2_run_id"):
+            payload = _get_stage2_run(str(body["stage2_run_id"]))
+            if payload is None:
+                raise ValueError("Final run expired or not found.")
+            source_label = source_label or "Final result"
+        elif isinstance(body.get("scenario"), dict):
+            payload = body["scenario"]
+            source_label = source_label or "Round 1 result (no appeals)"
+        elif body.get("run_id"):
+            run_id_s = str(body["run_id"])
+            cached = _get_run(run_id_s)
+            if cached is None:
+                raise ValueError("Round 1 run expired or not found.")
+            scenarios = cached.get("scenarios") or []
+            if not scenarios:
+                raise ValueError("No scenarios available to export.")
+            slug = str(body.get("scenario_slug") or body.get("slug") or "")
+            payload = next((s for s in scenarios if s.get("slug") == slug), scenarios[0])
+            source_label = source_label or "Round 1 result (no appeals)"
+            cached_inputs = _get_run_inputs(run_id_s)
+            if cached_inputs and isinstance(cached_inputs.get("students"), list):
+                for st in cached_inputs["students"]:
+                    sid = str(st.get("id_str") or st.get("id") or "").strip()
+                    em = str(st.get("email") or "").strip()
+                    if sid and em and "@" in em and sid not in email_map:
+                        email_map[sid] = em
+        elif isinstance(body.get("baseline"), dict):
+            payload = body["baseline"]
+            source_label = source_label or "Round 1 result (no appeals)"
+
+        if payload is None:
+            raise ValueError("Missing final result, Round 1 scenario, or baseline for roster export.")
+
+        self._dispatch_rosters_export(
+            payload,
+            fmt=fmt,
+            email_map=email_map,
+            school_domain=school_domain,
+            school_year=school_year,
+            source_label=str(source_label) if source_label else None,
+        )
+
     # --- Teacher Firebase Sync & Student Simulator handlers ---
 
     def _resolve_portal_client(self, body: dict[str, Any]) -> FirestoreRestClient | LocalPortalStore:
@@ -1527,10 +1695,26 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         body = self._read_json_body()
         client = self._resolve_portal_client(body)
         scenario = body.get("scenario")
+        if not scenario and isinstance(body.get("baseline"), dict):
+            bl = body["baseline"]
+            scenario = {
+                **bl,
+                "label": bl.get("scenario_label") or bl.get("filename") or "Round 1",
+                "offered_subjects": bl.get("offered_subjects") or bl.get("subjects") or [],
+            }
         if not scenario:
             raise ValueError("Solve Stage 1 and select a scenario before publishing Round 1 results.")
         flip_stage = body.get("flip_stage", "round1_published")
         res = publish_round1_results(client, scenario, flip_stage=flip_stage)
+        extra_deadline = body.get("stage2_deadline") if "stage2_deadline" in body else body.get("stage2Deadline")
+        has_announce = "announcement" in body
+        if extra_deadline is not None or has_announce:
+            cur_cfg = client.get_doc("config/public") or {}
+            if extra_deadline is not None:
+                cur_cfg["stage2Deadline"] = extra_deadline or None
+            if has_announce:
+                cur_cfg["announcement"] = str(body.get("announcement") or "").strip()[:600]
+            client.patch_doc("config/public", sanitize_public_config_doc(cur_cfg))
         self._send_json(res)
 
     def _handle_portal_pull_stage2(self) -> None:
@@ -1546,15 +1730,39 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         body = self._read_json_body()
         client = self._resolve_portal_client(body)
         s2_result = body.get("stage2_result") or body.get("result")
+        baseline_for_pub = body.get("baseline")
+        if not s2_result:
+            fallback_src = body.get("scenario") if isinstance(body.get("scenario"), dict) else (
+                body.get("baseline") if isinstance(body.get("baseline"), dict) else None
+            )
+            if fallback_src and (fallback_src.get("students") or []):
+                norm_students = [
+                    {
+                        **st,
+                        "assignments": st.get("assignments") or st.get("round1_assignments") or [],
+                    }
+                    for st in fallback_src["students"]
+                ]
+                s2_result = {
+                    "students": norm_students,
+                    "subjects": fallback_src.get("offered_subjects") or fallback_src.get("subjects") or [],
+                    "appeal_audit": [],
+                }
+                if baseline_for_pub is None:
+                    baseline_for_pub = fallback_src
         if not s2_result:
             raise ValueError("Run Stage 2 appeal optimization before publishing final results.")
         flip_stage = body.get("flip_stage", "final_published")
         res = publish_final_results(
             client,
             s2_result,
-            baseline=body.get("baseline"),
+            baseline=baseline_for_pub,
             flip_stage=flip_stage,
         )
+        if "announcement" in body:
+            cur_cfg = client.get_doc("config/public") or {}
+            cur_cfg["announcement"] = str(body.get("announcement") or "").strip()[:600]
+            client.patch_doc("config/public", sanitize_public_config_doc(cur_cfg))
         self._send_json(res)
 
     def _handle_portal_audit_logs(self) -> None:

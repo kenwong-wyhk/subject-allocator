@@ -945,6 +945,153 @@ class TestHttpServer(unittest.TestCase):
             bad_rc = cli_main([str(in_csv), "--scoring-target", "custom_weights", "--rank-weights", "10,bad,1"])
             self.assertEqual(bad_rc, 1)
 
+    def test_five_stage_shell_and_clean_rosters_export_endpoint(self) -> None:
+        import io
+        import zipfile
+        from allocator.parsers import read_xlsx_sheets
+
+        # 1. Verify 5-stage navigation shell and Portal settings <dialog> markers
+        status, html, _ = self._get("/")
+        self.assertEqual(status, 200)
+        for token in (
+            b"1. Choices",
+            b"2. Round 1",
+            b"3. Appeals",
+            b"4. Final",
+            b"5. Rosters",
+            b"btnStage3",
+            b"btnStage4",
+            b"btnStage5",
+            b'<dialog id="portalWorkspace"',
+            b"Portal settings",
+            b"btnS5DownloadRosterXlsx",
+            b"btnS5DownloadRosterZip",
+            b"btnS5DownloadFullAudit",
+            b"r1OfferingsBar",
+            b"s4OverridesBody",
+        ):
+            self.assertIn(token, html)
+
+        # 2. Solve Stage 1 Round 1 and Stage 2 Final via HTTP
+        choices_bytes, order_bytes = generate_sample_csvs(seed=77, students_per_class=6)
+        _, parsed_raw, _ = self._post_json(
+            "/api/parse",
+            {"filename": "choices.csv", "content_base64": base64.b64encode(choices_bytes).decode("ascii")},
+        )
+        cohort = json.loads(parsed_raw)
+        _, ord_raw, _ = self._post_json(
+            "/api/parse-order",
+            {
+                "filename": "order.csv",
+                "content_base64": base64.b64encode(order_bytes).decode("ascii"),
+                "students": cohort["students"],
+                "subjects": cohort["subjects"],
+                "format_hint": "matrix",
+                "value_type": "mark",
+            },
+        )
+        order = json.loads(ord_raw)
+        cfg = {
+            "block_names": ["X1", "X2", "X3"],
+            "allocation_mode": "cohort_satisfaction",
+            "scoring_target": "linear",
+            "m1_cap": 36,
+            "m2_cap": 36,
+            "subjects_config": [
+                {
+                    "subject": s,
+                    "min_classes": 0 if s == "VA" else 1,
+                    "max_classes": 0 if s == "VA" else 1,
+                    "max_class_size": 16,
+                    "block_rule": "spread",
+                    "allowed_blocks": [0, 1, 2],
+                }
+                for s in cohort["subjects"]
+            ],
+        }
+        status, solved_raw, _ = self._post_json(
+            "/api/solve",
+            {"students": cohort["students"], "subjects": cohort["subjects"], "config": cfg, "order": order},
+        )
+        self.assertEqual(status, 200)
+        solved = json.loads(solved_raw)
+        sc = solved["scenarios"][0]
+
+        # POST /api/rosters/export (.xlsx) with Round 1 fallback (no appeals)
+        status, r1_xlsx, ctype = self._post_json(
+            "/api/rosters/export",
+            {"format": "xlsx", "scenario": sc, "cohort": cohort, "school_year": "2026-2027"},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("spreadsheetml", ctype)
+        r1_sheets = dict(read_xlsx_sheets(r1_xlsx))
+        self.assertIn("Overview", r1_sheets)
+        self.assertIn("Master_Student_List", r1_sheets)
+        self.assertEqual(
+            r1_sheets["Master_Student_List"][0],
+            ["Class", "#", "ID", "Name", "姓名", "Email", "X1", "X2", "X3", "Mathematics_Module", "External"],
+        )
+        self.assertEqual(len(r1_sheets["Master_Student_List"]), len(cohort["students"]) + 1)
+
+        # POST /api/rosters/export (.zip) with Round 1 run_id
+        status, r1_zip, ztype = self._post_json(
+            "/api/rosters/export",
+            {"format": "zip", "run_id": solved["run_id"], "scenario_slug": sc["slug"], "school_year": "2026-2027"},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("zip", ztype)
+        with zipfile.ZipFile(io.BytesIO(r1_zip), "r") as zf:
+            znames = zf.namelist()
+            self.assertIn("overview.csv", znames)
+            self.assertIn("master_student_list.csv", znames)
+            self.assertTrue(any(n.startswith("teaching_groups/X1_") for n in znames))
+
+        # Solve Stage 2 Final and test Stage 4 Final export via POST + GET
+        _, bl_raw, _ = self._post_json(
+            "/api/stage2/baseline-from-scenario",
+            {"scenario": sc, "order": order, "cohort": cohort},
+        )
+        bl = json.loads(bl_raw)["baseline"]
+        _, s2_raw, _ = self._post_json(
+            "/api/stage2/solve",
+            {"baseline": bl, "appeals": [], "block_swap_mode": "allow_block_swaps", "appeal_priority_mode": "max_appeals"},
+        )
+        s2_res = json.loads(s2_raw)
+        status, fin_xlsx, _ = self._post_json(
+            "/api/rosters/export",
+            {"format": "xlsx", "stage2_result": s2_res, "school_year": "2026-2027"},
+        )
+        self.assertEqual(status, 200)
+        fin_sheets = dict(read_xlsx_sheets(fin_xlsx))
+        ov_text = "\n".join(str(c) for row in fin_sheets["Overview"] for c in row if c is not None)
+        self.assertIn("Final result", ov_text)
+        for sname, rows in fin_sheets.items():
+            hdr_low = " ".join(str(c).lower() for c in (rows[7] if sname == "Overview" else rows[0]))
+            for bad in ("rank", "order", "merit", "score", "cutoff", "choice"):
+                self.assertNotIn(bad, hdr_low)
+
+        status, get_zip, _ = self._get(f"/api/rosters/export/zip?stage2_run_id={s2_res['run_id']}&school_year=2026-2027")
+        self.assertEqual(status, 200)
+        with zipfile.ZipFile(io.BytesIO(get_zip), "r") as zf:
+            self.assertIn("master_student_list.csv", zf.namelist())
+
+        # Round 1 (0 appeals) fallback on /api/portal/publish-final in simulator
+        status, pub_r1_raw, _ = self._post_json(
+            "/api/portal/publish-round1",
+            {"target": "simulator", "baseline": bl, "flip_stage": "stage2_open", "announcement": "Appeals open"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(pub_r1_raw)["stage"], "stage2_open")
+
+        status, pub_fin_raw, _ = self._post_json(
+            "/api/portal/publish-final",
+            {"target": "simulator", "scenario": sc, "flip_stage": "final_published", "announcement": "Confirmed"},
+        )
+        self.assertEqual(status, 200)
+        pub_fin = json.loads(pub_fin_raw)
+        self.assertEqual(pub_fin["stage"], "final_published")
+        self.assertEqual(pub_fin["published_count"], len(cohort["students"]))
+
 
 if __name__ == "__main__":
     unittest.main()

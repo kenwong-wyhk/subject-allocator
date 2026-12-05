@@ -1458,3 +1458,451 @@ def build_stage2_csv_zip_bytes(result: dict[str, Any]) -> bytes:
             ex_h, ex_rows = _excluded_students_table_rows(excl_students)
             zf.writestr("excluded_students.csv", _rows_to_csv_bytes(ex_h, ex_rows))
     return out.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Stage 5 Clean Next-Year Roster Pack (strictly rank-, merit-, and mark-free)
+# ---------------------------------------------------------------------------
+
+_SAFE_CSV_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_EXTERNAL_SUFFIX_RE = re.compile(r"\s*\(external\)\s*$", re.IGNORECASE)
+_EXT3_TAG_RE = re.compile(r"\(\s*3rd\s*\)", re.IGNORECASE)
+_EXT4_TAG_RE = re.compile(r"\(\s*4th\s*\)", re.IGNORECASE)
+
+
+def _clean_student_id_str(st: dict[str, Any]) -> str:
+    raw = st.get("id_str")
+    if raw is None or str(raw).strip() == "":
+        raw = st.get("id")
+    if raw is None:
+        raw = st.get("studentId")
+    if raw is None:
+        return ""
+    s = str(raw).strip()
+    if s.endswith(".0") and s[:-2].isdigit():
+        s = s[:-2]
+    return s
+
+
+def _clean_student_email(
+    st: dict[str, Any],
+    id_str: str,
+    email_map: dict[str, str],
+    school_domain: str,
+) -> str:
+    raw = str(st.get("email") or email_map.get(id_str) or "").strip().lower()
+    if raw and "@" in raw:
+        return raw
+    dom = str(school_domain or "").strip().lower()
+    if not dom or not id_str:
+        return ""
+    slug = re.sub(r"[^a-z0-9._-]+", "", id_str.lower())
+    if not slug:
+        return ""
+    prefix = slug if slug.startswith("s") else f"s{slug}"
+    return f"{prefix}@{dom}"
+
+
+_GENERIC_EXTERNAL_3RD_RE = re.compile(r"^(?:external(?:\s*\(?\s*3rd\s*\)?)?|free(?:\s*/\s*external)?)$", re.IGNORECASE)
+_GENERIC_EXTERNAL_4TH_RE = re.compile(r"^(?:external(?:\s*\(?\s*4th\s*\)?)?|extra)$", re.IGNORECASE)
+
+
+def _clean_external_note(st: dict[str, Any]) -> str:
+    parts: list[str] = []
+    ext3 = [str(x).strip() for x in (st.get("external_3rd") or []) if str(x).strip()]
+    ext4 = [str(x).strip() for x in (st.get("external_4th") or []) if str(x).strip()]
+    for subj in ext3:
+        if _GENERIC_EXTERNAL_3RD_RE.match(subj):
+            parts.append("External elective")
+        else:
+            clean_s = _EXT3_TAG_RE.sub("", subj).strip()
+            parts.append(f"{clean_s} (External elective)" if clean_s else "External elective")
+    for subj in ext4:
+        if _GENERIC_EXTERNAL_4TH_RE.match(subj):
+            parts.append("Extra elective")
+        else:
+            clean_s = _EXT4_TAG_RE.sub("", subj).strip()
+            parts.append(f"{clean_s} (Extra elective)" if clean_s else "Extra elective")
+    if parts:
+        return "; ".join(parts)
+    raw = str(st.get("external_elective") or "").strip()
+    if not raw:
+        return ""
+    if _GENERIC_EXTERNAL_3RD_RE.match(raw):
+        return "External elective"
+    cleaned = _EXT3_TAG_RE.sub("(External elective)", raw)
+    cleaned = _EXT4_TAG_RE.sub("(Extra elective)", cleaned)
+    cleaned = re.sub(r"\bexternal\s+3rd\b", "External elective", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bexternal\s+4th\b", "Extra elective", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _clean_assigned_math_module(st: dict[str, Any]) -> str:
+    raw = (
+        st.get("assigned_math_module")
+        if "assigned_math_module" in st
+        else (st.get("finalMathModule") if "finalMathModule" in st else st.get("math_module"))
+    )
+    txt = str(raw or "").strip().upper()
+    return txt if txt in ("M1", "M2") else ""
+
+
+def _roster_sort_key(st: dict[str, Any]) -> tuple[str, int, str, str]:
+    cls = str(st.get("class") or "").strip()
+    num_raw = st.get("num")
+    try:
+        num_int = int(str(num_raw).strip())
+        num_str = ""
+    except (TypeError, ValueError):
+        num_int = 999999
+        num_str = str(num_raw or "").strip()
+    return (cls, num_int, num_str, str(st.get("id_str") or ""))
+
+
+def _is_external_or_free_slot(asgn: dict[str, Any]) -> bool:
+    if bool(asgn.get("is_external") or asgn.get("isExternal")):
+        return True
+    subj = str(asgn.get("subject") or "").strip()
+    if not subj:
+        return True
+    low = subj.lower()
+    if low in ("free", "external", "free / external", "study", "none", "-", "—"):
+        return True
+    if _EXTERNAL_SUFFIX_RE.search(subj):
+        return True
+    return False
+
+
+def _clean_free_slot_label(asgn: dict[str, Any], ext3_list: list[str]) -> str:
+    ext_name = str(asgn.get("external_subject") or "").strip()
+    if not ext_name:
+        subj = str(asgn.get("subject") or "").strip()
+        if _EXTERNAL_SUFFIX_RE.search(subj):
+            ext_name = _EXTERNAL_SUFFIX_RE.sub("", subj).strip()
+    if not ext_name and ext3_list:
+        named = [x for x in ext3_list if not _GENERIC_EXTERNAL_3RD_RE.match(x)]
+        ext_name = ", ".join(named)
+    if ext_name and not _GENERIC_EXTERNAL_3RD_RE.match(ext_name):
+        ext_name = _EXT3_TAG_RE.sub("", ext_name).strip()
+        if ext_name:
+            return f"Free ({ext_name})"
+    return "Free / External"
+
+
+def _sanitize_csv_filename(raw: str, existing: set[str]) -> str:
+    clean = _SAFE_CSV_TOKEN_RE.sub("_", str(raw).strip()).strip("_") or "group"
+    base = clean[:80]
+    cand = f"{base}.csv"
+    suffix = 2
+    while cand.lower() in existing:
+        cand = f"{base}_{suffix}.csv"
+        suffix += 1
+    existing.add(cand.lower())
+    return cand
+
+
+def build_next_year_roster_data(
+    payload: dict[str, Any],
+    *,
+    email_map: dict[str, str] | None = None,
+    school_domain: str = "wahyan.edu.hk",
+    source_label: str | None = None,
+    school_year: str | None = None,
+) -> dict[str, Any]:
+    """Extract strictly sanitized student timetable and teaching-group rosters.
+
+    Accepts a Stage 4 Final result (from solve_appeals), a Stage 2 Round 1 scenario
+    (from solve_scenarios), or a saved Round 1 baseline (from parse_round1_result).
+    Strictly strips all preference ranks, priority/merit orders, exam scores, cut-offs,
+    formulas, and appeal audit details.
+    """
+    if not isinstance(payload, dict) or not (payload.get("students") or []):
+        raise ValueError("No student allocation available to build next-year rosters.")
+
+    norm_emails: dict[str, str] = {}
+    if isinstance(email_map, dict):
+        for k, v in email_map.items():
+            ks = str(k or "").strip()
+            if ks.endswith(".0") and ks[:-2].isdigit():
+                ks = ks[:-2]
+            vs = str(v or "").strip().lower()
+            if ks and vs and "@" in vs:
+                norm_emails[ks] = vs
+
+    block_names = [str(b).strip() for b in (payload.get("block_names") or []) if str(b).strip()]
+    if not block_names:
+        inferred_blocks: list[str] = []
+        for st in payload["students"]:
+            for asgn in (st.get("assignments") or st.get("round1_assignments") or []):
+                bn = str(asgn.get("block") or "").strip()
+                if bn and bn not in inferred_blocks:
+                    inferred_blocks.append(bn)
+        block_names = inferred_blocks or ["X1", "X2", "X3"]
+
+    # Prefer section labels (e.g. "Phy (1)" vs "Phy (2)") from rosters if multiple classes share one block
+    roster_section_map: dict[tuple[str, str], str] = {}
+    for r in payload.get("rosters") or []:
+        if not isinstance(r, dict):
+            continue
+        rb = str(r.get("block") or "").strip()
+        rs = str(r.get("subject") or "").strip()
+        rid = _clean_student_id_str(r)
+        if rb and rs and rid and not _EXTERNAL_SUFFIX_RE.search(rs):
+            roster_section_map[(rb, rid)] = rs
+
+    is_final_payload = "appeal_audit" in payload or "timetable_changes" in payload or "class_enrollment" in payload
+    resolved_source = str(source_label or "").strip()
+    if not resolved_source:
+        resolved_source = "Final result" if is_final_payload else "Round 1 result (no appeals)"
+    resolved_year = str(school_year or "").strip() or "2026-2027"
+
+    subj_order_raw = payload.get("offered_subjects") or payload.get("subjects") or []
+    subj_rank_map = {str(s).strip(): i for i, s in enumerate(subj_order_raw)}
+
+    clean_students: list[dict[str, Any]] = []
+    block_groups: dict[str, dict[str, list[dict[str, Any]]]] = {bn: {} for bn in block_names}
+    free_groups: dict[str, list[dict[str, Any]]] = {bn: [] for bn in block_names}
+    math_groups: dict[str, list[dict[str, Any]]] = {"M1": [], "M2": []}
+
+    for st in payload["students"]:
+        id_str = _clean_student_id_str(st)
+        id_val: Any = st.get("id")
+        if id_val is None or str(id_val).strip() == "":
+            id_val = int(id_str) if id_str.isdigit() else id_str
+        cls = str(st.get("class") or st.get("class_name") or "").strip()
+        num_val = st.get("num") if st.get("num") is not None else st.get("class_no", "")
+        name = str(st.get("name") or "").strip()
+        chi_name = str(st.get("chi_name") or "").strip()
+        email = _clean_student_email(st, id_str, norm_emails, school_domain)
+        ext3_list = [str(x).strip() for x in (st.get("external_3rd") or []) if str(x).strip()]
+        external_note = _clean_external_note(st)
+        math_mod = _clean_assigned_math_module(st)
+
+        raw_asgns = st.get("assignments") or st.get("round1_assignments") or []
+        by_block: dict[str, dict[str, Any]] = {}
+        for idx_a, asgn in enumerate(raw_asgns):
+            if not isinstance(asgn, dict):
+                continue
+            bn = str(asgn.get("block") or (block_names[idx_a] if idx_a < len(block_names) else "")).strip()
+            if bn:
+                by_block[bn] = asgn
+
+        block_values: dict[str, str] = {}
+        clean_entry = {
+            "class": cls,
+            "num": num_val,
+            "id": id_val,
+            "id_str": id_str,
+            "name": name,
+            "chi_name": chi_name,
+            "email": email,
+            "blocks": block_values,
+            "math_module": math_mod,
+            "external": external_note,
+        }
+
+        for bn in block_names:
+            asgn = by_block.get(bn)
+            if asgn is None or _is_external_or_free_slot(asgn):
+                lbl = _clean_free_slot_label(asgn or {}, ext3_list)
+                block_values[bn] = lbl
+                free_groups[bn].append(clean_entry)
+            else:
+                subj_lbl = roster_section_map.get((bn, id_str)) or str(asgn.get("subject") or "").strip()
+                block_values[bn] = subj_lbl
+                block_groups[bn].setdefault(subj_lbl, []).append(clean_entry)
+
+        if math_mod in ("M1", "M2"):
+            math_groups[math_mod].append(clean_entry)
+
+        clean_students.append(clean_entry)
+
+    clean_students.sort(key=_roster_sort_key)
+
+    used_csv_names: set[str] = set()
+    used_sheet_names: set[str] = {"overview", "master_student_list"}
+    groups: list[dict[str, Any]] = []
+
+    def _subject_sort_key(subj_name: str) -> tuple[int, str]:
+        base = re.sub(r"\s*\(\d+\)\s*$", "", subj_name).strip()
+        return (subj_rank_map.get(base, subj_rank_map.get(subj_name, 9999)), subj_name.lower())
+
+    for bn in block_names:
+        for subj_lbl in sorted(block_groups[bn].keys(), key=_subject_sort_key):
+            members = sorted(block_groups[bn][subj_lbl], key=_roster_sort_key)
+            label = f"{bn} - {subj_lbl}"
+            groups.append(
+                {
+                    "key": f"{bn}::{subj_lbl}",
+                    "block": bn,
+                    "subject": subj_lbl,
+                    "label": label,
+                    "is_free_external": False,
+                    "sheet_name": sanitize_sheet_name(label, used_sheet_names),
+                    "csv_filename": _sanitize_csv_filename(f"{bn}_{subj_lbl}", used_csv_names),
+                    "students": members,
+                }
+            )
+        if free_groups[bn]:
+            members = sorted(free_groups[bn], key=_roster_sort_key)
+            label = f"{bn} - Free / External"
+            groups.append(
+                {
+                    "key": f"{bn}::__FREE__",
+                    "block": bn,
+                    "subject": "Free / External",
+                    "label": label,
+                    "is_free_external": True,
+                    "sheet_name": sanitize_sheet_name(f"{bn} - Free_External", used_sheet_names),
+                    "csv_filename": _sanitize_csv_filename(f"{bn}_Free_External", used_csv_names),
+                    "students": members,
+                }
+            )
+
+    for mod in ("M1", "M2"):
+        if math_groups[mod]:
+            members = sorted(math_groups[mod], key=_roster_sort_key)
+            label = f"Ext Math - {mod}"
+            groups.append(
+                {
+                    "key": f"Ext Math::{mod}",
+                    "block": "Ext Math",
+                    "subject": mod,
+                    "label": label,
+                    "is_free_external": False,
+                    "sheet_name": sanitize_sheet_name(label, used_sheet_names),
+                    "csv_filename": _sanitize_csv_filename(f"Ext_Math_{mod}", used_csv_names),
+                    "students": members,
+                }
+            )
+
+    return {
+        "school_year": resolved_year,
+        "source_label": resolved_source,
+        "block_names": block_names,
+        "total_students": len(clean_students),
+        "students": clean_students,
+        "groups": groups,
+    }
+
+
+def _clean_master_rows(roster_data: dict[str, Any]) -> tuple[list[str], list[list[Any]]]:
+    block_names = roster_data["block_names"]
+    header = ["Class", "#", "ID", "Name", "姓名", "Email", *block_names, "Mathematics_Module", "External"]
+    rows: list[list[Any]] = []
+    for st in roster_data["students"]:
+        rows.append(
+            [
+                st["class"],
+                st["num"],
+                st["id"],
+                st["name"],
+                st["chi_name"],
+                st["email"],
+                *[st["blocks"].get(bn, "") for bn in block_names],
+                st["math_module"],
+                st["external"],
+            ]
+        )
+    return header, rows
+
+
+def _clean_group_rows(group: dict[str, Any]) -> tuple[list[str], list[list[Any]]]:
+    if group.get("is_free_external"):
+        header = ["Class", "#", "ID", "Name", "姓名", "Email", "External"]
+        rows = [
+            [st["class"], st["num"], st["id"], st["name"], st["chi_name"], st["email"], st["external"]]
+            for st in group["students"]
+        ]
+        return header, rows
+    header = ["Class", "#", "ID", "Name", "姓名", "Email"]
+    rows = [
+        [st["class"], st["num"], st["id"], st["name"], st["chi_name"], st["email"]]
+        for st in group["students"]
+    ]
+    return header, rows
+
+
+def export_next_year_roster_xlsx(
+    payload: dict[str, Any],
+    *,
+    email_map: dict[str, str] | None = None,
+    school_domain: str = "wahyan.edu.hk",
+    source_label: str | None = None,
+    school_year: str | None = None,
+) -> bytes:
+    """Build a clean Next-Year Roster Pack (.xlsx) containing Overview, Master_Student_List,
+    and one worksheet per teaching group (X1..X3 subjects, Free / External, Ext Math M1/M2).
+
+    Contains zero preference ranks, merit/priority orders, or exam scores.
+    """
+    data = build_next_year_roster_data(
+        payload,
+        email_map=email_map,
+        school_domain=school_domain,
+        source_label=source_label,
+        school_year=school_year,
+    )
+    sheets: list[tuple[str, str]] = []
+
+    ov_rows: list[list[Any]] = [
+        ["Wah Yan College, Hong Kong — Next-Year Roster Pack"],
+        ["School Year", data["school_year"]],
+        ["Source", data["source_label"]],
+        ["Total Students", data["total_students"]],
+        ["Blocks", ", ".join(data["block_names"])],
+        ["Teaching Groups", len(data["groups"])],
+        [],
+        ["Block", "Group", "Students", "Worksheet"],
+    ]
+    for grp in data["groups"]:
+        ov_rows.append([grp["block"], grp["subject"], len(grp["students"]), grp["sheet_name"]])
+    sheets.append(("Overview", build_worksheet_xml(ov_rows, header_rows={8}, bold_rows={1})))
+
+    master_h, master_rows = _clean_master_rows(data)
+    sheets.append(("Master_Student_List", build_worksheet_xml([master_h] + master_rows, header_rows={1})))
+
+    for grp in data["groups"]:
+        gh, grows = _clean_group_rows(grp)
+        sheets.append((grp["sheet_name"], build_worksheet_xml([gh] + grows, header_rows={1})))
+
+    return _package_xlsx_sheets(sheets)
+
+
+def export_next_year_roster_zip(
+    payload: dict[str, Any],
+    *,
+    email_map: dict[str, str] | None = None,
+    school_domain: str = "wahyan.edu.hk",
+    source_label: str | None = None,
+    school_year: str | None = None,
+) -> bytes:
+    """Build a clean Next-Year Teaching Group CSVs bundle (.zip, UTF-8 BOM CSVs).
+
+    Contains overview.csv, master_student_list.csv, and one CSV per teaching group
+    under teaching_groups/. Contains zero preference ranks, merit orders, or exam scores.
+    """
+    data = build_next_year_roster_data(
+        payload,
+        email_map=email_map,
+        school_domain=school_domain,
+        source_label=source_label,
+        school_year=school_year,
+    )
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        ov_h = ["Block", "Group", "Students", "CSV_File"]
+        ov_rows = [
+            [grp["block"], grp["subject"], len(grp["students"]), f"teaching_groups/{grp['csv_filename']}"]
+            for grp in data["groups"]
+        ]
+        zf.writestr("overview.csv", _rows_to_csv_bytes(ov_h, ov_rows))
+
+        master_h, master_rows = _clean_master_rows(data)
+        zf.writestr("master_student_list.csv", _rows_to_csv_bytes(master_h, master_rows))
+
+        for grp in data["groups"]:
+            gh, grows = _clean_group_rows(grp)
+            zf.writestr(f"teaching_groups/{grp['csv_filename']}", _rows_to_csv_bytes(gh, grows))
+
+    return out.getvalue()
