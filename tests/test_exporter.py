@@ -126,8 +126,68 @@ class TestExporter(unittest.TestCase):
         comp_csv = build_comparison_csv_bytes(res["scenarios"]).decode("utf-8-sig")
         self.assertIn("Scoring_Target", comp_csv)
         self.assertIn("Penalty_Gt3", comp_csv)
+        self.assertIn("Tail_Penalty_Units", comp_csv)
+        self.assertIn("Multi_Miss_Students", comp_csv)
         self.assertIn("linear", comp_csv)
         self.assertIn("flat_top3_linear", comp_csv)
+
+    def test_export_scoring_target_all_and_tail_penalty_roundtrip(self) -> None:
+        sample = load_sample_cohort(include_order=False)
+        cohort = sample["cohort"]
+        sub_students = cohort["students"][:24]
+        cfg = {
+            "block_names": ["X1", "X2", "X3"],
+            "allocation_mode": "cohort_satisfaction",
+            "scoring_target": "all",
+            "subjects_config": [
+                {
+                    "subject": s,
+                    "min_classes": 1,
+                    "max_classes": 1,
+                    "max_class_size": 15,
+                    "block_rule": "spread",
+                    "allowed_blocks": [0, 1, 2],
+                }
+                for s in cohort["subjects"]
+            ],
+        }
+        res = solve_scenarios(sub_students, cohort["subjects"], cfg)
+        self.assertEqual(
+            [s["scoring_target"] for s in res["scenarios"]],
+            ["tail_penalty", "flat_top3_linear", "linear"],
+        )
+        tail_sc = res["scenarios"][0]
+        xlsx_bytes = build_xlsx_bytes(tail_sc, cohort["subjects"], all_scenarios=res["scenarios"])
+        self.assertTrue(verify_xlsx_bytes(xlsx_bytes))
+        parsed_sheets = dict(read_xlsx_sheets(xlsx_bytes))
+        stu_header = parsed_sheets["All Students"][0]
+        self.assertIn("Miss_Count", stu_header)
+        self.assertIn("Max_Miss_Depth", stu_header)
+
+        summary_flat = [str(c or "") for row in parsed_sheets["Summary"] for c in row]
+        self.assertTrue(any("Tail units:" in c for c in summary_flat))
+        self.assertTrue(any("Primary Seats Granted" in c for c in summary_flat))
+        self.assertTrue(any("Tail Units" in c for c in summary_flat))
+
+        comp_csv = build_comparison_csv_bytes(res["scenarios"]).decode("utf-8-sig")
+        for col in (
+            "Miss_1_Seats",
+            "Miss_2_Seats",
+            "Miss_3_Plus_Seats",
+            "Multi_Miss_Students",
+            "Tail_Penalty_Units",
+            "Worst_Miss",
+            "Worst_Rank",
+        ):
+            self.assertIn(col, comp_csv)
+        self.assertIn("tail_penalty", comp_csv)
+        self.assertIn("flat_top3_linear", comp_csv)
+        self.assertIn("linear", comp_csv)
+
+        # Round-trip re-import ignores Miss_Count and Max_Miss_Depth summary columns
+        reloaded = parse_round1_result(xlsx_bytes, "tail_export.xlsx")
+        self.assertEqual(reloaded["total_students"], 24)
+        self.assertEqual(reloaded["subjects"], cohort["subjects"])
 
     def test_stage2_xlsx_and_csv_zip_exports(self) -> None:
         sample = load_sample_cohort(include_order=True)

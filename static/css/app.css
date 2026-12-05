@@ -594,6 +594,13 @@
   align-items: flex-end;
   flex-wrap: wrap;
   gap: var(--space-md);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.config-toolbar__group > .field {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .block-names-row {
@@ -851,7 +858,7 @@
 /* Scenario Switcher Table */
 .scenario-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
   gap: var(--space-sm);
 }
 
@@ -881,11 +888,52 @@
   box-shadow: inset 0 0 0 1px var(--color-accent);
 }
 
+.scenario-btn__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  flex-wrap: wrap;
+}
+
 .scenario-btn__title {
   font-family: var(--font-display);
   font-weight: var(--display-weight);
   font-size: var(--text-md);
   line-height: 1.2;
+}
+
+.scenario-btn__stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2xs) var(--space-md);
+  width: 100%;
+}
+
+.scenario-stat {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2xs);
+  min-width: 0;
+  font-size: var(--text-xs);
+}
+
+.scenario-stat__label {
+  color: var(--color-ink-2);
+  white-space: nowrap;
+}
+
+.scenario-stat__val {
+  font-family: var(--font-outlier);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  color: var(--color-ink);
+  white-space: nowrap;
+}
+
+.scenario-stat--warn .scenario-stat__val {
+  color: var(--color-error);
 }
 
 .scenario-btn__metrics {
@@ -1265,6 +1313,11 @@
 
 .mode-toggle--three {
   grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.mode-toggle--four {
+  grid-template-columns: repeat(4, auto);
+  max-width: 100%;
 }
 
 .s2-builder-head {
@@ -1944,8 +1997,25 @@
     padding-left: 0;
     border-left: 0;
   }
+  .config-toolbar__group,
+  .config-toolbar__group > .field {
+    width: 100%;
+  }
   .mode-toggle {
+    display: grid;
+    width: 100%;
     grid-template-columns: minmax(0, 1fr);
+  }
+  .mode-toggle--four {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .mode-toggle__btn {
+    white-space: normal;
+    text-align: center;
+    height: auto;
+    min-height: 32px;
+    padding-inline: var(--space-xs);
+    padding-block: var(--space-2xs);
   }
   .formula-grid__row {
     grid-template-columns: minmax(68px, 84px) minmax(0, 1fr);

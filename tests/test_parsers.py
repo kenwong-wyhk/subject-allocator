@@ -259,6 +259,14 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(parsed_xlsx["subjects"], ["Phy", "Chem", "Bio", "Econ"])
         self.assertEqual(parsed_xlsx["reduced_load_students"], 1)
         self.assertEqual(parsed_xlsx["required_in_school_seats"], 5)
+        # External-3rd student (1001, k_i=2) counts only 1st & 2nd toward primary top_3 demand (Bio 3rd excluded)
+        self.assertEqual(parsed_xlsx["demand"]["Bio"]["3rd"], 1)
+        self.assertEqual(parsed_xlsx["demand"]["Bio"]["top_3"], 0)
+        self.assertEqual(parsed_xlsx["demand"]["Econ"]["top_3"], 1)
+        self.assertEqual(
+            sum(parsed_xlsx["demand"][s]["top_3"] for s in parsed_xlsx["subjects"]),
+            parsed_xlsx["required_in_school_seats"],
+        )
 
     @unittest.skipUnless(FORM_A_PATH.is_file(), "Real Form A .numbers file not present on this machine")
     def test_real_form_a_numbers_parsing(self) -> None:
@@ -276,7 +284,10 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(parsed["required_in_school_seats"], 418)
         self.assertEqual(parsed["demand"]["Chem"]["top_3"], 104)
         self.assertEqual(parsed["demand"]["Phy"]["top_3"], 89)
+        self.assertEqual(parsed["demand"]["Bio"]["top_3"], 68)
+        self.assertEqual(parsed["demand"]["Econ"]["top_3"], 74)
         self.assertEqual(parsed["demand"]["VA"]["top_3"], 6)
+        self.assertEqual(sum(parsed["demand"][s]["top_3"] for s in parsed["subjects"]), 418)
 
 
 if __name__ == "__main__":

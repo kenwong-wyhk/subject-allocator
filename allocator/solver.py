@@ -61,30 +61,73 @@ def shift_ranks_for_offered_subjects(
     return shifted_students, offered_subjects, excluded_subjects, offered_indices
 
 
-def subset_cost_linear(ranks: list[int], subj_tuple: tuple[int | None, ...], n_blocks: int) -> int:
-    """Linear across all ranks: minimize total rank sum sum(r), secondary tie-break sum(max(0, r - K)).
+def subset_cost_linear(ranks: list[int], subj_tuple: tuple[int | None, ...], k_target: int) -> int:
+    """Linear across all ranks: minimize total rank sum sum(r), secondary tie-break sum(max(0, r - k_target)).
 
     Points per seat = M_offered + 1 - r (e.g., 1st=9 .. 9th=1 when M_offered=9).
+    Uses per-student primary threshold k_target (e.g. 2 for External-3rd, n_blocks otherwise).
     """
     total = 0
     for s in subj_tuple:
         if s is not None:
             r = ranks[s]
-            total += 10_000 * r + (r - n_blocks if r > n_blocks else 0)
+            total += 10_000 * r + (r - k_target if r > k_target else 0)
     return total
 
 
-def subset_cost_flat_top3_linear(ranks: list[int], subj_tuple: tuple[int | None, ...], n_blocks: int) -> int:
-    """Flat Top-K + Linear Tail: minimize sum(max(0, r - K)), secondary linear rank-sum tie-break sum(r).
+def subset_cost_flat_top3_linear(ranks: list[int], subj_tuple: tuple[int | None, ...], k_target: int) -> int:
+    """Top choices: minimize sum(max(0, r - k_target)), secondary linear rank-sum tie-break sum(r).
 
-    Points per seat: flat across Top-K (1st..Kth = M_offered - (K - 1)), then -1 per step down to 1.
+    Points per seat: flat across primary ranks (1st..k_target = M_offered - (k_target - 1)), then -1 per step down to 1.
+    Uses per-student primary threshold k_target (e.g. 2 for External-3rd, n_blocks otherwise).
     """
     total = 0
     for s in subj_tuple:
         if s is not None:
             r = ranks[s]
-            total += 10_000 * (r - n_blocks if r > n_blocks else 0) + r
+            total += 10_000 * (r - k_target if r > k_target else 0) + r
     return total
+
+
+def _tail_penalty_units(rs: list[int], k_target: int) -> int:
+    """Compute convex tail-penalty units for assigned ranks against per-student threshold k_target.
+
+    For each miss (r > k_target) with depth d = r - k_target: adds 4 ** min(6, d - 1) tail units
+    (1 for d=1, 4 for d=2, 16 for d=3, 64 for d=4, 256 for d=5, 1024 for d=6, 4096 for d>=7).
+    Adds 2 * max(0, misses - 1) so concentrating multiple misses on one student (1+1+2 = 4)
+    is twice as costly as spreading single misses across two students (1+1 = 2).
+    """
+    tail_units = 0
+    misses = 0
+    for r in rs:
+        if r > k_target:
+            misses += 1
+            d = r - k_target
+            tail_units += 4 ** min(6, d - 1)
+    if misses > 1:
+        tail_units += 2 * (misses - 1)
+    return tail_units
+
+
+def subset_cost_tail_penalty(ranks: list[int], subj_tuple: tuple[int | None, ...], k_target: int) -> int:
+    """Tail penalty: steeply penalize deep backup choices and multiple misses on one student.
+
+    Returns 10_000 * tail_units + sum(rs), well inside solve_lp_cg's big_m = 10**11.
+    """
+    tail_units = 0
+    misses = 0
+    rank_sum = 0
+    for s in subj_tuple:
+        if s is not None:
+            r = ranks[s]
+            rank_sum += r
+            if r > k_target:
+                misses += 1
+                exp = r - k_target - 1
+                tail_units += 1 << (2 * (6 if exp > 6 else exp))
+    if misses > 1:
+        tail_units += 2 * (misses - 1)
+    return 10_000 * tail_units + rank_sum
 
 
 def subset_cost_option_a(ranks: list[int], subj_tuple: tuple[int | None, ...], k_target: int) -> int:
@@ -447,7 +490,7 @@ def build_layout_tuples(
             mr = merit_ranks[i] if merit_ranks is not None else None
             opts = [
                 (
-                    cost_fn(ranks, active_s, n_blocks),
+                    cost_fn(ranks, active_s, k_i),
                     sum((m_len + 1 - ranks[s]) * mr[s] for s in active_s) if mr is not None else 0,
                     c_tup,
                     blk_s_tup,
@@ -489,7 +532,7 @@ def build_layout_tuples(
                         active_s = tuple(cs)
                         opts.append(
                             (
-                                cost_fn(ranks, active_s, n_blocks),
+                                cost_fn(ranks, active_s, k_i),
                                 sum((m_len + 1 - ranks[s]) * mr[s] for s in active_s) if mr is not None else 0,
                                 tuple(cc),
                                 tuple(slot_subjs),
@@ -985,30 +1028,32 @@ def fast_conflict_lower_bound(
                         if matched:
                             break
                 if matched:
-                    total += cost_fn(ranks, tuple(top_k_subjs), n_blocks)
+                    total += cost_fn(ranks, tuple(top_k_subjs), k_i)
                     continue
 
             best_c = 10**18
             for tup in subj_tuples_by_k[k_i]:
-                c = cost_fn(ranks, tup, n_blocks)
+                c = cost_fn(ranks, tup, k_i)
                 if c < best_c:
                     best_c = c
             total += best_c
         return total
 
-    # Fallback for large 4-5 block instances: per-student top-4 per block
+    # Fallback for large 4-5 block instances: per-student top max(4, k_i) per block
+    # (by pigeonhole, choosing k_i distinct subjects never needs beyond rank k_i in a block)
     total = 0
     for i, st in enumerate(students):
         ranks = st["ranks"]
         k_i = k_list[i]
-        pruned = [sorted(bs, key=lambda s: ranks[s])[:4] for bs in block_subjs]
+        keep_n = max(4, k_i)
+        pruned = [sorted(bs, key=lambda s: ranks[s])[:keep_n] for bs in block_subjs]
         best_c = 10**18
 
         for active_blocks in itertools.combinations(range(n_blocks), k_i):
             def rec(pos: int, cur: list[int], used: set[int]) -> None:
                 nonlocal best_c
                 if pos == k_i:
-                    c = cost_fn(ranks, tuple(cur), n_blocks)
+                    c = cost_fn(ranks, tuple(cur), k_i)
                     if c < best_c:
                         best_c = c
                     return
@@ -1468,12 +1513,19 @@ def package_scenario_result(
     total_rank_sum = 0
     total_seats = 0
     topk_seats = 0
-    penalty_gt_k = 0
-    penalty_gt3 = 0
+    penalty_gt_k = 0  # Per-student sum(max(0, r - k_i))
+    penalty_gt3 = 0   # Raw sum(max(0, r - 3)) retained for backwards compatibility
     linear_points = 0
     linear_points_max = 0
-    flat_top_val = max(1, m_offered - (n_blocks - 1))
     flat_top_points = 0
+    flat_top_points_max = 0
+    tail_penalty_units = 0
+    multi_miss_students = 0
+    miss_1_seats = 0
+    miss_2_seats = 0
+    miss_3_plus_seats = 0
+    worst_miss = 0
+    worst_rank = 0
     reduced_load_students = 0
     extra_elective_students = 0
     student_rows: list[dict[str, Any]] = []
@@ -1484,8 +1536,10 @@ def package_scenario_result(
         block_subj_tup = assign_subjs[i]
         ranks = st["ranks"]
         k_i = student_required_electives(st, n_blocks)
+        flat_top_val_i = max(1, m_offered - (k_i - 1))
         total_seats += k_i
         linear_points_max += sum(max(1, m_offered + 1 - r) for r in range(1, k_i + 1))
+        flat_top_points_max += k_i * flat_top_val_i
 
         ext_3rd = list(st.get("external_3rd") or [])
         ext_4th = list(st.get("external_4th") or [])
@@ -1512,10 +1566,18 @@ def package_scenario_result(
                 r_list.append(r_val)
                 class_rosters[c_idx].append((i, r_val))
                 rank_counts[str(r_val)] = rank_counts.get(str(r_val), 0) + 1
-                penalty_gt_k += max(0, r_val - n_blocks)
+                if r_val > k_i:
+                    miss_d = r_val - k_i
+                    penalty_gt_k += miss_d
+                    if miss_d == 1:
+                        miss_1_seats += 1
+                    elif miss_d == 2:
+                        miss_2_seats += 1
+                    else:
+                        miss_3_plus_seats += 1
                 penalty_gt3 += max(0, r_val - 3)
                 linear_points += max(1, m_offered + 1 - r_val)
-                flat_top_points += flat_top_val if r_val <= n_blocks else max(1, m_offered + 1 - r_val)
+                flat_top_points += flat_top_val_i if r_val <= k_i else max(1, m_offered + 1 - r_val)
                 subj_name = subjects[s_idx]
                 m_rank = merit_ranks[i][s_idx] if (merit_active and merit_ranks is not None) else None
                 m_raw = merit_raw.get(st["id_str"], {}).get(subj_name) if (merit_active and merit_raw) else None
@@ -1549,7 +1611,18 @@ def package_scenario_result(
                 )
 
         sorted_rs = sorted(r_list)
-        topk_hits = sum(1 for r in sorted_rs if r <= n_blocks)
+        topk_hits = sum(1 for r in sorted_rs if r <= k_i)
+        miss_count = sum(1 for r in sorted_rs if r > k_i)
+        max_miss_depth = max((r - k_i for r in sorted_rs if r > k_i), default=0)
+        stu_max_rank = max(sorted_rs) if sorted_rs else 0
+        tail_penalty_units += _tail_penalty_units(sorted_rs, k_i)
+        if miss_count >= 2:
+            multi_miss_students += 1
+        if max_miss_depth > worst_miss:
+            worst_miss = max_miss_depth
+        if stu_max_rank > worst_rank:
+            worst_rank = stu_max_rank
+
         topk_seats += topk_hits
         if topk_hits == k_i:
             full_topk_students += 1
@@ -1575,13 +1648,15 @@ def package_scenario_result(
             "assignments": block_assignments,
             "assigned_ranks_str": " / ".join(rank_ordinal(r) for r in sorted_rs),
             "topk_hits": topk_hits,
+            "miss_count": miss_count,
+            "max_miss_depth": max_miss_depth,
             "rank_sum": rsum,
-            "max_rank": max(sorted_rs) if sorted_rs else 0,
+            "max_rank": stu_max_rank,
             "all_ranks": [rank_ordinal(r) for r in ranks],
         }
         student_rows.append(row_obj)
 
-        if any(r >= n_blocks + 2 for r in sorted_rs):
+        if max_miss_depth >= 2 or miss_count >= 2:
             tail_cases.append(row_obj)
 
     # Build per-block summaries, per-subject cutoffs, and roster lists (splitting multi-section slots evenly)
@@ -1664,6 +1739,7 @@ def package_scenario_result(
                         "id_str": st["id_str"],
                         "name": st["name"],
                         "chi_name": st["chi_name"],
+                        "required_electives": student_required_electives(st, n_blocks),
                         "preference_rank": r_val,
                         "preference_rank_ordinal": rank_ordinal(r_val),
                         "merit_rank": m_rank,
@@ -1686,8 +1762,10 @@ def package_scenario_result(
                 if s_idx in assign_subjs[stu_i] and merit_ranks[stu_i][s_idx] == cutoff_r:
                     cutoff_raw_val = merit_raw.get(students[stu_i]["id_str"], {}).get(s_name)
                     break
-        # Count oversubscribed top-K demand (using shifted ranks)
-        topk_dem = sum(1 for st in students if st["ranks"][s_idx] <= n_blocks)
+        # Count oversubscribed primary demand (using shifted ranks and per-student k_i)
+        topk_dem = sum(
+            1 for st in students if st["ranks"][s_idx] <= student_required_electives(st, n_blocks)
+        )
         subject_cutoffs.append(
             {
                 "subject": s_name,
@@ -1701,13 +1779,21 @@ def package_scenario_result(
             }
         )
 
+    # Raw rank-count buckets (relative to global n_blocks / 3) preserved for backwards compatibility;
+    # prefer topk_seats, miss_1_seats, miss_2_seats, miss_3_plus_seats, and penalty_gt_k for per-student k_i.
     rank_k1 = rank_counts.get(str(n_blocks + 1), 0)
     rank_k2 = rank_counts.get(str(n_blocks + 2), 0)
     rank_k3_plus = sum(rank_counts.get(str(r), 0) for r in range(n_blocks + 3, n_subj + 1))
     top3_seats = sum(rank_counts.get(str(r), 0) for r in range(1, min(4, n_subj + 1)))
-    flat_top_points_max = total_seats * flat_top_val
-    scoring_points = linear_points if scoring_target == "linear" else flat_top_points
-    scoring_points_max = linear_points_max if scoring_target == "linear" else flat_top_points_max
+    if scoring_target == "linear":
+        scoring_points: int | None = linear_points
+        scoring_points_max: int | None = linear_points_max
+    elif scoring_target == "flat_top3_linear":
+        scoring_points = flat_top_points
+        scoring_points_max = flat_top_points_max
+    else:
+        scoring_points = None
+        scoring_points_max = None
 
     # Format human-readable envy summary
     envy_summary = [
@@ -1764,6 +1850,13 @@ def package_scenario_result(
         "rank_k1_seats": rank_k1,
         "rank_k2_seats": rank_k2,
         "rank_k3_plus_seats": rank_k3_plus,
+        "miss_1_seats": miss_1_seats,
+        "miss_2_seats": miss_2_seats,
+        "miss_3_plus_seats": miss_3_plus_seats,
+        "multi_miss_students": multi_miss_students,
+        "tail_penalty_units": tail_penalty_units,
+        "worst_miss": worst_miss,
+        "worst_rank": worst_rank,
         "penalty_gt_k": penalty_gt_k,
         "penalty_gt3": penalty_gt3,
         "linear_points": linear_points,
@@ -1874,9 +1967,10 @@ def solve_scenarios(
         scoring_target = "linear" if config.get("include_option_b") is False else "both"
     else:
         scoring_target = str(raw_scoring_target).strip().lower()
-    if scoring_target not in ("both", "linear", "flat_top3_linear"):
+    if scoring_target not in ("all", "tail_penalty", "flat_top3_linear", "linear", "both"):
         raise ValueError(
-            f"Unsupported scoring_target: {scoring_target}. Expected 'both', 'linear', or 'flat_top3_linear'."
+            f"Unsupported scoring_target: {scoring_target}. "
+            "Expected 'all', 'tail_penalty', 'flat_top3_linear', 'linear', or 'both'."
         )
 
     exhaustive = bool(config.get("exhaustive", False))
@@ -1990,7 +2084,9 @@ def solve_scenarios(
             for i in offered_indices
         ]
         combo_demand_scores = [
-            sum(1 for st in combo_students if st["ranks"][s_local] <= n_blocks)
+            sum(
+                1 for st in combo_students if st["ranks"][s_local] <= student_required_electives(st, n_blocks)
+            )
             for s_local in range(len(offered_indices))
         ]
         combo_merit_mat = [[row[i] for i in offered_indices] for row in merit_mat]
@@ -2018,12 +2114,30 @@ def solve_scenarios(
         )
 
         if allocation_mode == "cohort_satisfaction":
-            flat_title = f"Flat Top-{n_blocks} + Linear Tail"
             option_specs: list[tuple[str, str, Any, str, float]] = []
-            if scoring_target in ("both", "linear"):
-                option_specs.append(("linear", "Linear across all ranks", subset_cost_linear, "linear", 60_000.0))
-            if scoring_target in ("both", "flat_top3_linear"):
-                option_specs.append(("flat_top3_linear", flat_title, subset_cost_flat_top3_linear, "flat_top3_linear", 60_000.0))
+            if scoring_target == "all":
+                option_specs = [
+                    ("tail_penalty", "Tail penalty", subset_cost_tail_penalty, "tail_penalty", 80_000.0),
+                    ("flat_top3_linear", "Top choices", subset_cost_flat_top3_linear, "flat_top3_linear", 60_000.0),
+                    ("linear", "Linear", subset_cost_linear, "linear", 60_000.0),
+                ]
+            elif scoring_target == "tail_penalty":
+                option_specs = [
+                    ("tail_penalty", "Tail penalty", subset_cost_tail_penalty, "tail_penalty", 80_000.0),
+                ]
+            elif scoring_target == "flat_top3_linear":
+                option_specs = [
+                    ("flat_top3_linear", "Top choices", subset_cost_flat_top3_linear, "flat_top3_linear", 60_000.0),
+                ]
+            elif scoring_target == "linear":
+                option_specs = [
+                    ("linear", "Linear", subset_cost_linear, "linear", 60_000.0),
+                ]
+            else:  # "both" (API compatibility: linear, flat_top3_linear)
+                option_specs = [
+                    ("linear", "Linear", subset_cost_linear, "linear", 60_000.0),
+                    ("flat_top3_linear", "Top choices", subset_cost_flat_top3_linear, "flat_top3_linear", 60_000.0),
+                ]
 
             for opt_code, opt_title, cost_fn, opt_slug, lag_scale in option_specs:
                 t_opt = time.time()
@@ -2238,11 +2352,18 @@ def solve_scenarios(
         else:
             # Mode 2: Strict Per-Subject Merit Priority (No Justified Envy)
             t_m2 = time.time()
-            m2_target = "linear" if scoring_target == "linear" else "flat_top3_linear"
-            m2_cost_fn = subset_cost_linear if m2_target == "linear" else subset_cost_flat_top3_linear
-            m2_target_label = (
-                "Linear across all ranks" if m2_target == "linear" else f"Flat Top-{n_blocks} + Linear Tail"
-            )
+            if scoring_target in ("all", "tail_penalty"):
+                m2_target = "tail_penalty"
+                m2_cost_fn = subset_cost_tail_penalty
+                m2_target_label = "Tail penalty"
+            elif scoring_target == "linear":
+                m2_target = "linear"
+                m2_cost_fn = subset_cost_linear
+                m2_target_label = "Linear"
+            else:
+                m2_target = "flat_top3_linear"
+                m2_cost_fn = subset_cost_flat_top3_linear
+                m2_target_label = "Top choices"
             best_key = (10**9, 10**18, 10**18)  # (envy_count, pref_cost, merit_cost)
             best_m2_pack = None
             eval_limit = len(layouts) if exhaustive else min(len(layouts), 48)

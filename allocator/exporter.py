@@ -14,6 +14,8 @@ import zipfile
 from typing import Any
 from xml.sax.saxutils import escape
 
+from .parsers import rank_ordinal
+
 NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
@@ -190,7 +192,9 @@ def _student_table_rows(scenario: dict[str, Any], subjects: list[str]) -> tuple[
         header.extend([f"{bn}_Subject", f"{bn}_Rank"])
         if merit_active:
             header.append(f"{bn}_Order")
-    header.extend(["External_Elective", "Assigned_Ranks", f"Top{k}_Hits", "Rank_Sum", *exp_subjects])
+    header.extend(
+        ["External_Elective", "Assigned_Ranks", f"Top{k}_Hits", "Miss_Count", "Max_Miss_Depth", "Rank_Sum", *exp_subjects]
+    )
 
     rows: list[list[Any]] = []
     for st in scenario["students"]:
@@ -199,7 +203,17 @@ def _student_table_rows(scenario: dict[str, Any], subjects: list[str]) -> tuple[
             r.extend([asgn["subject"], asgn["rank_ordinal"]])
             if merit_active:
                 r.append(_format_order_val(asgn.get("merit_rank"), asgn.get("merit_raw"), val_type))
-        r.extend([st.get("external_elective", ""), st["assigned_ranks_str"], st["topk_hits"], st["rank_sum"], *st["all_ranks"]])
+        r.extend(
+            [
+                st.get("external_elective", ""),
+                st["assigned_ranks_str"],
+                st["topk_hits"],
+                st.get("miss_count", max(0, st.get("required_electives", k) - st["topk_hits"])),
+                st.get("max_miss_depth", 0),
+                st["rank_sum"],
+                *st["all_ranks"],
+            ]
+        )
         rows.append(r)
     return header, rows
 
@@ -257,6 +271,20 @@ def _build_summary_rows(
     scoring_pts = scenario.get("scoring_points")
     scoring_pts_max = scenario.get("scoring_points_max")
     pen_gt_k = scenario.get("penalty_gt_k", scenario.get("penalty_gt3", 0))
+    miss_1 = scenario.get("miss_1_seats", scenario.get("rank_k1_seats", 0))
+    miss_2 = scenario.get("miss_2_seats", scenario.get("rank_k2_seats", 0))
+    miss_3p = scenario.get("miss_3_plus_seats", scenario.get("rank_k3_plus_seats", 0))
+    multi_miss = scenario.get("multi_miss_students", 0)
+    tail_units = scenario.get("tail_penalty_units", 0)
+    worst_miss = scenario.get("worst_miss", 0)
+    worst_rank = scenario.get("worst_rank", 0)
+    has_reduced = bool(scenario.get("reduced_load_students"))
+    primary_desc = f"primary choices (top {k}; top {max(1, k - 1)} for External-3rd)" if has_reduced else f"top {k} choices"
+    scoring_detail = (
+        f"Tail units: {tail_units}"
+        if scenario.get("scoring_target") == "tail_penalty"
+        else (f"Points: {scoring_pts}/{scoring_pts_max}" if scoring_pts is not None else "")
+    )
 
     rows: list[list[Any]] = [
         [f"Subject Allocation Summary: {scenario['label']}", "", "", "", "", ""],
@@ -267,7 +295,7 @@ def _build_summary_rows(
         [
             "Scoring Target",
             scoring_label,
-            f"Points: {scoring_pts}/{scoring_pts_max}" if scoring_pts is not None else "",
+            scoring_detail,
         ],
         ["Students Allocated", scenario["n_students"], cls_breakdown],
         ["Offered Classes", scenario["n_classes"], f"Blocks: {', '.join(scenario['block_names'])}"],
@@ -325,25 +353,32 @@ def _build_summary_rows(
     rows.extend(
         [
             [
-                f"Full Top-{k} Students",
+                "Full Primary Students",
                 f"{scenario['full_topk_students']} / {scenario['n_students']}",
-                f"{scenario['full_topk_pct']}% receive all required in-school electives from their top {k} choices",
+                f"{scenario['full_topk_pct']}% receive all required in-school electives from their {primary_desc}",
             ],
             [
-                f"Students with >= {max(1, k - 1)} Top-{k}",
+                "Students with <= 1 Miss",
                 f"{scenario['near_topk_students']} / {scenario['n_students']}",
-                f"{scenario['near_topk_pct']}% receive at least {max(1, k - 1)} top-{k} choices",
+                f"{scenario['near_topk_pct']}% receive at least k_i - 1 primary choices",
             ],
             [
-                f"Top-{k} Seats Granted",
+                "Primary Seats Granted",
                 f"{scenario['topk_seats']} / {scenario['total_seats']}",
                 f"{scenario['topk_seats_pct']}% of {scenario['total_seats']} total in-school elective seats",
             ],
-            [f"1st..{k}th Choice Seats", topk_parts, "By student preference rank"],
+            [f"1st..{k}th Choice Seats", topk_parts, "Raw preference rank counts"],
             [
-                f"{k + 1}th / {k + 2}th / {k + 3}th+ Choice Seats",
-                f"{scenario['rank_k1_seats']} / {scenario['rank_k2_seats']} / {scenario['rank_k3_plus_seats']}",
-                f"Tail penalty sum(max(0, r - {k})) = {pen_gt_k}",
+                "+1 Miss / +2 Tail / +3+ Tail Seats",
+                f"{miss_1} / {miss_2} / {miss_3p}",
+                f"Miss depth sum (>k_i) = {pen_gt_k}; Tail penalty units = {tail_units}",
+            ],
+            [
+                "Multi-Miss Students (>=2 misses)",
+                multi_miss,
+                f"Worst miss: +{worst_miss}; Worst choice: {rank_ordinal(worst_rank)}"
+                if worst_rank
+                else "No misses",
             ],
             ["Total Rank Sum (Mean Rank)", scenario["total_rank_sum"], f"Mean rank = {scenario['mean_rank']}"],
             [
@@ -399,10 +434,11 @@ def _build_summary_rows(
     if scenario.get("tail_cases"):
         rows.append([])
         bold_rows.add(len(rows) + 1)
-        rows.append([f"Students Assigned a {k + 2}th-Choice or Lower Elective ({len(scenario['tail_cases'])})"])
+        rows.append([f"Tail & Multi-Miss Students ({len(scenario['tail_cases'])})"])
         header_rows.add(len(rows) + 1)
-        rows.append(["Class", "#", "ID", "Name", "姓名", *scenario["block_names"]])
+        rows.append(["Class", "#", "ID", "Name", "姓名", "Primary_K", "Misses", "Worst_Miss", *scenario["block_names"]])
         for c in scenario["tail_cases"]:
+            m_depth = c.get("max_miss_depth", 0)
             rows.append(
                 [
                     c["class"],
@@ -410,6 +446,9 @@ def _build_summary_rows(
                     c["id"],
                     c["name"],
                     c["chi_name"],
+                    c.get("required_electives", k),
+                    c.get("miss_count", 0),
+                    f"+{m_depth}" if m_depth else "0",
                     *[f"{a['subject']} ({a['rank_ordinal']})" for a in c["assignments"]],
                 ]
             )
@@ -424,16 +463,32 @@ def _build_summary_rows(
                 "Scenario",
                 "Scoring Target",
                 "Classes",
-                f"Full Top-{k}",
-                f"Top-{k} Seats",
-                f"{k + 1}th / {k + 2}th / {k + 3}th+",
-                f"Penalty (>{k})",
+                "Full Primary",
+                "Primary Seats",
+                "+1 / +2 / +3+ Miss",
+                "Multi-Miss",
+                "Tail Units",
+                "Worst Choice",
+                "Penalty (>k_i)",
                 "Total Rank Sum",
-                "Points",
+                "Score",
                 "Justified Envy",
             ]
         )
         for sc in all_scenarios:
+            sc_m1 = sc.get("miss_1_seats", sc.get("rank_k1_seats", 0))
+            sc_m2 = sc.get("miss_2_seats", sc.get("rank_k2_seats", 0))
+            sc_m3 = sc.get("miss_3_plus_seats", sc.get("rank_k3_plus_seats", 0))
+            sc_wr = sc.get("worst_rank", 0)
+            sc_score = (
+                f"Tail {sc.get('tail_penalty_units', 0)}"
+                if sc.get("scoring_target") == "tail_penalty"
+                else (
+                    f"{sc.get('scoring_points', '')}/{sc.get('scoring_points_max', '')}"
+                    if sc.get("scoring_points") is not None
+                    else ""
+                )
+            )
             rows.append(
                 [
                     sc["label"],
@@ -441,12 +496,13 @@ def _build_summary_rows(
                     sc["n_classes"],
                     f"{sc['full_topk_students']} / {sc['n_students']} ({sc['full_topk_pct']}%)",
                     f"{sc['topk_seats']} / {sc['total_seats']} ({sc['topk_seats_pct']}%)",
-                    f"{sc['rank_k1_seats']} / {sc['rank_k2_seats']} / {sc['rank_k3_plus_seats']}",
+                    f"{sc_m1} / {sc_m2} / {sc_m3}",
+                    sc.get("multi_miss_students", 0),
+                    sc.get("tail_penalty_units", 0),
+                    rank_ordinal(sc_wr) if sc_wr else "",
                     sc.get("penalty_gt_k", sc.get("penalty_gt3", 0)),
                     sc["total_rank_sum"],
-                    f"{sc.get('scoring_points', '')}/{sc.get('scoring_points_max', '')}"
-                    if sc.get("scoring_points") is not None
-                    else "",
+                    sc_score,
                     sc["justified_envy_count"],
                 ]
             )
@@ -665,6 +721,13 @@ def build_comparison_csv_bytes(scenarios: list[dict[str, Any]]) -> bytes:
         f"{k + 1}th",
         f"{k + 2}th",
         f"{k + 3}th_Plus",
+        "Miss_1_Seats",
+        "Miss_2_Seats",
+        "Miss_3_Plus_Seats",
+        "Multi_Miss_Students",
+        "Tail_Penalty_Units",
+        "Worst_Miss",
+        "Worst_Rank",
         f"Penalty_Gt{k}",
         "Total_Rank_Sum",
         "Mean_Rank",
@@ -697,11 +760,18 @@ def build_comparison_csv_bytes(scenarios: list[dict[str, Any]]) -> bytes:
                 sc["rank_k1_seats"],
                 sc["rank_k2_seats"],
                 sc["rank_k3_plus_seats"],
+                sc.get("miss_1_seats", sc["rank_k1_seats"]),
+                sc.get("miss_2_seats", sc["rank_k2_seats"]),
+                sc.get("miss_3_plus_seats", sc["rank_k3_plus_seats"]),
+                sc.get("multi_miss_students", 0),
+                sc.get("tail_penalty_units", 0),
+                sc.get("worst_miss", 0),
+                sc.get("worst_rank", 0),
                 sc.get("penalty_gt_k", sc.get("penalty_gt3", 0)),
                 sc["total_rank_sum"],
                 sc["mean_rank"],
-                sc.get("scoring_points", ""),
-                sc.get("scoring_points_max", ""),
+                "" if sc.get("scoring_points") is None else sc.get("scoring_points"),
+                "" if sc.get("scoring_points_max") is None else sc.get("scoring_points_max"),
                 sc["justified_envy_count"],
                 *blk_strs,
             ]

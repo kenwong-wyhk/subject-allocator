@@ -31,7 +31,7 @@ const state = {
   f4DraftOrder: [],       // Full relative subject order preserving off subjects across 0 <-> >0 toggles
   blockNames: ["X1", "X2", "X3"],
   allocationMode: "cohort_satisfaction", // "cohort_satisfaction" | "strict_merit"
-  scoringTarget: "both",                 // "both" | "linear" | "flat_top3_linear"
+  scoringTarget: "all",                  // "all" | "tail_penalty" | "flat_top3_linear" | "linear"
   subjectsConfig: [],
   results: null,          // Response from /api/solve
   resultsStale: false,
@@ -443,7 +443,11 @@ function computeLiveDemand(studentsList, subjects) {
     };
     for (let k = 2; k <= Math.min(5, nSubj); k++) {
       let tot = 0;
-      for (let r = 1; r <= k; r++) tot += byRank[String(r)] || 0;
+      for (const st of studentsList) {
+        if (st.ranks && st.ranks[sIdx] <= studentRequiredElectives(st, k)) {
+          tot += 1;
+        }
+      }
       entry[`top_${k}`] = tot;
     }
     demand[subj] = entry;
@@ -2003,14 +2007,20 @@ function handleBlockCountChange() {
 function renderSubjectsConfigTable() {
   if (!state.cohort) return;
   const k = state.blockNames.length;
-  $("thTopK").textContent = `Top-${k}`;
   const topKey = `top_${k}`;
   const tbody = $("subjectsConfigBody");
   if (isCohortRosterOnly(state.cohort) || state.subjectsConfig.length === 0) {
+    $("thTopK").textContent = "Primary";
     tbody.innerHTML = `<tr><td colspan="12" class="muted-cell">No ranked subjects loaded yet.</td></tr>`;
     return;
   }
   const part = getActiveParticipants();
+  const hasReduced = part.activeAll.some((st) => studentRequiredElectives(st, k) < k);
+  const thTopK = $("thTopK");
+  thTopK.textContent = hasReduced ? "Primary" : `Top-${k}`;
+  thTopK.title = hasReduced
+    ? `1st–${rankOrdinal(k)} (1st–${rankOrdinal(Math.max(1, k - 1))} for External-3rd)`
+    : `1st–${rankOrdinal(k)}`;
   const liveDemand = computeLiveDemand(part.activeAll, state.cohort.subjects || []);
 
   tbody.innerHTML = state.subjectsConfig
@@ -2183,7 +2193,8 @@ function updateCapacitySummary() {
 }
 
 function setScoringTarget(val) {
-  const clean = val === "linear" || val === "flat_top3_linear" ? val : "both";
+  const validTargets = new Set(["all", "tail_penalty", "flat_top3_linear", "linear"]);
+  const clean = validTargets.has(val) ? val : "all";
   state.scoringTarget = clean;
   const sel = $("scoringTargetSelect");
   if (sel && sel.value !== clean) sel.value = clean;
@@ -2197,16 +2208,15 @@ function setScoringTarget(val) {
 }
 
 function updateScoringTargetLabels() {
-  const k = state.blockNames.length;
   const sel = $("scoringTargetSelect");
   if (sel) {
     const flatOpt = sel.querySelector('option[value="flat_top3_linear"]');
-    if (flatOpt) flatOpt.textContent = `Top-${k} focus`;
+    if (flatOpt) flatOpt.textContent = "Top choices";
   }
   const topBtn = $("btnTargetTopK");
   if (topBtn) {
-    topBtn.textContent = `Top-${k} focus`;
-    topBtn.title = `Keep as many placements inside Top-${k} as possible`;
+    topBtn.textContent = "Top choices";
+    topBtn.title = "Maximize primary-choice placements";
   }
   updateModeDescription();
 }
@@ -2329,12 +2339,31 @@ function renderResults() {
   setActiveTab(state.activeTab, false);
 }
 
-function formatScoringLabel(raw, k = 3) {
+function formatScoringLabel(raw) {
   const txt = String(raw || "");
   return txt
-    .replace(/Flat Top-(\d+)\s*\+\s*Linear Tail/gi, "Top-$1 focus")
+    .replace(/Flat Top-(\d+)\s*\+\s*Linear Tail/gi, "Top choices")
     .replace(/Linear across all ranks/gi, "Linear")
+    .replace(/tail_penalty/gi, "Tail penalty")
+    .replace(/flat_top3_linear/gi, "Top choices")
     .replace(/Strict Merit Priority/gi, "Strict merit");
+}
+
+function getScenarioMissStats(sc) {
+  const m1 = sc.miss_1_seats ?? sc.rank_k1_seats ?? 0;
+  const m2 = sc.miss_2_seats ?? sc.rank_k2_seats ?? 0;
+  const m3p = sc.miss_3_plus_seats ?? sc.rank_k3_plus_seats ?? 0;
+  const tail2Plus = m2 + m3p;
+  const multi = sc.multi_miss_students ?? 0;
+  const tailUnits = sc.tail_penalty_units ?? 0;
+  const worstRank = sc.worst_rank ?? 0;
+  const worstMiss = sc.worst_miss ?? 0;
+  const worstText = worstRank
+    ? worstMiss > 0
+      ? `${rankOrdinal(worstRank)} (+${worstMiss})`
+      : rankOrdinal(worstRank)
+    : "—";
+  return { m1, m2, m3p, tail2Plus, multi, tailUnits, worstRank, worstMiss, worstText };
 }
 
 function formatOptimalityNote(sc) {
@@ -2357,26 +2386,57 @@ function formatOptimalityNote(sc) {
 function renderScenarioStrip() {
   const strip = $("scenarioStrip");
   const scenarios = state.results.scenarios;
-  const k = state.results.n_blocks;
 
   strip.innerHTML = scenarios
     .map((sc) => {
       const active = sc.slug === state.activeScenarioSlug;
-      const pen = sc.penalty_gt_k ?? sc.penalty_gt3 ?? 0;
-      const excl = (sc.excluded_subjects || []).length
-        ? `, off: ${sc.excluded_subjects.join(", ")}`
+      const ms = getScenarioMissStats(sc);
+      const exclBadge = (sc.excluded_subjects || []).length
+        ? `<span class="tag tag--off">${escapeHtml(sc.excluded_subjects.join(", "))} off</span>`
         : "";
-      const cleanLabel = formatScoringLabel(sc.label, k);
+      const cleanLabel = formatScoringLabel(sc.label);
+      const tailWarn = ms.tail2Plus > 0 ? " scenario-stat--warn" : "";
+      const multiWarn = ms.multi > 0 ? " scenario-stat--warn" : "";
       return `
         <div class="scenario-card" data-active="${active}">
           <button type="button" class="scenario-btn" data-slug="${escapeHtml(sc.slug)}" aria-pressed="${active}">
-            <span class="scenario-btn__title">${escapeHtml(cleanLabel)}</span>
-            <span class="scenario-btn__metrics">
-              <span>Top-${k}: ${sc.topk_seats}/${sc.total_seats} (${sc.topk_seats_pct}%)</span>
-              <span>Sum ${sc.total_rank_sum}</span>
+            <span class="scenario-btn__head">
+              <span class="scenario-btn__title">${escapeHtml(cleanLabel)}</span>
+              ${exclBadge}
             </span>
-            <span class="scenario-btn__sub">
-              Pen ${pen}, ${k + 1}th ${sc.rank_k1_seats}, ${k + 2}th+ ${sc.rank_k2_seats + sc.rank_k3_plus_seats}, Envy ${sc.justified_envy_count}${escapeHtml(excl)}
+            <span class="scenario-btn__stats">
+              <span class="scenario-stat">
+                <span class="scenario-stat__label">Primary seats</span>
+                <span class="scenario-stat__val">${sc.topk_seats}/${sc.total_seats}</span>
+              </span>
+              <span class="scenario-stat">
+                <span class="scenario-stat__label">Full primary</span>
+                <span class="scenario-stat__val">${sc.full_topk_students}/${sc.n_students}</span>
+              </span>
+              <span class="scenario-stat">
+                <span class="scenario-stat__label">+1 miss</span>
+                <span class="scenario-stat__val">${ms.m1}</span>
+              </span>
+              <span class="scenario-stat${tailWarn}">
+                <span class="scenario-stat__label">+2+ tail</span>
+                <span class="scenario-stat__val">${ms.tail2Plus}</span>
+              </span>
+              <span class="scenario-stat${multiWarn}">
+                <span class="scenario-stat__label">Multi-miss</span>
+                <span class="scenario-stat__val">${ms.multi}</span>
+              </span>
+              <span class="scenario-stat">
+                <span class="scenario-stat__label">Worst choice</span>
+                <span class="scenario-stat__val">${escapeHtml(ms.worstText)}</span>
+              </span>
+              <span class="scenario-stat">
+                <span class="scenario-stat__label">Rank sum</span>
+                <span class="scenario-stat__val">${sc.total_rank_sum}</span>
+              </span>
+              <span class="scenario-stat">
+                <span class="scenario-stat__label">Envy</span>
+                <span class="scenario-stat__val">${sc.justified_envy_count}</span>
+              </span>
             </span>
           </button>
           <div class="scenario-card__footer">
@@ -2410,36 +2470,26 @@ function renderComparisonTable(activeSc) {
     panel.hidden = true;
     return;
   }
-  const k = activeSc.n_blocks;
-  $("thCompTopK").textContent = `Top-${k} seats`;
-  $("thCompTail").textContent = `${k + 1}th / ${k + 2}th+`;
-  $("thCompPen").textContent = `Penalty (>${k})`;
 
   $("comparisonBody").innerHTML = scenarios
     .map((sc) => {
-      const rc = sc.rank_counts || {};
-      const topBreakdown = `${rc["1"] || 0} / ${rc["2"] || 0} / ${rc["3"] || 0}`;
-      const tailBreakdown = `${sc.rank_k1_seats} / ${sc.rank_k2_seats + sc.rank_k3_plus_seats}`;
-      const pen = sc.penalty_gt_k ?? sc.penalty_gt3 ?? 0;
-      const pts =
-        sc.scoring_points !== undefined && sc.scoring_points_max !== undefined
-          ? `${sc.scoring_points}/${sc.scoring_points_max}`
-          : "";
+      const ms = getScenarioMissStats(sc);
       const rowCls = sc.slug === activeSc.slug ? ' class="is-active-row"' : "";
       const exclNote = (sc.excluded_subjects || []).length
         ? ` <span class="merit-note">(${escapeHtml(sc.excluded_subjects.join(", "))} off)</span>`
         : "";
       return `
         <tr${rowCls} data-comp-slug="${escapeHtml(sc.slug)}">
-          <td class="subj-name">${escapeHtml(formatScoringLabel(sc.label, k))}${exclNote}</td>
-          <td>${escapeHtml(formatScoringLabel(sc.scoring_target_label || sc.scoring_target || "", k))}</td>
+          <td class="subj-name">${escapeHtml(formatScoringLabel(sc.label))}${exclNote}</td>
+          <td>${escapeHtml(formatScoringLabel(sc.scoring_target_label || sc.scoring_target || ""))}</td>
           <td class="num">${sc.n_classes}</td>
+          <td class="num">${sc.full_topk_students}/${sc.n_students}</td>
           <td class="num">${sc.topk_seats}/${sc.total_seats}</td>
-          <td class="num">${topBreakdown}</td>
-          <td class="num">${tailBreakdown}</td>
-          <td class="num">${pen}</td>
+          <td class="num">${ms.m1}</td>
+          <td class="num">${ms.tail2Plus}</td>
+          <td class="num">${ms.multi}</td>
+          <td class="num">${escapeHtml(ms.worstText)}</td>
           <td class="num">${sc.total_rank_sum}</td>
-          <td class="num">${escapeHtml(pts)}</td>
           <td class="num">${sc.justified_envy_count}</td>
         </tr>
       `;
@@ -2452,48 +2502,42 @@ function renderComparisonTable(activeSc) {
 function renderActiveScenarioViews(sc) {
   if (!sc) return;
   const k = sc.n_blocks;
-  const rc = sc.rank_counts || {};
-  const pen = sc.penalty_gt_k ?? sc.penalty_gt3 ?? 0;
+  const ms = getScenarioMissStats(sc);
   $("optimalityNote").textContent = formatOptimalityNote(sc);
 
   // 1. KPI stat row
-  const topBreakdown = Array.from({ length: Math.min(k, 3) }, (_, idx) => `${rankOrdinal(idx + 1)} ${rc[String(idx + 1)] || 0}`).join(", ");
-  const ptsVal =
-    sc.scoring_points !== undefined && sc.scoring_points_max !== undefined
-      ? `${sc.scoring_points}/${sc.scoring_points_max}`
-      : `${sc.first_choice_seats}`;
-  const ptsDetail = formatScoringLabel(sc.scoring_target_label || `${sc.topk_seats_pct}% granted`, k);
+  const worstDetail = ms.worstMiss > 0 ? `+${ms.worstMiss} miss` : "All primary";
 
   $("kpiRow").innerHTML = `
     <div class="kpi-item">
-      <span class="kpi-item__label">Full top-${k}</span>
+      <span class="kpi-item__label">Primary seats</span>
+      <span class="kpi-item__value">${sc.topk_seats}/${sc.total_seats}</span>
+      <span class="kpi-item__detail">${sc.topk_seats_pct}%</span>
+    </div>
+    <div class="kpi-item">
+      <span class="kpi-item__label">Full primary</span>
       <span class="kpi-item__value">${sc.full_topk_students}/${sc.n_students}</span>
       <span class="kpi-item__detail">${sc.full_topk_pct}%</span>
     </div>
     <div class="kpi-item">
-      <span class="kpi-item__label">Top-${k} seats</span>
-      <span class="kpi-item__value">${sc.topk_seats}/${sc.total_seats}</span>
-      <span class="kpi-item__detail">${topBreakdown}</span>
+      <span class="kpi-item__label">+1 miss</span>
+      <span class="kpi-item__value">${ms.m1}</span>
+      <span class="kpi-item__detail">Multi-miss ${ms.multi}</span>
+    </div>
+    <div class="kpi-item">
+      <span class="kpi-item__label">+2+ tail</span>
+      <span class="kpi-item__value">${ms.tail2Plus}</span>
+      <span class="kpi-item__detail">+2 ${ms.m2} · +3+ ${ms.m3p}</span>
+    </div>
+    <div class="kpi-item">
+      <span class="kpi-item__label">Worst choice</span>
+      <span class="kpi-item__value">${ms.worstRank ? escapeHtml(rankOrdinal(ms.worstRank)) : "—"}</span>
+      <span class="kpi-item__detail">${escapeHtml(worstDetail)}</span>
     </div>
     <div class="kpi-item">
       <span class="kpi-item__label">Rank sum</span>
       <span class="kpi-item__value">${sc.total_rank_sum}</span>
-      <span class="kpi-item__detail">Mean ${sc.mean_rank}</span>
-    </div>
-    <div class="kpi-item">
-      <span class="kpi-item__label">Penalty (&gt;${k})</span>
-      <span class="kpi-item__value">${pen}</span>
-      <span class="kpi-item__detail">${k + 1}th ${sc.rank_k1_seats}, ${k + 2}th ${sc.rank_k2_seats}, ${k + 3}th+ ${sc.rank_k3_plus_seats}</span>
-    </div>
-    <div class="kpi-item">
-      <span class="kpi-item__label">Points</span>
-      <span class="kpi-item__value">${escapeHtml(ptsVal)}</span>
-      <span class="kpi-item__detail">${escapeHtml(ptsDetail)}</span>
-    </div>
-    <div class="kpi-item">
-      <span class="kpi-item__label">Justified envy</span>
-      <span class="kpi-item__value">${sc.justified_envy_count}</span>
-      <span class="kpi-item__detail">${sc.merit_active ? "Per subject" : "No order file"}</span>
+      <span class="kpi-item__detail">Mean ${sc.mean_rank} · Envy ${sc.justified_envy_count}</span>
     </div>
   `;
 
@@ -2559,7 +2603,12 @@ function renderActiveScenarioViews(sc) {
     .join("");
 
   // 3. Per-subject cut-offs table
-  $("thCutoffDemand").textContent = `Top-${k} demand`;
+  const thCutoff = $("thCutoffDemand");
+  thCutoff.textContent = sc.reduced_load_students > 0 ? "Primary demand" : `Top-${k} demand`;
+  thCutoff.title =
+    sc.reduced_load_students > 0
+      ? `1st–${rankOrdinal(k)} (1st–${rankOrdinal(Math.max(1, k - 1))} for External-3rd)`
+      : `1st–${rankOrdinal(k)}`;
   $("cutoffsBody").innerHTML = (sc.subject_cutoffs || [])
     .map((item) => {
       const statusTag = item.oversubscribed
@@ -2654,8 +2703,8 @@ function populateStudentFilters(sc) {
     : "";
   rankSel.innerHTML = `
     <option value="all">All students</option>
-    <option value="miss">Any missed top choice</option>
-    <option value="tail">Any ${rankOrdinal(k + 2)}+ tail choice</option>
+    <option value="miss">Any missed primary</option>
+    <option value="tail">Tail or multi-miss</option>
     ${extOpt}
   `;
   const validOpts = sc.has_external_electives ? ["all", "miss", "tail", "ext"] : ["all", "miss", "tail"];
@@ -2671,9 +2720,11 @@ function renderStudentsTable(sc) {
 
   const filtered = sc.students.filter((st) => {
     const stK = st.required_electives || k;
+    const missCount = st.miss_count ?? Math.max(0, stK - (st.topk_hits ?? 0));
+    const maxMissDepth = st.max_miss_depth ?? Math.max(0, (st.max_rank ?? 0) - stK);
     if (clsFilter !== "all" && st.class !== clsFilter) return false;
-    if (rankFilter === "miss" && st.max_rank < k + 1) return false;
-    if (rankFilter === "tail" && st.max_rank < k + 2) return false;
+    if (rankFilter === "miss" && missCount < 1) return false;
+    if (rankFilter === "tail" && maxMissDepth < 2 && missCount < 2) return false;
     if (rankFilter === "ext" && !st.external_elective && stK >= k) return false;
     if (query) {
       const hay = `${st.id_str} ${st.name} ${st.chi_name} ${st.class} ${st.external_elective || ""}`.toLowerCase();
@@ -2694,6 +2745,7 @@ function renderStudentsTable(sc) {
 
   $("studentsFilterCount").textContent = `Showing ${filtered.length} of ${sc.n_students} students`;
 
+  const primaryColLabel = sc.reduced_load_students > 0 ? "Primary" : `Top-${k}`;
   $("studentsTableHead").innerHTML = `
     <tr>
       <th scope="col">Class</th>
@@ -2703,7 +2755,7 @@ function renderStudentsTable(sc) {
       <th scope="col">姓名</th>
       ${sc.block_names.map((bn) => `<th scope="col">${escapeHtml(bn)}</th>`).join("")}
       <th scope="col">External elective</th>
-      <th scope="col" class="num">Top-${k}</th>
+      <th scope="col" class="num">${primaryColLabel}</th>
       <th scope="col" class="num">Rank sum</th>
     </tr>
   `;
@@ -2723,7 +2775,7 @@ function renderStudentsTable(sc) {
               </td>
             `;
           }
-          const pillCls = a.rank <= k ? "rank-pill--top" : a.rank === k + 1 ? "rank-pill--miss" : "rank-pill--tail";
+          const pillCls = a.rank <= stK ? "rank-pill--top" : a.rank === stK + 1 ? "rank-pill--miss" : "rank-pill--tail";
           const meritHtml =
             sc.merit_active && a.merit_rank !== null
               ? `<span class="merit-note">${escapeHtml(formatOrderValue(a.merit_rank, a.merit_raw, sc.merit_value_type))}</span>`
@@ -2795,10 +2847,11 @@ function renderRostersTable(sc) {
 
   $("rostersTableBody").innerHTML = filtered
     .map((r) => {
+      const rK = r.required_electives || k;
       const pillCls =
-        r.preference_rank <= k
+        r.preference_rank <= rK
           ? "rank-pill--top"
-          : r.preference_rank === k + 1
+          : r.preference_rank === rK + 1
             ? "rank-pill--miss"
             : "rank-pill--tail";
       const orderTxt = sc.merit_active
@@ -4071,9 +4124,9 @@ function renderS2StudentsTable() {
           const pillCls =
             a.rank === null || a.rank === undefined
               ? ""
-              : a.rank <= k
+              : a.rank <= stK
                 ? "rank-pill--top"
-                : a.rank === k + 1
+                : a.rank === stK + 1
                   ? "rank-pill--miss"
                   : "rank-pill--tail";
           const rkHtml = a.rank_ordinal ? `<span class="rank-pill ${pillCls}">${escapeHtml(a.rank_ordinal)}</span>` : "";

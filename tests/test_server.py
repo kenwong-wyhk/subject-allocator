@@ -50,6 +50,11 @@ class TestHttpServer(unittest.TestCase):
         self.assertIn(b"Subject Allocator", body)
         self.assertIn(b"exhaustiveProofCheck", body)
         self.assertIn(b"scoringTargetSelect", body)
+        self.assertIn(b'data-target-val="all"', body)
+        self.assertIn(b'data-target-val="tail_penalty"', body)
+        self.assertIn(b"Compare all", body)
+        self.assertIn(b"Tail penalty", body)
+        self.assertIn(b"Top choices", body)
         self.assertIn(b"btnStage1", body)
         self.assertIn(b"btnStage2", body)
         self.assertIn(b"btnProceedStage2", body)
@@ -607,6 +612,61 @@ class TestHttpServer(unittest.TestCase):
         flat_s2 = "\n".join(str(c) for row in s2_sheets["Appeal_Summary"] for c in row if c is not None)
         self.assertIn("Marksheet Formula Rules (Custom)", flat_s2)
         self.assertIn("3 * CL + ENG", flat_s2)
+
+    def test_solve_scoring_target_all_and_export(self) -> None:
+        choices_bytes, _ = generate_sample_csvs(seed=77, students_per_class=6)
+        status, p_body, _ = self._post_json(
+            "/api/parse",
+            {"filename": "all_targets.csv", "content_base64": base64.b64encode(choices_bytes).decode("ascii")},
+        )
+        self.assertEqual(status, 200)
+        cohort = json.loads(p_body)
+        # Verify per-student primary demand sums to required_in_school_seats
+        self.assertEqual(
+            sum(cohort["demand"][s]["top_3"] for s in cohort["subjects"]),
+            cohort["required_in_school_seats"],
+        )
+
+        cfg = {
+            "block_names": ["X1", "X2", "X3"],
+            "allocation_mode": "cohort_satisfaction",
+            "scoring_target": "all",
+            "subjects_config": [
+                {"subject": s, "min_classes": 1, "max_classes": 1, "max_class_size": 14, "block_rule": "spread", "allowed_blocks": [0, 1, 2]}
+                for s in cohort["subjects"]
+            ],
+        }
+        status, s_body, _ = self._post_json(
+            "/api/solve",
+            {"students": cohort["students"], "subjects": cohort["subjects"], "config": cfg},
+        )
+        self.assertEqual(status, 200)
+        solved = json.loads(s_body)
+        self.assertEqual(
+            [sc["scoring_target"] for sc in solved["scenarios"]],
+            ["tail_penalty", "flat_top3_linear", "linear"],
+        )
+        tail_sc = solved["scenarios"][0]
+        self.assertIn("tail_penalty_units", tail_sc)
+        self.assertIn("multi_miss_students", tail_sc)
+        self.assertIn("miss_1_seats", tail_sc)
+        self.assertIn("worst_miss", tail_sc)
+        self.assertIn("worst_rank", tail_sc)
+        self.assertIn("miss_count", tail_sc["students"][0])
+        self.assertIn("max_miss_depth", tail_sc["students"][0])
+
+        status, xlsx_bytes, _ = self._get(
+            f"/api/export/xlsx?run_id={solved['run_id']}&scenario={tail_sc['slug']}"
+        )
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(len(verify_xlsx_bytes(xlsx_bytes)), 5)
+
+        status, comp_csv, _ = self._get(
+            f"/api/export/csv?run_id={solved['run_id']}&scenario={tail_sc['slug']}&kind=comparison"
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(b"tail_penalty", comp_csv)
+        self.assertIn(b"Tail_Penalty_Units", comp_csv)
 
 
 if __name__ == "__main__":

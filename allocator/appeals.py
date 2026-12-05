@@ -1669,10 +1669,11 @@ def solve_appeals(
                 rv = get_pref_rank(i, s_i)
                 if rv is not None:
                     r1_ranks.append(rv)
-        r1_hits = sum(1 for r in r1_ranks if r <= n_blocks)
+        r1_k_i = sum(1 for s_i in r1_blk if s_i is not None)
+        r1_thresh = r1_k_i if r1_k_i > 0 else n_blocks
+        r1_hits = sum(1 for r in r1_ranks if r <= r1_thresh)
         r1_topk_seats += r1_hits
         r1_rank_sum += sum(r1_ranks)
-        r1_k_i = sum(1 for s_i in r1_blk if s_i is not None)
         if r1_ranks and r1_hits == r1_k_i:
             r1_full_topk += 1
 
@@ -1742,7 +1743,8 @@ def solve_appeals(
 
         sorted_fin_rs = sorted(fin_ranks)
         fin_k_i = sum(1 for s_i in fin_blk if s_i is not None)
-        fin_hits = sum(1 for r in sorted_fin_rs if r <= n_blocks)
+        fin_thresh = fin_k_i if fin_k_i > 0 else n_blocks
+        fin_hits = sum(1 for r in sorted_fin_rs if r <= fin_thresh)
         fin_topk_seats += fin_hits
         fin_rsum = sum(sorted_fin_rs)
         fin_rank_sum += fin_rsum

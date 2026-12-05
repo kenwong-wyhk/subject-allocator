@@ -305,9 +305,9 @@ def main(argv: list[str] | None = None) -> int:
         "--scoring",
         "--target",
         dest="scoring",
-        choices=["both", "linear", "flat_top3_linear"],
-        default="both",
-        help="Satisfaction scoring target: 'both' (compare side-by-side), 'linear', or 'flat_top3_linear' (default: both)",
+        choices=["all", "tail_penalty", "flat_top3_linear", "linear", "both"],
+        default="all",
+        help="Satisfaction scoring target: 'all' (tail_penalty, flat_top3_linear, linear), 'tail_penalty', 'flat_top3_linear', 'linear', or 'both' (default: all)",
     )
     parser.add_argument("--blocks", default="X1,X2,X3", help="Comma-separated block names (2 to 5, default: X1,X2,X3)")
     parser.add_argument("--cap", type=int, default=32, help="Default max class size (default: 32)")
@@ -429,7 +429,7 @@ def main(argv: list[str] | None = None) -> int:
         f4_repeaters = parsed_f4["repeaters"]
         print(f"Loaded {len(f4_repeaters)} F4 repeater(s) / priority entrant(s) (top ranks 1..{len(f4_repeaters)}).")
 
-    scoring_target = "linear" if (args.no_option_b and args.scoring == "both") else args.scoring
+    scoring_target = "linear" if (args.no_option_b and args.scoring in ("all", "both")) else args.scoring
     config = {
         "block_names": block_names,
         "allocation_mode": args.mode,
@@ -451,12 +451,18 @@ def main(argv: list[str] | None = None) -> int:
         (out_dir / f"{slug}_students.csv").write_bytes(build_students_csv_bytes(sc, parsed["subjects"]))
         (out_dir / f"{slug}_rosters.csv").write_bytes(build_rosters_csv_bytes(sc))
         excl_tag = f" [excl: {','.join(sc['excluded_subjects'])}]" if sc.get("excluded_subjects") else ""
+        score_tag = (
+            f"Tail={sc.get('tail_penalty_units', 0)}"
+            if sc.get("scoring_target") == "tail_penalty"
+            else f"Pts={sc.get('scoring_points')}/{sc.get('scoring_points_max')}"
+        )
         print(
-            f"  {sc['label']}{excl_tag}: Top-{n_blocks} {sc['topk_seats']}/{sc['total_seats']} ({sc['topk_seats_pct']}%), "
-            f"RankSum={sc['total_rank_sum']}, Pen>{n_blocks}={sc.get('penalty_gt_k', 0)}, "
-            f"Pts={sc.get('scoring_points')}/{sc.get('scoring_points_max')}, "
-            f"{n_blocks+1}th={sc['rank_k1_seats']} {n_blocks+2}th={sc['rank_k2_seats']} "
-            f"{n_blocks+3}th+={sc['rank_k3_plus_seats']}, Envy={sc['justified_envy_count']} ({sc['solve_seconds']}s)"
+            f"  {sc['label']}{excl_tag}: Primary {sc['topk_seats']}/{sc['total_seats']} ({sc['topk_seats_pct']}%), "
+            f"Full={sc['full_topk_students']}/{sc['n_students']}, RankSum={sc['total_rank_sum']}, "
+            f"{score_tag}, +1={sc.get('miss_1_seats', sc['rank_k1_seats'])} "
+            f"+2={sc.get('miss_2_seats', sc['rank_k2_seats'])} "
+            f"+3+={sc.get('miss_3_plus_seats', sc['rank_k3_plus_seats'])} "
+            f"Multi={sc.get('multi_miss_students', 0)}, Envy={sc['justified_envy_count']} ({sc['solve_seconds']}s)"
         )
 
     (out_dir / "comparison_summary.csv").write_bytes(build_comparison_csv_bytes(res["scenarios"]))

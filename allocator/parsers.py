@@ -630,8 +630,9 @@ EXTERNAL_SUBJECT_HINTS = GENERIC_EXTERNAL_HEADERS | {
 IGNORED_HEADERS = {
     "timestamp", "time", "email", "email address", "remarks", "remark", "notes", "note",
     "status", "total", "rank_sum", "rank sum", "top3_hits", "top3 hits", "assigned_ranks",
-    "assigned ranks", "x1", "x2", "x3", "x4", "x5", "x1_subject", "x2_subject", "x3_subject",
-    "x1_rank", "x2_rank", "x3_rank", "gender", "sex",
+    "assigned ranks", "primary_hits", "primary hits", "miss_count", "miss count",
+    "max_miss_depth", "max miss depth", "x1", "x2", "x3", "x4", "x5",
+    "x1_subject", "x2_subject", "x3_subject", "x1_rank", "x2_rank", "x3_rank", "gender", "sex",
 }
 
 BRACKET_SUBJ_RE = re.compile(r"\[([^\[\]]+)\]\s*$")
@@ -1334,7 +1335,10 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
             "5th": by_rank.get("5", 0),
         }
         for k in range(2, min(6, n_subj + 1)):
-            entry[f"top_{k}"] = sum(by_rank.get(str(r), 0) for r in range(1, k + 1))
+            # Per-student primary demand: External-3rd students (k_i = k - 1) count r <= k_i only
+            entry[f"top_{k}"] = sum(
+                1 for st in active_for_stats if st["ranks"][s_idx] <= student_required_electives(st, k)
+            )
         entry["by_rank"] = by_rank  # type: ignore[assignment]
         demand[subj] = entry
 
@@ -3679,6 +3683,8 @@ ROUND1_SKIP_PREF_HEADERS = IGNORED_HEADERS | ROUND1_SEAT_HEADERS | GENERIC_EXTER
     "assigned_ranks", "assigned ranks", "rank_sum", "rank sum",
     "top2_hits", "top3_hits", "top4_hits", "top5_hits",
     "top2 hits", "top3 hits", "top4 hits", "top5 hits",
+    "primary_hits", "primary hits", "miss_count", "miss count",
+    "max_miss_depth", "max miss depth",
     "change_status", "change status", "status", "appeal_status",
     "max_rank", "max rank",
 }
