@@ -1075,22 +1075,63 @@ class TestHttpServer(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(get_zip), "r") as zf:
             self.assertIn("master_student_list.csv", zf.namelist())
 
-        # Round 1 (0 appeals) fallback on /api/portal/publish-final in simulator
+        # Clear portal first to verify publish-round1 auto-syncs missing /students roster docs
+        self._post_json("/api/portal/clear", {"target": "simulator", "confirm": True})
+        custom_sid = str(cohort["students"][0]["id_str"])
         status, pub_r1_raw, _ = self._post_json(
             "/api/portal/publish-round1",
-            {"target": "simulator", "baseline": bl, "flip_stage": "stage2_open", "announcement": "Appeals open"},
+            {
+                "target": "simulator",
+                "baseline": bl,
+                "flip_stage": "stage2_open",
+                "announcement": "Appeals open",
+                "emails": {custom_sid: "first.student@wahyan.edu.hk"},
+                "school_domain": "wahyan.edu.hk",
+                "school_year": "2026-2027",
+            },
         )
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(pub_r1_raw)["stage"], "stage2_open")
+        pub_r1 = json.loads(pub_r1_raw)
+        self.assertEqual(pub_r1["stage"], "stage2_open")
+        self.assertEqual(pub_r1["roster_synced_count"], len(cohort["students"]))
 
+        _, st_raw, _ = self._post_json("/api/portal/status", {"target": "simulator"})
+        st_after_r1 = json.loads(st_raw)
+        self.assertEqual(st_after_r1["total_roster"], len(cohort["students"]))
+
+        # Publishing again does not overwrite existing roster docs (roster_synced_count == 0)
+        _, pub_r1_again_raw, _ = self._post_json(
+            "/api/portal/publish-round1",
+            {"target": "simulator", "baseline": bl, "flip_stage": "stage2_open"},
+        )
+        self.assertEqual(json.loads(pub_r1_again_raw)["roster_synced_count"], 0)
+
+        # Student picker now returns students including preserved custom email, zero marks/ranks
+        _, picker_raw, _ = self._get("/api/student-portal/roster-picker")
+        picker_students = json.loads(picker_raw)["students"]
+        self.assertEqual(len(picker_students), len(cohort["students"]))
+        by_sid = {s["studentId"]: s for s in picker_students}
+        self.assertEqual(by_sid[custom_sid]["email"], "first.student@wahyan.edu.hk")
+
+        # Clear portal again to verify Round 1 (0 appeals) fallback on /api/portal/publish-final auto-syncs roster
+        self._post_json("/api/portal/clear", {"target": "simulator", "confirm": True})
         status, pub_fin_raw, _ = self._post_json(
             "/api/portal/publish-final",
-            {"target": "simulator", "scenario": sc, "flip_stage": "final_published", "announcement": "Confirmed"},
+            {
+                "target": "simulator",
+                "scenario": sc,
+                "flip_stage": "final_published",
+                "announcement": "Confirmed",
+                "emails": {custom_sid: "first.student@wahyan.edu.hk"},
+            },
         )
         self.assertEqual(status, 200)
         pub_fin = json.loads(pub_fin_raw)
         self.assertEqual(pub_fin["stage"], "final_published")
         self.assertEqual(pub_fin["published_count"], len(cohort["students"]))
+        self.assertEqual(pub_fin["roster_synced_count"], len(cohort["students"]))
+        _, st_fin_raw, _ = self._post_json("/api/portal/status", {"target": "simulator"})
+        self.assertEqual(json.loads(st_fin_raw)["total_roster"], len(cohort["students"]))
 
 
 if __name__ == "__main__":

@@ -5834,9 +5834,12 @@ function setPortalTarget(target) {
     state.portal.localConfig &&
     state.portal.localConfig.firebaseConfig &&
     state.portal.localConfig.firebaseConfig.projectId;
-  const modePill = isFb ? (pid ? `Firebase (${pid})` : "Live Firebase") : "Simulator";
+  const modePill = isFb ? (pid ? `Live Firebase (${pid})` : "Live Firebase") : "Simulator";
   ["s1PortalModeTag", "s3PortalModeTag", "s5PortalModeTag"].forEach((id) => {
-    if ($(id)) $(id).textContent = modePill;
+    const el = $(id);
+    if (!el) return;
+    el.textContent = modePill;
+    el.className = isFb ? "tag tag--success" : "tag tag--backup";
   });
   const sumEl = $("portalTargetSummary");
   if (sumEl) {
@@ -6734,17 +6737,31 @@ async function handlePortalPublishRound1() {
     return;
   }
   const reqTarget = state.portal.target;
+  const targetLabel = reqTarget === "firebase" ? "Live Firebase" : "local Simulator";
   const openAppeals = $("portalFlipRound1Check") ? $("portalFlipRound1Check").checked : true;
   const flip = openAppeals ? "stage2_open" : "round1_published";
   const deadlineIso = datetimeLocalToIso($("portalS2DeadlineInput") ? $("portalS2DeadlineInput").value : "");
   const announce = ($("s3AnnouncementInput") ? $("s3AnnouncementInput").value : $("portalAnnouncementInput").value).trim();
   syncAnnouncementInputs(announce);
+  const btn = $("btnPortalPublishRound1");
+  const prevTxt = btn ? btn.textContent : "Publish Round 1 & open appeals";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Publishing…";
+  }
   try {
     const payload = {
       ...(sc ? { scenario: sc } : { baseline: bl }),
       flip_stage: flip,
       stage2_deadline: deadlineIso,
       announcement: announce,
+      ensure_roster: true,
+      emails: buildClientEmailMap(),
+      school_domain: ($("portalDomainInput") && $("portalDomainInput").value.trim()) || "wahyan.edu.hk",
+      school_year: ($("portalYearInput") && $("portalYearInput").value.trim()) || "2026-2027",
+      ask_math_module: Boolean($("portalAskMathCheck") ? $("portalAskMathCheck").checked : true),
+      external_3rd_options: splitCsvList($("portalExt3Input") ? $("portalExt3Input").value : ""),
+      external_4th_options: splitCsvList($("portalExt4Input") ? $("portalExt4Input").value : ""),
     };
     const res = await portalApiPost("/api/portal/publish-round1", payload);
     const pubOffered = (sc && Array.isArray(sc.offered_subjects) && sc.offered_subjects) || (bl && Array.isArray(bl.subjects) && bl.subjects) || [];
@@ -6757,15 +6774,23 @@ async function handlePortalPublishRound1() {
       }
       broadcastPortalChange("round1_published", { stage: flip });
     }
+    const syncedN = Number(res.roster_synced_count || 0);
+    const rosterNote = syncedN > 0 ? ` (synced ${syncedN} student${syncedN === 1 ? "" : "s"} to roster)` : "";
     const stgMsg = flip === "stage2_open" ? "Portal is now open for Stage 2 appeals." : "Portal set to Round 1 published.";
+    const simHint = reqTarget === "simulator" ? " Switch to Live Firebase in Portal settings to publish online." : "";
     showPortalFeedback(
       "Round 1 published",
-      `Published ${res.published_count} timetables. ${stgMsg}`
+      `Published ${res.published_count} timetables to ${targetLabel}${rosterNote}. ${stgMsg}${simHint}`
     );
     await handlePortalRefreshStatus(true);
     updateHeaderStatus();
   } catch (err) {
     showAlert("Could not publish Round 1 results", err.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevTxt;
+    }
   }
 }
 
@@ -6812,13 +6837,27 @@ async function handlePortalPublishFinal() {
     return;
   }
   const reqTarget = state.portal.target;
+  const targetLabel = reqTarget === "firebase" ? "Live Firebase" : "local Simulator";
   const flip = $("portalFlipFinalCheck") && $("portalFlipFinalCheck").checked ? "final_published" : null;
   const announce = ($("s5AnnouncementInput") ? $("s5AnnouncementInput").value : $("portalAnnouncementInput").value).trim();
   syncAnnouncementInputs(announce);
+  const btn = $("btnPortalPublishFinal");
+  const prevTxt = btn ? btn.textContent : "Publish final & close portal";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Publishing…";
+  }
   try {
     const body = {
       flip_stage: flip,
       announcement: announce,
+      ensure_roster: true,
+      emails: buildClientEmailMap(),
+      school_domain: ($("portalDomainInput") && $("portalDomainInput").value.trim()) || "wahyan.edu.hk",
+      school_year: ($("portalYearInput") && $("portalYearInput").value.trim()) || "2026-2027",
+      ask_math_module: Boolean($("portalAskMathCheck") ? $("portalAskMathCheck").checked : true),
+      external_3rd_options: splitCsvList($("portalExt3Input") ? $("portalExt3Input").value : ""),
+      external_4th_options: splitCsvList($("portalExt4Input") ? $("portalExt4Input").value : ""),
     };
     if (s5Src.kind === "final") {
       body.stage2_result = s5Src.payload;
@@ -6833,16 +6872,24 @@ async function handlePortalPublishFinal() {
     if (reqTarget === "simulator") {
       broadcastPortalChange("final_published", { stage: flip });
     }
-    const apNote = s5Src.kind === "final" ? ` (${res.appeals_notified} appeal outcomes)` : " (Round 1, no appeals)";
+    const syncedN = Number(res.roster_synced_count || 0);
+    const rosterNote = syncedN > 0 ? `, synced ${syncedN} student${syncedN === 1 ? "" : "s"} to roster` : "";
+    const apNote = s5Src.kind === "final" ? ` (${res.appeals_notified} appeal outcomes${rosterNote})` : ` (Round 1, no appeals${rosterNote})`;
+    const simHint = reqTarget === "simulator" ? " Switch to Live Firebase in Portal settings to publish online." : "";
     showPortalFeedback(
       "Final results published",
-      `Published ${res.published_count} timetables${apNote}.`
+      `Published ${res.published_count} timetables to ${targetLabel}${apNote}.${simHint}`
     );
     await handlePortalRefreshStatus(true);
     renderStage5();
     updateHeaderStatus();
   } catch (err) {
     showAlert("Could not publish final results", err.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevTxt;
+    }
   }
 }
 

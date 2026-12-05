@@ -2448,17 +2448,87 @@ def pull_stage1_submissions(
     }
 
 
+def ensure_roster_for_students(
+    client: FirestoreRestClient | LocalPortalStore,
+    students: list[dict[str, Any]],
+    *,
+    email_map: dict[str, str] | None = None,
+    domain: str = DEFAULT_SCHOOL_DOMAIN,
+) -> int:
+    """Create sanitized `/students/{studentId}` docs for any published students missing from the roster.
+
+    Covers file-import workflows where Stage 1 preferences came from a spreadsheet instead of
+    the Student Portal (so `/students` is still empty), as well as F4 repeaters added after
+    the initial roster push. Never overwrites existing roster docs and sends zero marks/ranks.
+    """
+    if not students:
+        return 0
+    norm_emails: dict[str, str] = {}
+    if isinstance(email_map, dict):
+        for k, v in email_map.items():
+            ks = _clean_student_id(k)
+            vs = str(v or "").strip().lower()
+            if ks and vs and "@" in vs:
+                norm_emails[ks] = vs
+
+    existing_ids: set[str] = set()
+    for doc in client.list_docs("students"):
+        eid = _clean_student_id(doc.get("studentId"))
+        if eid:
+            existing_ids.add(eid)
+
+    missing: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for st in students:
+        if not isinstance(st, dict):
+            continue
+        sid = _clean_student_id(
+            st.get("studentId")
+            if st.get("studentId") not in (None, "")
+            else (st.get("id_str") if st.get("id_str") not in (None, "") else st.get("id"))
+        )
+        if not sid or sid in existing_ids or sid in seen:
+            continue
+        seen.add(sid)
+        raw_em = str(st.get("email") or "").strip()
+        if raw_em and "@" in raw_em:
+            missing.append(st)
+        elif sid in norm_emails:
+            missing.append({**st, "email": norm_emails[sid]})
+        else:
+            missing.append(st)
+
+    if not missing:
+        return 0
+    res = push_roster(client, missing, domain=domain)
+    return int(res.get("pushed_count") or 0)
+
+
 def publish_round1_results(
     client: FirestoreRestClient | LocalPortalStore,
     scenario: dict[str, Any],
     *,
     flip_stage: str | None = "round1_published",
     published_at: str | None = None,
+    ensure_roster: bool = True,
+    email_map: dict[str, str] | None = None,
+    school_domain: str = DEFAULT_SCHOOL_DOMAIN,
 ) -> dict[str, Any]:
-    """Publish strictly sanitized Round 1 individual assignments to `/results/{studentId}`."""
+    """Publish strictly sanitized Round 1 individual assignments to `/results/{studentId}`.
+
+    When `ensure_roster=True` (default), automatically pushes sanitized `/students/{studentId}`
+    entries for any published students not yet on the portal roster so students can sign in
+    immediately even when Stage 1 choices were imported from a file.
+    """
     students = scenario.get("students") or []
     if not students:
         raise ValueError("Scenario contains no student assignments to publish.")
+
+    roster_synced = (
+        ensure_roster_for_students(client, students, email_map=email_map, domain=school_domain)
+        if ensure_roster
+        else 0
+    )
 
     pub_ts = normalize_iso_timestamp(published_at or utc_now_iso())
     items: list[tuple[str, dict[str, Any]]] = []
@@ -2512,6 +2582,7 @@ def publish_round1_results(
     return {
         "ok": True,
         "published_count": written,
+        "roster_synced_count": roster_synced,
         "scenario_label": str(scenario.get("label") or scenario.get("slug") or ""),
         "stage": stage_updated,
         "published_at": pub_ts,
@@ -2571,11 +2642,24 @@ def publish_final_results(
     baseline: dict[str, Any] | None = None,
     flip_stage: str | None = "final_published",
     published_at: str | None = None,
+    ensure_roster: bool = True,
+    email_map: dict[str, str] | None = None,
+    school_domain: str = DEFAULT_SCHOOL_DOMAIN,
 ) -> dict[str, Any]:
-    """Publish strictly sanitized Stage 2 final assignments & appeal outcomes."""
+    """Publish strictly sanitized Stage 2 final assignments & appeal outcomes.
+
+    When `ensure_roster=True` (default), automatically creates sanitized `/students/{studentId}`
+    entries for any students missing from the portal roster.
+    """
     students = stage2_result.get("students") or []
     if not students:
         raise ValueError("Stage 2 result contains no student assignments to publish.")
+
+    roster_synced = (
+        ensure_roster_for_students(client, students, email_map=email_map, domain=school_domain)
+        if ensure_roster
+        else 0
+    )
 
     pub_ts = normalize_iso_timestamp(published_at or utc_now_iso())
 
@@ -2637,6 +2721,7 @@ def publish_final_results(
     return {
         "ok": True,
         "published_count": written,
+        "roster_synced_count": roster_synced,
         "appeals_notified": len(audit_by_id),
         "stage": stage_updated,
         "published_at": pub_ts,

@@ -1691,6 +1691,69 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         res["backup_download_url"] = f"/api/portal/backup-csv?id={backup_id}"
         self._send_json(res)
 
+    def _extract_publish_roster_meta(self, body: dict[str, Any]) -> tuple[dict[str, str], str]:
+        saved = load_local_portal_config(self._portal_config_path())
+        school_domain = (
+            str(
+                body.get("school_domain")
+                or body.get("schoolDomain")
+                or saved.get("schoolDomain")
+                or DEFAULT_SCHOOL_DOMAIN
+            ).strip()
+            or DEFAULT_SCHOOL_DOMAIN
+        )
+        email_map: dict[str, str] = {}
+        if isinstance(body.get("emails"), dict):
+            for k, v in body["emails"].items():
+                ks = str(k or "").strip()
+                vs = str(v or "").strip()
+                if ks and vs and "@" in vs:
+                    email_map[ks] = vs
+        cohort_obj = body.get("cohort")
+        if isinstance(cohort_obj, dict) and isinstance(cohort_obj.get("students"), list):
+            for st in cohort_obj["students"]:
+                sid = str(st.get("id_str") or st.get("id") or "").strip()
+                em = str(st.get("email") or "").strip()
+                if sid and em and "@" in em and sid not in email_map:
+                    email_map[sid] = em
+        return email_map, school_domain
+
+    def _patch_optional_publish_config(
+        self,
+        client: FirestoreRestClient | LocalPortalStore,
+        body: dict[str, Any],
+    ) -> None:
+        extra_deadline = body.get("stage2_deadline") if "stage2_deadline" in body else body.get("stage2Deadline")
+        has_announce = "announcement" in body
+        school_year = str(body.get("school_year") or body.get("schoolYear") or "").strip()
+        has_ask_math = "ask_math_module" in body or "askMathModule" in body
+        ext3 = body.get("external_3rd_options") if "external_3rd_options" in body else body.get("external3rdOptions")
+        ext4 = body.get("external_4th_options") if "external_4th_options" in body else body.get("external4thOptions")
+        if (
+            extra_deadline is None
+            and not has_announce
+            and not school_year
+            and not has_ask_math
+            and ext3 is None
+            and ext4 is None
+        ):
+            return
+        cur_cfg = client.get_doc("config/public") or {}
+        if extra_deadline is not None:
+            cur_cfg["stage2Deadline"] = extra_deadline or None
+        if has_announce:
+            cur_cfg["announcement"] = str(body.get("announcement") or "").strip()[:600]
+        if school_year:
+            cur_cfg["schoolYear"] = school_year
+        if has_ask_math:
+            raw_am = body.get("ask_math_module") if "ask_math_module" in body else body.get("askMathModule")
+            cur_cfg["askMathModule"] = bool(raw_am)
+        if isinstance(ext3, list):
+            cur_cfg["external3rdOptions"] = ext3
+        if isinstance(ext4, list):
+            cur_cfg["external4thOptions"] = ext4
+        client.patch_doc("config/public", sanitize_public_config_doc(cur_cfg))
+
     def _handle_portal_publish_round1(self) -> None:
         body = self._read_json_body()
         client = self._resolve_portal_client(body)
@@ -1705,16 +1768,17 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         if not scenario:
             raise ValueError("Solve Stage 1 and select a scenario before publishing Round 1 results.")
         flip_stage = body.get("flip_stage", "round1_published")
-        res = publish_round1_results(client, scenario, flip_stage=flip_stage)
-        extra_deadline = body.get("stage2_deadline") if "stage2_deadline" in body else body.get("stage2Deadline")
-        has_announce = "announcement" in body
-        if extra_deadline is not None or has_announce:
-            cur_cfg = client.get_doc("config/public") or {}
-            if extra_deadline is not None:
-                cur_cfg["stage2Deadline"] = extra_deadline or None
-            if has_announce:
-                cur_cfg["announcement"] = str(body.get("announcement") or "").strip()[:600]
-            client.patch_doc("config/public", sanitize_public_config_doc(cur_cfg))
+        email_map, school_domain = self._extract_publish_roster_meta(body)
+        ensure_roster = bool(body.get("ensure_roster", True))
+        res = publish_round1_results(
+            client,
+            scenario,
+            flip_stage=flip_stage,
+            ensure_roster=ensure_roster,
+            email_map=email_map,
+            school_domain=school_domain,
+        )
+        self._patch_optional_publish_config(client, body)
         self._send_json(res)
 
     def _handle_portal_pull_stage2(self) -> None:
@@ -1753,16 +1817,18 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         if not s2_result:
             raise ValueError("Run Stage 2 appeal optimization before publishing final results.")
         flip_stage = body.get("flip_stage", "final_published")
+        email_map, school_domain = self._extract_publish_roster_meta(body)
+        ensure_roster = bool(body.get("ensure_roster", True))
         res = publish_final_results(
             client,
             s2_result,
             baseline=baseline_for_pub,
             flip_stage=flip_stage,
+            ensure_roster=ensure_roster,
+            email_map=email_map,
+            school_domain=school_domain,
         )
-        if "announcement" in body:
-            cur_cfg = client.get_doc("config/public") or {}
-            cur_cfg["announcement"] = str(body.get("announcement") or "").strip()[:600]
-            client.patch_doc("config/public", sanitize_public_config_doc(cur_cfg))
+        self._patch_optional_publish_config(client, body)
         self._send_json(res)
 
     def _handle_portal_audit_logs(self) -> None:
