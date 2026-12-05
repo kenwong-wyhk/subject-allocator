@@ -133,8 +133,11 @@ service cloud.firestore {
 
     function isValidSubmission(studentId) {
       let d = request.resource.data;
-      let m = publicConfig().offeredSubjects.size();
-      return d.keys().hasOnly([
+      let offered = publicConfig().offeredSubjects;
+      return offered is list
+        && offered.size() >= 1
+        && offered.size() <= 20
+        && d.keys().hasOnly([
           'studentId',
           'email',
           'ranks',
@@ -155,7 +158,7 @@ service cloud.firestore {
           || d.email.lower() == request.auth.token.email.lower()
         )
         && d.email.size() <= 120
-        && isValidRankPermutation(d.ranks, m)
+        && isValidRankPermutation(d.ranks, offered.size())
         && optionalShortString(d, 'mathModule', 120)
         && optionalShortString(d, 'external3rd', 120)
         && optionalShortString(d, 'external4th', 120)
@@ -168,9 +171,15 @@ service cloud.firestore {
         && (!('updatedAt' in d) || d.updatedAt == request.time);
     }
 
+    function isOfferedAppealAdd(val, offered) {
+      return val == '__EXTERNAL_3RD__' || (offered is list && val in offered);
+    }
+
     function isValidAppeal(studentId) {
       let d = request.resource.data;
-      return d.keys().hasOnly([
+      let offered = publicConfig().offeredSubjects;
+      return offered is list
+        && d.keys().hasOnly([
           'studentId',
           'email',
           'dropSubject',
@@ -200,8 +209,9 @@ service cloud.firestore {
         && d.addSubject.size() > 0
         && d.addSubject.size() <= 80
         && d.dropSubject != d.addSubject
+        && isOfferedAppealAdd(d.addSubject, offered)
         && optionalShortString(d, 'backupAdd', 80)
-        && (!('backupAdd' in d) || d.backupAdd == null || d.backupAdd == '' || (d.backupAdd != d.dropSubject && d.backupAdd != d.addSubject))
+        && (!('backupAdd' in d) || d.backupAdd == null || d.backupAdd == '' || (d.backupAdd in offered && d.backupAdd != d.dropSubject && d.backupAdd != d.addSubject))
         && optionalShortString(d, 'dropSubject2', 80)
         && optionalShortString(d, 'addSubject2', 80)
         && (
@@ -211,6 +221,7 @@ service cloud.firestore {
             && d.addSubject2 is string
             && d.addSubject2.size() > 0
             && d.dropSubject2 != d.addSubject2
+            && isOfferedAppealAdd(d.addSubject2, offered)
           )
         )
         && (
@@ -290,6 +301,9 @@ service cloud.firestore {
           'stage2Deadline',
           'announcement'
         ])
+        && (!('offeredSubjects' in request.resource.data)
+          || (request.resource.data.offeredSubjects is list
+            && request.resource.data.offeredSubjects.size() <= 20))
         && request.resource.data.stage in [
           'closed',
           'stage1_open',

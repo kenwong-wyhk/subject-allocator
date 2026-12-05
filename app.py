@@ -44,14 +44,17 @@ from allocator.firebase_sync import (
     LocalPortalStore,
     PrivacyViolationError,
     assert_outbound_safe,
+    derive_offered_subjects,
     fetch_submission_status,
     load_local_portal_config,
+    normalize_offered_subjects,
     publish_final_results,
     publish_round1_results,
     pull_stage1_submissions,
     pull_stage2_appeals,
     push_portal_config,
     push_roster,
+    remap_ranks_for_offered_subjects,
     sanitize_public_config_doc,
     sanitize_result_doc,
     save_local_portal_config,
@@ -102,27 +105,53 @@ def _get_portal_backup(backup_id: str) -> tuple[str, bytes] | None:
         return _PORTAL_BACKUP_CACHE.get(backup_id)
 
 
-def _seed_local_portal_sample(store: LocalPortalStore, include_results: bool = False, include_final: bool = False) -> None:
+def _default_sample_offered_subjects(cohort: dict[str, Any]) -> list[str]:
+    """Derive initial default offered subjects (max_classes > 0) for the sample cohort."""
+    return derive_offered_subjects(
+        cohort.get("suggested_config") or [],
+        fallback_subjects=cohort.get("subjects") or [],
+    )
+
+
+def _seed_local_portal_sample(
+    store: LocalPortalStore,
+    include_results: bool = False,
+    include_final: bool = False,
+    offered_subjects: list[str] | None = None,
+) -> None:
     """Seed the local simulator with strictly sanitized sample roster/config (zero marks)."""
     with _SIM_SEED_LOCK:
-        if not store.is_initialized or not store.list_docs("students"):
+        existing_cfg = store.get_doc("config/public")
+        has_students = bool(store.list_docs("students"))
+        if existing_cfg is None or not has_students:
             sample = load_sample_cohort(include_order=False)
             cohort = sample["cohort"]
-            push_portal_config(
-                store,
-                {
-                    "schoolYear": "2026-2027",
-                    "offeredSubjects": list(cohort["subjects"]),
-                    "external3rdOptions": list(DEFAULT_EXTERNAL_3RD_OPTIONS),
-                    "external4thOptions": list(DEFAULT_EXTERNAL_4TH_OPTIONS),
-                    "askMathModule": True,
-                    "stage": "stage1_open",
-                    "stage1Deadline": None,
-                    "stage2Deadline": None,
-                    "announcement": "",
-                },
-            )
-            push_roster(store, cohort["students"], domain=DEFAULT_SCHOOL_DOMAIN)
+            if existing_cfg is None:
+                initial_offered = (
+                    normalize_offered_subjects(offered_subjects)
+                    if offered_subjects is not None
+                    else _default_sample_offered_subjects(cohort)
+                )
+                push_portal_config(
+                    store,
+                    {
+                        "schoolYear": "2026-2027",
+                        "offeredSubjects": initial_offered,
+                        "external3rdOptions": list(DEFAULT_EXTERNAL_3RD_OPTIONS),
+                        "external4thOptions": list(DEFAULT_EXTERNAL_4TH_OPTIONS),
+                        "askMathModule": True,
+                        "stage": "stage1_open",
+                        "stage1Deadline": None,
+                        "stage2Deadline": None,
+                        "announcement": "",
+                    },
+                )
+            elif offered_subjects is not None:
+                store.sync_offered_subjects(offered_subjects)
+            if not has_students:
+                push_roster(store, cohort["students"], domain=DEFAULT_SCHOOL_DOMAIN)
+        elif offered_subjects is not None:
+            store.sync_offered_subjects(offered_subjects)
 
         if include_results and not store.list_docs("results"):
             s2_sample = load_sample_stage2_appeals()
@@ -134,11 +163,14 @@ def _seed_local_portal_sample(store: LocalPortalStore, include_results: bool = F
                 items.append((f"results/{clean['studentId']}", clean))
             store.batch_write_docs(items)
 
-            # Align offeredSubjects with the Round 1 baseline subjects if different
+            # Exclude 0-class unoffered subjects missing from the Round 1 baseline (e.g. VA = 0)
             cur_cfg = store.get_doc("config/public") or {}
-            if not cur_cfg.get("offeredSubjects"):
-                cur_cfg["offeredSubjects"] = list(bl["subjects"])
-                store.patch_doc("config/public", sanitize_public_config_doc(cur_cfg))
+            bl_subjects = normalize_offered_subjects(bl.get("subjects") or [])
+            bl_lower = {s.lower() for s in bl_subjects}
+            cur_offered = normalize_offered_subjects(cur_cfg.get("offeredSubjects") or [])
+            aligned = [s for s in cur_offered if s.lower() in bl_lower] or bl_subjects
+            if aligned and aligned != cur_offered:
+                store.sync_offered_subjects(aligned)
 
         if include_final:
             existing_res = store.list_docs("results")
@@ -328,6 +360,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                     "simulatorAppealsCount": len(store.list_docs("appeals")),
                     "simulatorResultsCount": len(store.list_docs("results")),
                     "simulatorStage": (store.get_doc("config/public") or {}).get("stage", "closed"),
+                    "simulatorOfferedSubjects": list((store.get_doc("config/public") or {}).get("offeredSubjects") or []),
                 }
             )
             return
@@ -345,7 +378,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         # --- Local Student Portal Simulator GET endpoints ---
         if path == "/api/student-portal/roster-picker":
             store = self._portal_store()
-            if not store.is_initialized:
+            if not store.is_initialized or not store.list_docs("students"):
                 _seed_local_portal_sample(store)
             students = sorted(
                 store.list_docs("students"),
@@ -361,7 +394,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
 
         if path == "/api/student-portal/me":
             store = self._portal_store()
-            if not store.is_initialized:
+            if not store.is_initialized or not store.list_docs("students"):
                 _seed_local_portal_sample(store)
             sid = str(qs.get("student_id", [""])[0]).strip()
             if not sid:
@@ -459,6 +492,8 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             # --- Teacher Firebase Sync POST endpoints ---
             elif path == "/api/portal/config":
                 self._handle_portal_save_config()
+            elif path == "/api/portal/local-offered-subjects":
+                self._handle_portal_sync_local_offered_subjects()
             elif path == "/api/portal/push-config":
                 self._handle_portal_push_config()
             elif path == "/api/portal/push-roster":
@@ -843,6 +878,33 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             }
         )
 
+    def _handle_portal_sync_local_offered_subjects(self) -> None:
+        """Strictly local-only sync of Stage 1 offeredSubjects (max_classes > 0) into LocalPortalStore.
+
+        Never touches remote Cloud Firestore regardless of active portal target.
+        """
+        body = self._read_json_body()
+        store = self._portal_store()
+        if "subjects_config" in body or "subjectsConfig" in body:
+            raw_cfg = body.get("subjects_config") if "subjects_config" in body else body.get("subjectsConfig")
+            if not isinstance(raw_cfg, list):
+                raise ValueError("subjects_config must be a list.")
+            offered = derive_offered_subjects(raw_cfg)
+        elif "offeredSubjects" in body or "offered_subjects" in body:
+            raw_list = body.get("offeredSubjects") if "offeredSubjects" in body else body.get("offered_subjects")
+            if not isinstance(raw_list, list):
+                raise ValueError("offeredSubjects must be a list.")
+            offered = normalize_offered_subjects(raw_list)
+        else:
+            raise ValueError("Missing offeredSubjects or subjects_config.")
+
+        school_year = body.get("schoolYear") if "schoolYear" in body else body.get("school_year")
+        res = store.sync_offered_subjects(
+            offered,
+            school_year=str(school_year) if school_year is not None else None,
+        )
+        self._send_json(res)
+
     def _handle_portal_push_config(self) -> None:
         body = self._read_json_body()
         client = self._resolve_portal_client(body)
@@ -950,11 +1012,26 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         kind = str(body.get("kind") or "stage1").strip().lower()
         if kind == "stage1":
             students = body.get("students")
-            subjects = body.get("subjects")
-            if not students or not subjects:
+            subjects_cfg = body.get("subjects_config") if "subjects_config" in body else body.get("subjectsConfig")
+            all_subjects = body.get("all_subjects") if "all_subjects" in body else body.get("allSubjects")
+            subjects = (
+                derive_offered_subjects(subjects_cfg)
+                if isinstance(subjects_cfg, list) and len(subjects_cfg) > 0
+                else body.get("subjects")
+            )
+            if not students:
                 sample = load_sample_cohort(include_order=False)
                 students = sample["cohort"]["students"]
-                subjects = sample["cohort"]["subjects"]
+                if not all_subjects:
+                    all_subjects = list(sample["cohort"]["subjects"])
+                if subjects is None:
+                    subjects = _default_sample_offered_subjects(sample["cohort"])
+            elif subjects is None:
+                subjects = list(all_subjects or (store.get_doc("config/public") or {}).get("offeredSubjects") or [])
+            offered = normalize_offered_subjects(subjects)
+            if not offered:
+                raise ValueError("At least one offered subject (max classes > 0) is required to seed choices.")
+            source_subjects = normalize_offered_subjects(all_subjects) if all_subjects else offered
             count_ratio = float(body.get("ratio", 0.85))
             count_ratio = max(0.05, min(1.0, count_ratio))
 
@@ -962,7 +1039,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                 store,
                 {
                     "schoolYear": str(body.get("schoolYear") or "2026-2027"),
-                    "offeredSubjects": list(subjects),
+                    "offeredSubjects": offered,
                     "external3rdOptions": list(DEFAULT_EXTERNAL_3RD_OPTIONS),
                     "external4thOptions": list(DEFAULT_EXTERNAL_4TH_OPTIONS),
                     "askMathModule": True,
@@ -975,12 +1052,18 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             n_submit = max(1, int(round(len(active) * count_ratio)))
             math_cycle = ["Neither", "M1", "M2", "Prefer M1", "Prefer M2"]
             for idx, st in enumerate(active[:n_submit]):
+                raw_ranks = [int(r) for r in st["ranks"]]
+                if len(raw_ranks) != len(offered):
+                    remapped = remap_ranks_for_offered_subjects(raw_ranks, source_subjects, offered)
+                    if remapped is None:
+                        continue
+                    raw_ranks = remapped
                 ext3 = st["external_3rd"][0] if st.get("external_3rd") else ""
                 ext4 = st["external_4th"][0] if st.get("external_4th") else ""
                 store.student_submit_stage1(
                     st["id_str"],
                     {
-                        "ranks": [int(r) for r in st["ranks"]],
+                        "ranks": raw_ranks,
                         "mathModule": math_cycle[idx % len(math_cycle)],
                         "external3rd": ext3,
                         "external4th": ext4,
@@ -1079,9 +1162,12 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": True, "withdrawn": deleted})
 
     def _handle_student_portal_reset_sample(self) -> None:
+        body = self._read_json_body()
+        raw_offered = body.get("offeredSubjects") if "offeredSubjects" in body else body.get("offered_subjects")
+        offered_override = normalize_offered_subjects(raw_offered) if isinstance(raw_offered, list) else None
         store = self._portal_store()
         store.reset()
-        _seed_local_portal_sample(store)
+        _seed_local_portal_sample(store, offered_subjects=offered_override)
         self._send_json({"ok": True, "status": fetch_submission_status(store)})
 
 
@@ -1104,6 +1190,9 @@ def create_server(
         srv.portal_backups_dir = portal_backups_dir  # type: ignore[attr-defined]
     if local_portal is not None:
         srv.local_portal = local_portal  # type: ignore[attr-defined]
+    target_store = local_portal if local_portal is not None else _DEFAULT_LOCAL_PORTAL
+    if not target_store.is_initialized:
+        _seed_local_portal_sample(target_store)
     return srv
 
 

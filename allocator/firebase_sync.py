@@ -409,6 +409,153 @@ def extract_doc_id(doc_obj: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def normalize_offered_subjects(raw_subjects: Any) -> list[str]:
+    """Return trimmed, deduplicated subject names preserving canonical order."""
+    if not isinstance(raw_subjects, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_subjects:
+        name = str(item or "").strip()[:48]
+        if not name:
+            continue
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(name)
+    return out
+
+
+def derive_offered_subjects(
+    subjects_config: list[dict[str, Any]] | None,
+    fallback_subjects: list[str] | None = None,
+) -> list[str]:
+    """Derive offered subject names from Stage 1 configs where max_classes > 0."""
+    if isinstance(subjects_config, list) and len(subjects_config) > 0:
+        active: list[str] = []
+        for sc in subjects_config:
+            if not isinstance(sc, dict):
+                continue
+            subj = str(sc.get("subject") or "").strip()[:48]
+            if not subj:
+                continue
+            raw_max = sc.get("max_classes")
+            if raw_max is None:
+                raw_max = sc.get("maxClasses", sc.get("classes", 1))
+            try:
+                max_c = int(raw_max)
+            except (TypeError, ValueError):
+                max_c = 0
+            if max_c > 0:
+                active.append(subj)
+        return normalize_offered_subjects(active)
+    return normalize_offered_subjects(fallback_subjects or [])
+
+
+def remap_ranks_for_offered_subjects(
+    ranks: Any,
+    old_offered: list[str],
+    new_offered: list[str],
+) -> list[int] | None:
+    """Remap a positional 1..N rank permutation from old_offered to new_offered.
+
+    Retains previously ranked subjects present in new_offered in their existing
+    relative order (shifting ranks up when a subject like VA is removed), strips
+    unoffered subjects, and appends newly offered subjects at the end in
+    canonical order. Returns None if `ranks` is not a valid permutation of
+    `old_offered` or `new_offered` is empty.
+    """
+    old_norm = normalize_offered_subjects(old_offered)
+    new_norm = normalize_offered_subjects(new_offered)
+    n_old = len(old_norm)
+    n_new = len(new_norm)
+    if n_old == 0 or n_new == 0 or not isinstance(ranks, list) or len(ranks) != n_old:
+        return None
+    int_ranks: list[int] = []
+    for r in ranks:
+        if isinstance(r, bool) or not isinstance(r, int) or r < 1 or r > n_old:
+            return None
+        int_ranks.append(r)
+    if len(set(int_ranks)) != n_old:
+        return None
+
+    ordered_old = [subj for _, subj in sorted(zip(int_ranks, old_norm), key=lambda pair: pair[0])]
+    canonical_new = {s.lower(): s for s in new_norm}
+    ordered_new: list[str] = []
+    seen: set[str] = set()
+    for subj in ordered_old:
+        canon = canonical_new.get(subj.lower())
+        if canon and canon not in seen:
+            seen.add(canon)
+            ordered_new.append(canon)
+    for subj in new_norm:
+        if subj not in seen:
+            seen.add(subj)
+            ordered_new.append(subj)
+
+    pos_map = {subj: idx + 1 for idx, subj in enumerate(ordered_new)}
+    return [pos_map[subj] for subj in new_norm]
+
+
+def validate_choice_submission(
+    payload: dict[str, Any],
+    offered_subjects: list[str],
+) -> list[int]:
+    """Validate a Stage 1 student submission dynamically against offered_subjects.
+
+    Accepts positional `ranks` (a complete permutation of 1..M aligned to
+    `offered_subjects`) and/or an ordered `choices` list of subject names
+    (`len(choices) == len(offered)` and `set(choices) == set(offered)`).
+    Returns normalized positional integer `ranks` aligned to `offered_subjects`.
+    """
+    offered = normalize_offered_subjects(offered_subjects)
+    m = len(offered)
+    if m == 0:
+        raise ValueError("No offered subjects are configured.")
+
+    canonical_by_lower = {s.lower(): s for s in offered}
+    has_ranks = payload.get("ranks") is not None
+    has_choices = payload.get("choices") is not None
+
+    choices_ranks: list[int] | None = None
+    if has_choices:
+        raw_choices = payload.get("choices")
+        if not isinstance(raw_choices, list) or len(raw_choices) != m:
+            raise ValueError(f"Expected exactly {m} ranked choices matching offered subjects.")
+        cleaned_choices: list[str] = []
+        seen_choices: set[str] = set()
+        for item in raw_choices:
+            raw_name = str(item or "").strip()
+            canon = canonical_by_lower.get(raw_name.lower())
+            if not canon:
+                raise ValueError(f"Subject '{raw_name}' is not currently offered.")
+            if canon in seen_choices:
+                raise ValueError(f"Duplicate subject '{canon}' in choices.")
+            seen_choices.add(canon)
+            cleaned_choices.append(canon)
+        if len(seen_choices) != m:
+            raise ValueError(f"Choices must match all {m} offered subjects exactly.")
+        pos_map = {subj: idx + 1 for idx, subj in enumerate(cleaned_choices)}
+        choices_ranks = [pos_map[subj] for subj in offered]
+        if not has_ranks:
+            return choices_ranks
+
+    ranks = payload.get("ranks")
+    if not isinstance(ranks, list) or len(ranks) != m:
+        raise ValueError(f"Expected exactly {m} preference ranks matching offered subjects.")
+    int_ranks: list[int] = []
+    for r in ranks:
+        if isinstance(r, bool) or not isinstance(r, int) or r < 1 or r > m:
+            raise ValueError(f"Every rank must be an integer between 1 and {m}.")
+        int_ranks.append(r)
+    if len(set(int_ranks)) != m:
+        raise ValueError(f"Ranks must be a complete permutation of 1..{m} with no duplicates.")
+    if choices_ranks is not None and int_ranks != choices_ranks:
+        raise ValueError("Submitted choices order does not match ranks permutation.")
+    return int_ranks
+
+
 def sanitize_public_config_doc(config: dict[str, Any]) -> dict[str, Any]:
     """Whitelist-sanitize `/config/public` document for Firestore."""
     stage = str(config.get("stage") or "closed").strip()
@@ -420,7 +567,7 @@ def sanitize_public_config_doc(config: dict[str, Any]) -> dict[str, Any]:
     raw_subjects = config.get("offeredSubjects")
     if raw_subjects is None:
         raw_subjects = config.get("offered_subjects") or []
-    offered_subjects = [str(s).strip()[:48] for s in raw_subjects if str(s).strip()]
+    offered_subjects = normalize_offered_subjects(raw_subjects)
 
     raw_ext3 = config.get("external3rdOptions")
     if raw_ext3 is None:
@@ -1062,6 +1209,70 @@ class LocalPortalStore:
             self.patch_doc(doc_path, data)
         return len(items)
 
+    def normalize_submissions_for_offered(
+        self,
+        old_offered: list[str],
+        new_offered: list[str],
+    ) -> int:
+        """Remap stored simulator Stage 1 submissions when offeredSubjects changes."""
+        old_norm = normalize_offered_subjects(old_offered)
+        new_norm = normalize_offered_subjects(new_offered)
+        if not old_norm or not new_norm or old_norm == new_norm:
+            return 0
+        updated = 0
+        with self._lock:
+            subs = self._collections.get("submissions", {})
+            for doc in subs.values():
+                remapped = remap_ranks_for_offered_subjects(doc.get("ranks"), old_norm, new_norm)
+                if remapped is not None:
+                    doc["ranks"] = remapped
+                    updated += 1
+        return updated
+
+    def sync_offered_subjects(
+        self,
+        offered_subjects: list[str],
+        *,
+        school_year: str | None = None,
+        default_stage: str = "stage1_open",
+        normalize_submissions: bool = True,
+    ) -> dict[str, Any]:
+        """Update local `/config/public.offeredSubjects` and normalize stored submissions."""
+        new_offered = normalize_offered_subjects(offered_subjects)
+        existing = self.get_doc("config/public")
+        old_offered = normalize_offered_subjects((existing or {}).get("offeredSubjects") or [])
+        base: dict[str, Any] = (
+            dict(existing)
+            if existing is not None
+            else {
+                "schoolYear": str(school_year or "2026-2027").strip() or "2026-2027",
+                "external3rdOptions": list(DEFAULT_EXTERNAL_3RD_OPTIONS),
+                "external4thOptions": list(DEFAULT_EXTERNAL_4TH_OPTIONS),
+                "askMathModule": True,
+                "stage": default_stage,
+                "stage1Deadline": None,
+                "stage2Deadline": None,
+                "announcement": "",
+            }
+        )
+        if school_year and str(school_year).strip() and existing is None:
+            base["schoolYear"] = str(school_year).strip()
+        base["offeredSubjects"] = new_offered
+        saved = self.patch_doc("config/public", sanitize_public_config_doc(base))
+        norm_count = (
+            self.normalize_submissions_for_offered(old_offered, new_offered)
+            if normalize_submissions and old_offered and new_offered and old_offered != new_offered
+            else 0
+        )
+        return {
+            "ok": True,
+            "config": strip_for_json(saved),
+            "offeredSubjects": list(saved.get("offeredSubjects") or []),
+            "previousOfferedSubjects": old_offered,
+            "normalized_submissions": norm_count,
+            "synced_at": utc_now_iso(),
+        }
+
     # --- Student-scoped simulator operations enforcing firestore.rules invariants ---
 
     def _require_student(self, student_id: str, email: str | None = None) -> dict[str, Any]:
@@ -1098,18 +1309,9 @@ class LocalPortalStore:
     ) -> dict[str, Any]:
         stu = self._require_student(student_id, email=email)
         pub = self._check_window("stage1_open", "stage1Deadline")
-        subjects = pub.get("offeredSubjects") or []
+        subjects = normalize_offered_subjects(pub.get("offeredSubjects") or [])
         m = len(subjects)
-        ranks = payload.get("ranks")
-        if not isinstance(ranks, list) or len(ranks) != m:
-            raise ValueError(f"Expected exactly {m} preference ranks matching offered subjects.")
-        int_ranks: list[int] = []
-        for r in ranks:
-            if isinstance(r, bool) or not isinstance(r, int) or r < 1 or r > m:
-                raise ValueError(f"Every rank must be an integer between 1 and {m}.")
-            int_ranks.append(r)
-        if len(set(int_ranks)) != m:
-            raise ValueError(f"Ranks must be a complete permutation of 1..{m} with no duplicates.")
+        int_ranks = validate_choice_submission(payload, subjects)
 
         math_mod = str(payload.get("mathModule") or "").strip()[:120]
         ext3 = str(payload.get("external3rd") or "").strip()[:120]
@@ -1174,7 +1376,8 @@ class LocalPortalStore:
         if "override" in payload and payload.get("override") not in (None, ""):
             raise PermissionError("PERMISSION_DENIED: Students cannot set override flags.")
         stu = self._require_student(student_id, email=email)
-        self._check_window("stage2_open", "stage2Deadline")
+        pub = self._check_window("stage2_open", "stage2Deadline")
+        offered_set = set(normalize_offered_subjects(pub.get("offeredSubjects") or []))
 
         drop_s = str(payload.get("dropSubject") or "").strip()[:80]
         add_s = str(payload.get("addSubject") or "").strip()[:80]
@@ -1187,6 +1390,13 @@ class LocalPortalStore:
             raise ValueError("Both Drop and Add subjects are required.")
         if drop_s == add_s:
             raise ValueError("Drop subject and Add subject must be different.")
+        if offered_set:
+            if add_s != ADD_EXTERNAL_3RD and add_s not in offered_set:
+                raise ValueError(f"Add subject '{add_s}' is not currently offered.")
+            if backup_s and backup_s not in offered_set:
+                raise ValueError(f"Backup Add subject '{backup_s}' is not currently offered.")
+            if add_2 and add_2 != ADD_EXTERNAL_3RD and add_2 not in offered_set:
+                raise ValueError(f"Second pair Add subject '{add_2}' is not currently offered.")
         if backup_s and backup_s in (drop_s, add_s):
             raise ValueError("Backup Add subject must differ from Drop and primary Add.")
         if (drop_2 and not add_2) or (add_2 and not drop_2):
@@ -1257,7 +1467,19 @@ def push_portal_config(
 ) -> dict[str, Any]:
     """Push sanitized `/config/public` (and optionally `/config/admins`) to Firestore."""
     clean_pub = sanitize_public_config_doc(config)
+    old_offered = (
+        normalize_offered_subjects((client.get_doc("config/public") or {}).get("offeredSubjects") or [])
+        if isinstance(client, LocalPortalStore)
+        else []
+    )
     saved_pub = client.patch_doc("config/public", clean_pub)
+    if (
+        isinstance(client, LocalPortalStore)
+        and old_offered
+        and clean_pub["offeredSubjects"]
+        and old_offered != clean_pub["offeredSubjects"]
+    ):
+        client.normalize_submissions_for_offered(old_offered, clean_pub["offeredSubjects"])
 
     saved_admins: dict[str, Any] | None = None
     if admin_emails is not None:
@@ -1495,7 +1717,8 @@ def pull_stage1_submissions(
 ) -> dict[str, Any]:
     """Pull Stage 1 choices from Firestore and build a clean Stage 1 cohort + backup CSV."""
     pub_cfg = client.get_doc("config/public") or {}
-    offered = list(subjects or pub_cfg.get("offeredSubjects") or [])
+    pub_offered = normalize_offered_subjects(pub_cfg.get("offeredSubjects") or [])
+    offered = normalize_offered_subjects(subjects if subjects is not None else pub_offered)
     if not offered:
         raise ValueError("No offeredSubjects found in /config/public or request.")
 
@@ -1527,17 +1750,25 @@ def pull_stage1_submissions(
         if sid not in roster_by_id:
             invalid_subs.append({"studentId": sid, "reason": "Not found in portal roster"})
             continue
-        ranks = sub.get("ranks")
-        if not isinstance(ranks, list) or len(ranks) != m:
-            invalid_subs.append({"studentId": sid, "reason": f"Expected {m} ranks, got {len(ranks) if isinstance(ranks, list) else 'non-list'}"})
-            continue
+        int_ranks: list[int] | None = None
+        err_reason = ""
         try:
-            int_ranks = [int(r) for r in ranks]
-        except (TypeError, ValueError):
-            invalid_subs.append({"studentId": sid, "reason": "Non-integer rank value"})
-            continue
-        if set(int_ranks) != set(range(1, m + 1)):
-            invalid_subs.append({"studentId": sid, "reason": f"Ranks are not a valid permutation of 1..{m}"})
+            int_ranks = validate_choice_submission(sub, offered)
+        except ValueError as exc:
+            err_reason = str(exc)
+            ranks = sub.get("ranks")
+            sub_offered = normalize_offered_subjects(sub.get("offeredSubjects") or [])
+            if sub_offered and isinstance(ranks, list) and len(ranks) == len(sub_offered):
+                int_ranks = remap_ranks_for_offered_subjects(ranks, sub_offered, offered)
+            elif (
+                pub_offered
+                and pub_offered != offered
+                and isinstance(ranks, list)
+                and len(ranks) == len(pub_offered)
+            ):
+                int_ranks = remap_ranks_for_offered_subjects(ranks, pub_offered, offered)
+        if int_ranks is None:
+            invalid_subs.append({"studentId": sid, "reason": err_reason or f"Expected {m} valid ranks"})
             continue
         sub_copy = dict(sub)
         sub_copy["ranks"] = int_ranks
@@ -1635,18 +1866,27 @@ def publish_round1_results(
         if flip_stage not in VALID_PORTAL_STAGES:
             raise ValueError(f"Invalid flip_stage '{flip_stage}'.")
         existing_cfg = client.get_doc("config/public")
+        scen_offered = normalize_offered_subjects(scenario.get("offered_subjects") or [])
         if existing_cfg is not None:
+            old_offered = normalize_offered_subjects(existing_cfg.get("offeredSubjects") or [])
             existing_cfg["stage"] = flip_stage
-            if not existing_cfg.get("offeredSubjects") and scenario.get("offered_subjects"):
-                existing_cfg["offeredSubjects"] = list(scenario["offered_subjects"])
+            if scen_offered:
+                existing_cfg["offeredSubjects"] = scen_offered
             client.patch_doc("config/public", sanitize_public_config_doc(existing_cfg))
+            if (
+                isinstance(client, LocalPortalStore)
+                and old_offered
+                and scen_offered
+                and old_offered != scen_offered
+            ):
+                client.normalize_submissions_for_offered(old_offered, scen_offered)
         else:
             client.patch_doc(
                 "config/public",
                 sanitize_public_config_doc(
                     {
                         "stage": flip_stage,
-                        "offeredSubjects": list(scenario.get("offered_subjects") or []),
+                        "offeredSubjects": scen_offered,
                     }
                 ),
             )

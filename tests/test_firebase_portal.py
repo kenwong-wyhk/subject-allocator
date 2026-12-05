@@ -29,6 +29,7 @@ from allocator.firebase_sync import (
     LocalPortalStore,
     PrivacyViolationError,
     assert_outbound_safe,
+    derive_offered_subjects,
     fetch_submission_status,
     firestore_doc_to_py,
     parse_firebase_config_input,
@@ -39,10 +40,12 @@ from allocator.firebase_sync import (
     push_portal_config,
     push_roster,
     py_to_firestore_fields,
+    remap_ranks_for_offered_subjects,
     sanitize_appeal_explanation,
     sanitize_public_config_doc,
     sanitize_result_doc,
     sanitize_student_roster_doc,
+    validate_choice_submission,
 )
 from allocator.parsers import (
     baseline_from_stage1_scenario,
@@ -901,6 +904,15 @@ class TestFirebaseProjectConfigAndRules(unittest.TestCase):
         self.assertIn("!('override' in d)", rules)
         self.assertIn("d.dropSubject != d.addSubject", rules)
         self.assertIn("optionalShortString(d, 'note', 300)", rules)
+        # Dynamic validation against publicConfig().offeredSubjects (no hardcoded 10 or 'VA')
+        self.assertIn("let offered = publicConfig().offeredSubjects;", rules)
+        self.assertIn("isValidRankPermutation(d.ranks, offered.size())", rules)
+        self.assertIn("function isOfferedAppealAdd(val, offered)", rules)
+        self.assertIn("isOfferedAppealAdd(d.addSubject, offered)", rules)
+        self.assertIn("d.backupAdd in offered", rules)
+        self.assertIn("isOfferedAppealAdd(d.addSubject2, offered)", rules)
+        self.assertNotIn("'VA'", rules)
+        self.assertNotIn('"VA"', rules)
 
         # Verify each sensitive collection enforces `allow list: if isTeacher();`
         for col_match in (
@@ -1115,6 +1127,409 @@ console.log("NODE_PRIMARY_HIGHLIGHT_OK");
 
         app_css = (REPO_ROOT / "static" / "css" / "app.css").read_text(encoding="utf-8")
         self.assertIn(".f4-rank-cell--primary", app_css)
+
+
+class TestOfferedSubjectsExclusionSync(unittest.TestCase):
+    """Regression tests ensuring 0-class subjects (e.g. VA = 0) are excluded end-to-end."""
+
+    ALL_10 = ["Phy", "Chem", "Bio", "Econ", "BAFS", "Geog", "Hist", "C.Hist", "ICT", "VA"]
+    OFFERED_9 = ["Phy", "Chem", "Bio", "Econ", "BAFS", "Geog", "Hist", "C.Hist", "ICT"]
+
+    def test_derive_remap_and_validate_choice_submission(self) -> None:
+        subjs_cfg = [
+            {"subject": s, "min_classes": 0 if s in ("VA", "Hist") else 1, "max_classes": 0 if s == "VA" else 1}
+            for s in self.ALL_10
+        ]
+        # Optional subject (min=0, max=1) stays offered; 0-class subject (max=0) is excluded
+        self.assertEqual(derive_offered_subjects(subjs_cfg), self.OFFERED_9)
+        self.assertEqual(
+            derive_offered_subjects([{"subject": "Phy", "min_classes": 0, "max_classes": 0}]),
+            [],
+        )
+
+        # Student ranked: Econ=1st, VA=2nd, Phy=3rd, ICT=4th, Chem=5th, BAFS=6th, Geog=7th, Hist=8th, C.Hist=9th, Bio=10th
+        old_ranks = [3, 5, 10, 1, 6, 7, 8, 9, 4, 2]
+        remapped_9 = remap_ranks_for_offered_subjects(old_ranks, self.ALL_10, self.OFFERED_9)
+        self.assertEqual(remapped_9, [2, 4, 9, 1, 5, 6, 7, 8, 3])
+        # Toggling VA back on appends VA cleanly at 10th while keeping 1st..9th order
+        remapped_10 = remap_ranks_for_offered_subjects(remapped_9, self.OFFERED_9, self.ALL_10)
+        self.assertEqual(remapped_10, [2, 4, 9, 1, 5, 6, 7, 8, 3, 10])
+
+        # validate_choice_submission supports both positional `ranks` and ordered `choices`
+        ordered_9 = ["Econ", "Phy", "ICT", "Chem", "BAFS", "Geog", "Hist", "C.Hist", "Bio"]
+        self.assertEqual(validate_choice_submission({"choices": ordered_9}, self.OFFERED_9), remapped_9)
+        self.assertEqual(validate_choice_submission({"ranks": remapped_9}, self.OFFERED_9), remapped_9)
+        with self.assertRaises(ValueError):
+            validate_choice_submission({"choices": [*ordered_9[:8], "VA"]}, self.OFFERED_9)
+        with self.assertRaises(ValueError):
+            validate_choice_submission({"ranks": list(range(1, 11))}, self.OFFERED_9)
+
+    def test_fresh_server_sync_endpoint_appeal_guard_and_9_subject_roundtrip(self) -> None:
+        tmpdir = tempfile.TemporaryDirectory()
+        store = LocalPortalStore()
+        srv = create_server(
+            "127.0.0.1",
+            0,
+            quiet=True,
+            portal_config_path=Path(tmpdir.name) / ".portal_config.json",
+            portal_backups_dir=Path(tmpdir.name) / "backups",
+            local_portal=store,
+        )
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+
+        def get_json(path: str) -> dict[str, Any]:
+            with urllib.request.urlopen(f"{base}{path}") as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        def post_json(path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            req = urllib.request.Request(
+                f"{base}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+
+        try:
+            # 1. Fresh server startup initializes LocalPortalStore offeredSubjects matching defaults
+            self.assertTrue(store.is_initialized)
+            cfg_resp = get_json("/api/portal/config")
+            self.assertEqual(cfg_resp["simulatorOfferedSubjects"], self.ALL_10)
+
+            # Save a dummy Firebase config to ensure local-offered-subjects NEVER attempts remote network calls
+            post_json(
+                "/api/portal/config",
+                {
+                    "firebaseConfig": '{"apiKey":"k","projectId":"unreachable-proj","authDomain":"x.firebaseapp.com"}',
+                    "writeHostingConfig": False,
+                },
+            )
+
+            # 2. Submit a 10-subject ranking where VA is 2nd
+            picker = get_json("/api/student-portal/roster-picker")
+            st0 = picker["students"][0]
+            sid = st0["studentId"]
+            old_ranks = [3, 5, 10, 1, 6, 7, 8, 9, 4, 2]  # Econ=1, VA=2, Phy=3, ..., Bio=10
+            post_json(
+                "/api/student-portal/submit-stage1",
+                {"student_id": sid, "email": st0["email"], "ranks": old_ranks, "mathModule": "M1"},
+            )
+
+            # 3. Setting VA = 0 via /api/portal/local-offered-subjects updates local store & shifts relative ranks
+            status, sync_res = post_json(
+                "/api/portal/local-offered-subjects",
+                {
+                    "subjects_config": [
+                        {"subject": s, "min_classes": 0 if s == "VA" else 1, "max_classes": 0 if s == "VA" else 1}
+                        for s in self.ALL_10
+                    ]
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(sync_res["offeredSubjects"], self.OFFERED_9)
+            self.assertNotIn("VA", sync_res["offeredSubjects"])
+            self.assertEqual(sync_res["normalized_submissions"], 1)
+
+            me_after = get_json(f"/api/student-portal/me?student_id={sid}")
+            self.assertEqual(me_after["config"]["offeredSubjects"], self.OFFERED_9)
+            self.assertEqual(me_after["submission"]["ranks"], [2, 4, 9, 1, 5, 6, 7, 8, 3])
+
+            # Reject stale 10-subject submissions while VA = 0
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                post_json(
+                    "/api/student-portal/submit-stage1",
+                    {"student_id": sid, "email": st0["email"], "ranks": list(range(1, 11))},
+                )
+            self.assertEqual(ctx.exception.code, 400)
+            ctx.exception.close()
+
+            # 4. Toggle VA back to 1 -> VA reappears at 10th preserving 1st..9th order
+            _, restore_res = post_json(
+                "/api/portal/local-offered-subjects",
+                {"offeredSubjects": self.ALL_10},
+            )
+            self.assertEqual(restore_res["offeredSubjects"], self.ALL_10)
+            me_restored = get_json(f"/api/student-portal/me?student_id={sid}")
+            self.assertEqual(me_restored["submission"]["ranks"], [2, 4, 9, 1, 5, 6, 7, 8, 3, 10])
+
+            # 5. Stage 2 preview auto-seed aligns offeredSubjects to 9-subject baseline (no VA) & blocks VA appeal
+            store.reset()
+            post_json("/api/student-portal/stage", {"stage": "stage2_open"})
+            me_s2 = get_json(f"/api/student-portal/me?student_id={sid}")
+            self.assertNotIn("VA", me_s2["config"]["offeredSubjects"])
+            self.assertEqual(len(me_s2["config"]["offeredSubjects"]), 9)
+            held = [a["subject"] for a in me_s2["result"]["round1Assignments"] if not a["isExternal"]]
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                post_json(
+                    "/api/student-portal/submit-appeal",
+                    {"student_id": sid, "email": st0["email"], "dropSubject": held[0], "addSubject": "VA"},
+                )
+            self.assertEqual(ctx.exception.code, 400)
+            ctx.exception.close()
+
+            # 6. Full round-trip: set VA = 0 -> seed/submit 9-subject choices -> pull into Stage 1 -> solve
+            store.reset()
+            choices_bytes, order_bytes = generate_sample_csvs(seed=88, students_per_class=6)
+            orig = parse_student_choices(choices_bytes, "synth24.csv")
+            status, seeded = post_json(
+                "/api/portal/seed-simulator-demo",
+                {
+                    "kind": "stage1",
+                    "students": orig["students"],
+                    "subjects": self.OFFERED_9,
+                    "all_subjects": orig["subjects"],
+                    "ratio": 1.0,
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(seeded["submitted_count"], len(orig["students"]))
+            self.assertEqual(seeded["config"]["offeredSubjects"], self.OFFERED_9)
+
+            # Student submits an updated 9-subject ranking with VA as External 4th
+            first_stu = orig["students"][0]
+            post_json(
+                "/api/student-portal/submit-stage1",
+                {
+                    "student_id": first_stu["id_str"],
+                    "ranks": [2, 4, 9, 1, 5, 6, 7, 8, 3],
+                    "external4th": "VA",
+                },
+            )
+
+            _, pulled = post_json(
+                "/api/portal/pull-stage1",
+                {"target": "simulator", "subjects": self.OFFERED_9, "save_backup": True},
+            )
+            self.assertEqual(pulled["submitted_count"], len(orig["students"]))
+            self.assertEqual(pulled["invalid_submissions"], [])
+            cohort9 = pulled["cohort"]
+            self.assertEqual(cohort9["subjects"], self.OFFERED_9)
+            self.assertNotIn("VA", cohort9["subjects"])
+            self.assertEqual(cohort9["validation"]["error_count"], 0)
+            self.assertIn("VA", cohort9["students"][0]["external_4th"])
+
+            order9 = parse_allocation_order(
+                order_bytes,
+                "marks24.csv",
+                cohort9["students"],
+                cohort9["subjects"],
+                format_hint="matrix",
+                value_type="mark",
+            )
+            self.assertTrue(order9["active"])
+            solve_res = solve_scenarios(
+                cohort9["students"],
+                cohort9["subjects"],
+                {
+                    "block_names": ["X1", "X2", "X3"],
+                    "allocation_mode": "cohort_satisfaction",
+                    "scoring_target": "linear",
+                    "subjects_config": [
+                        {
+                            "subject": s,
+                            "min_classes": 1,
+                            "max_classes": 1,
+                            "max_class_size": 15,
+                            "block_rule": "spread",
+                            "allowed_blocks": [0, 1, 2],
+                        }
+                        for s in cohort9["subjects"]
+                    ],
+                },
+                order_data=order9,
+            )
+            self.assertEqual(len(solve_res["scenarios"]), 1)
+            self.assertEqual(solve_res["scenarios"][0]["offered_subjects"], self.OFFERED_9)
+            self.assertNotIn("VA", solve_res["scenarios"][0]["offered_subjects"])
+
+            # 7. Pulling 10-subject submissions with an explicit 9-subject filter shifts ranks instead of rejecting
+            store2 = LocalPortalStore()
+            push_portal_config(store2, {"schoolYear": "2026-2027", "offeredSubjects": self.ALL_10, "stage": "stage1_open"})
+            push_roster(store2, orig["students"][:6])
+            for st in orig["students"][:6]:
+                store2.student_submit_stage1(st["id_str"], {"ranks": st["ranks"]})
+            pulled_filtered = pull_stage1_submissions(store2, subjects=self.OFFERED_9)
+            self.assertEqual(pulled_filtered["submitted_count"], 6)
+            self.assertEqual(pulled_filtered["cohort"]["subjects"], self.OFFERED_9)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            tmpdir.cleanup()
+
+    def test_frontend_student_and_teacher_normalization_via_node(self) -> None:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "Node.js is required to execute JS module tests")
+        student_js_uri = (REPO_ROOT / "firebase" / "public" / "js" / "student.js").resolve().as_uri()
+        app_js_uri = (REPO_ROOT / "static" / "js" / "app.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{
+  normalizeOfferedSubjects,
+  normalizeOrderedSubjects,
+  isSubmissionStaleForOffered,
+  resolveOrderedSubjects,
+  getAppealAddOptions,
+  describePrimaryHighlight,
+  classifyRankRow,
+  buildChoicePrintSlipMarkup,
+}} from {json.dumps(student_js_uri)};
+import {{
+  deriveOfferedSubjects,
+  hasRemoteOfferedSubjectDrift,
+  buildFullF4Order,
+  computeVisibleF4Ranks,
+}} from {json.dumps(app_js_uri)};
+
+const all10 = ["Phy", "Chem", "Bio", "Econ", "BAFS", "Geog", "Hist", "C.Hist", "ICT", "VA"];
+const offered9 = ["Phy", "Chem", "Bio", "Econ", "BAFS", "Geog", "Hist", "C.Hist", "ICT"];
+
+// 1. normalizeOfferedSubjects trims & deduplicates
+assert.deepEqual(normalizeOfferedSubjects([" Phy ", "VA", "phy", "", "Chem"]), ["Phy", "VA", "Chem"]);
+
+// 2. Normalizing a 10-subject draft containing VA strips VA & shifts remaining ranks up (1st..9th)
+const draft10 = ["Econ", "VA", "Phy", "ICT", "Chem", "BAFS", "Geog", "Hist", "C.Hist", "Bio"];
+const norm9 = normalizeOrderedSubjects(draft10, offered9);
+assert.equal(norm9.length, 9);
+assert.ok(!norm9.includes("VA"));
+assert.deepEqual(norm9, ["Econ", "Phy", "ICT", "Chem", "BAFS", "Geog", "Hist", "C.Hist", "Bio"]);
+
+// Swap select options correspond to 1..9 when normalized to 9 offered subjects
+const swapValues9 = Array.from({{ length: norm9.length }}, (_, i) => i + 1);
+assert.deepEqual(swapValues9, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+// Toggling VA back to 1 appends VA cleanly at 10th
+const norm10Back = normalizeOrderedSubjects(norm9, all10);
+assert.equal(norm10Back.length, 10);
+assert.equal(norm10Back[9], "VA");
+assert.deepEqual(norm10Back.slice(0, 9), norm9);
+
+// 3. Stale 10-subject saved submission normalization (positional ranks + previousOffered)
+const stalePosSub = {{
+  ranks: [3, 5, 10, 1, 6, 7, 8, 9, 4, 2], // Econ=1, VA=2, Phy=3, ..., Bio=10
+  external3rd: "ERS",
+  external4th: "",
+  submittedAt: "2026-12-05T02:00:00Z",
+}};
+assert.equal(isSubmissionStaleForOffered(stalePosSub, offered9), true);
+assert.equal(isSubmissionStaleForOffered(stalePosSub, all10), false);
+const resolvedFromPrev = resolveOrderedSubjects({{
+  offeredSubjects: offered9,
+  submission: stalePosSub,
+  previousOffered: all10,
+}});
+assert.deepEqual(resolvedFromPrev, ["Econ", "Phy", "ICT", "Chem", "BAFS", "Geog", "Hist", "C.Hist", "Bio"]);
+
+// Stale 10-subject saved submission using named `choices`
+const staleChoicesSub = {{ choices: draft10 }};
+assert.equal(isSubmissionStaleForOffered(staleChoicesSub, offered9), true);
+assert.equal(isSubmissionStaleForOffered({{ choices: norm9 }}, offered9), false);
+assert.deepEqual(
+  resolveOrderedSubjects({{ offeredSubjects: offered9, submission: staleChoicesSub }}),
+  norm9
+);
+
+// Dynamic Top-3 vs Top-2 (External 3rd) highlighting on 9 offered subjects
+const top3Info = describePrimaryHighlight("", {{}}, offered9.length, "");
+assert.equal(top3Info.primaryCount, 3);
+assert.ok(top3Info.dividerLabel.includes("4th to 9th"));
+assert.equal(classifyRankRow(3, top3Info.primaryCount).isPrimary, true);
+assert.equal(classifyRankRow(4, top3Info.primaryCount).isReserve, true);
+
+const top2Info = describePrimaryHighlight("ERS", {{}}, offered9.length, "");
+assert.equal(top2Info.primaryCount, 2);
+assert.ok(top2Info.dividerLabel.includes("3rd to 9th"));
+assert.equal(classifyRankRow(2, top2Info.primaryCount).isPrimary, true);
+assert.equal(classifyRankRow(3, top2Info.primaryCount).isReserve, true);
+
+// Print slip strips VA from stale 10-subject submission and preserves Top-2 External 3rd tiers (2 primary + 7 reserve)
+const slip9 = buildChoicePrintSlipMarkup({{
+  student: {{ studentId: "260001", class: "3A", num: 1, name: "Test" }},
+  config: {{ schoolYear: "2026-2027", offeredSubjects: offered9 }},
+  submission: stalePosSub,
+  previousOffered: all10,
+}});
+assert.ok(!slip9.includes("<td>VA</td>"));
+assert.ok(!slip9.includes("<td>10th</td>"));
+assert.equal((slip9.match(/slip-row--primary/g) || []).length, 2);
+assert.equal((slip9.match(/slip-row--reserve/g) || []).length, 7);
+
+// 4. Stage 2 appeal Add dropdown excludes 0-class VA and student's held Round 1 subjects
+const appealFull = getAppealAddOptions(offered9, ["Phy", "Chem", "Bio"], false);
+assert.ok(!appealFull.subjects.includes("VA"));
+assert.ok(!appealFull.subjects.includes("Phy"));
+assert.deepEqual(appealFull.subjects, ["Econ", "BAFS", "Geog", "Hist", "C.Hist", "ICT"]);
+assert.equal(appealFull.includeExternal3rd, true);
+
+const appealExt3 = getAppealAddOptions(offered9, ["Phy", "Chem"], true);
+assert.ok(!appealExt3.subjects.includes("VA"));
+assert.equal(appealExt3.includeExternal3rd, false);
+
+// 5. Teacher Stage 1 offered derivation & remote drift badge helper
+const s1Cfg = all10.map((s) => ({{
+  subject: s,
+  min_classes: s === "VA" ? 0 : (s === "Hist" ? 0 : 1),
+  max_classes: s === "VA" ? 0 : 1,
+}}));
+assert.deepEqual(deriveOfferedSubjects(s1Cfg), offered9);
+assert.deepEqual(deriveOfferedSubjects([{{ subject: "Phy", min_classes: 0, max_classes: 0 }}], all10), []);
+assert.equal(
+  hasRemoteOfferedSubjectDrift({{ isRemoteConnected: true, stage1Offered: offered9, remoteOffered: all10 }}),
+  true
+);
+assert.equal(
+  hasRemoteOfferedSubjectDrift({{ isRemoteConnected: true, stage1Offered: offered9, remoteOffered: offered9 }}),
+  false
+);
+assert.equal(
+  hasRemoteOfferedSubjectDrift({{ isRemoteConnected: false, stage1Offered: offered9, remoteOffered: all10 }}),
+  false
+);
+
+// 6. Stage 1 F4 Repeater manual ranker excludes VA when 0 and preserves relative order when toggled back > 0
+const fullWithVa2 = buildFullF4Order(
+  all10,
+  all10,
+  draft10.map((s, idx) => ({{ subject: s, rank: idx + 1 }}))
+);
+assert.equal(fullWithVa2[1], "VA");
+const vis9 = computeVisibleF4Ranks(all10, offered9, fullWithVa2);
+assert.equal(vis9.has("VA"), false);
+assert.equal(vis9.size, 9);
+assert.equal(vis9.get("Econ"), 1);
+assert.equal(vis9.get("Phy"), 2);
+assert.equal(vis9.get("Bio"), 9);
+const vis10Restored = computeVisibleF4Ranks(all10, all10, fullWithVa2);
+assert.equal(vis10Restored.get("Econ"), 1);
+assert.equal(vis10Restored.get("VA"), 2);
+assert.equal(vis10Restored.get("Phy"), 3);
+
+console.log("NODE_OFFERED_SYNC_OK");
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node assertion failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
+        self.assertIn("NODE_OFFERED_SYNC_OK", proc.stdout)
+
+        # Cross-tab BroadcastChannel, focus/visibility, local sync endpoint, and drift badge wiring
+        app_js = (REPO_ROOT / "static" / "js" / "app.js").read_text(encoding="utf-8")
+        stu_js = (REPO_ROOT / "firebase" / "public" / "js" / "student.js").read_text(encoding="utf-8")
+        idx_html = (REPO_ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('subject-allocator-portal', app_js)
+        self.assertIn('typeof BroadcastChannel', app_js)
+        self.assertIn("/api/portal/local-offered-subjects", app_js)
+        self.assertIn('subject-allocator-portal', stu_js)
+        self.assertIn('typeof BroadcastChannel', stu_js)
+        self.assertIn("visibilitychange", stu_js)
+        self.assertIn('addEventListener("focus"', stu_js)
+        self.assertIn("portalSubjectDriftBadge", idx_html)
+        self.assertIn("Unpublished subject change", idx_html)
 
 
 if __name__ == "__main__":

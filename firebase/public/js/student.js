@@ -7,6 +7,9 @@
 const DROP_NONE = "__NONE__";
 const ADD_EXTERNAL_3RD = "__EXTERNAL_3RD__";
 const FIREBASE_SDK_VERSION = "10.14.1";
+const PORTAL_BROADCAST_CHANNEL = "subject-allocator-portal";
+const DRAFT_STORAGE_PREFIX = "subject_allocator_s1_draft_v1";
+const FIREBASE_REFRESH_MIN_INTERVAL_MS = 5000;
 
 const STAGE_TITLES = {
   closed: "Portal closed",
@@ -40,6 +43,12 @@ const state = {
   appeal: null,
   appealRawSubmittedAt: null,
   orderedSubjects: [], // Array of offered subject names ordered from 1st..M
+  lastOfferedSubjects: [], // Snapshot of previous offeredSubjects for cross-tab normalization
+  stage1Dirty: false,
+  stage1OptionsDirty: false,
+  refreshInFlight: false,
+  lastRemoteRefreshAt: 0,
+  broadcastChannel: null,
   countdownTimer: null,
   busy: false,
 };
@@ -137,6 +146,7 @@ function detectLocalSimulatorMode() {
 
 async function apiJson(url, options = {}) {
   const resp = await fetch(url, {
+    cache: "no-store",
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
   });
@@ -317,6 +327,8 @@ async function loadLocalStudent(studentId) {
     state.result = data.result;
     state.appeal = data.appeal;
     state.appealRawSubmittedAt = data.appeal ? data.appeal.submittedAt : null;
+    state.stage1Dirty = false;
+    state.stage1OptionsDirty = false;
 
     $("simStudentSelect").value = state.simStudentId;
     $("simLoginSelect").value = state.simStudentId;
@@ -429,12 +441,263 @@ async function loadFirebaseStudent(user, explicitStudentId = null) {
     state.result = resSnap && resSnap.exists() ? resSnap.data() : null;
     state.appeal = apSnap && apSnap.exists() ? apSnap.data() : null;
     state.appealRawSubmittedAt = state.appeal ? state.appeal.submittedAt : null;
+    state.stage1Dirty = false;
+    state.stage1OptionsDirty = false;
+    state.lastRemoteRefreshAt = Date.now();
 
     renderWorkspace();
   } catch (err) {
     showAlert("Unable to load portal data", err.message || String(err));
     setOnlyView("signInView");
   }
+}
+
+function buildConfigFingerprint(cfg) {
+  if (!cfg) return "";
+  return JSON.stringify({
+    stage: cfg.stage || "",
+    schoolYear: cfg.schoolYear || "",
+    offeredSubjects: normalizeOfferedSubjects(cfg.offeredSubjects),
+    external3rdOptions: Array.isArray(cfg.external3rdOptions) ? cfg.external3rdOptions : null,
+    external4thOptions: Array.isArray(cfg.external4thOptions) ? cfg.external4thOptions : null,
+    askMathModule: cfg.askMathModule !== false,
+    stage1Deadline: toDateObj(cfg.stage1Deadline)?.toISOString() || "",
+    stage2Deadline: toDateObj(cfg.stage2Deadline)?.toISOString() || "",
+    announcement: String(cfg.announcement || ""),
+  });
+}
+
+function buildLocalPayloadFingerprint(data) {
+  return JSON.stringify({
+    cfg: buildConfigFingerprint(data.config),
+    sub: data.submission
+      ? {
+          ranks: data.submission.ranks,
+          choices: data.submission.choices || null,
+          mathModule: data.submission.mathModule || "",
+          external3rd: data.submission.external3rd || "",
+          external4th: data.submission.external4th || "",
+          ts: getSubmissionStamp(data.submission),
+        }
+      : null,
+    res: data.result
+      ? {
+          publishedAt: toDateObj(data.result.publishedAt)?.toISOString() || "",
+          r1: data.result.round1Assignments || null,
+          fin: data.result.finalAssignments || null,
+          status: data.result.appealStatus || "",
+        }
+      : null,
+    ap: data.appeal
+      ? {
+          dropSubject: data.appeal.dropSubject || "",
+          addSubject: data.appeal.addSubject || "",
+          backupAdd: data.appeal.backupAdd || "",
+          dropSubject2: data.appeal.dropSubject2 || "",
+          addSubject2: data.appeal.addSubject2 || "",
+          note: data.appeal.note || "",
+          ts: getSubmissionStamp(data.appeal),
+        }
+      : null,
+  });
+}
+
+function captureAppealFormDraft() {
+  const dropEl = $("appealDropSelect");
+  if (!dropEl) return null;
+  return {
+    dropSubject: dropEl.value || "",
+    addSubject: ($("appealAddSelect") && $("appealAddSelect").value) || "",
+    backupAdd: ($("appealBackupSelect") && $("appealBackupSelect").value) || "",
+    dropSubject2: ($("appealDrop2Select") && $("appealDrop2Select").value) || "",
+    addSubject2: ($("appealAdd2Select") && $("appealAdd2Select").value) || "",
+    note: ($("appealNoteInput") && $("appealNoteInput").value) || "",
+    pair2Open: Boolean($("appealPair2Disclosure") && $("appealPair2Disclosure").open),
+  };
+}
+
+function restoreAppealFormDraft(draft) {
+  if (!draft) return;
+  const applyIfOptionExists = (id, val) => {
+    const el = $(id);
+    if (!el || !val) return;
+    const hasOpt = Array.from(el.options).some((o) => o.value === val);
+    el.value = hasOpt ? val : "";
+  };
+  applyIfOptionExists("appealDropSelect", draft.dropSubject);
+  applyIfOptionExists("appealAddSelect", draft.addSubject);
+  applyIfOptionExists("appealBackupSelect", draft.backupAdd);
+  applyIfOptionExists("appealDrop2Select", draft.dropSubject2);
+  applyIfOptionExists("appealAdd2Select", draft.addSubject2);
+  if ($("appealNoteInput")) {
+    $("appealNoteInput").value = draft.note;
+    updateAppealNoteCounter();
+  }
+  if ($("appealPair2Disclosure") && draft.pair2Open) {
+    $("appealPair2Disclosure").open = true;
+  }
+}
+
+async function refreshPortalMetadataSilently(trigger = "focus") {
+  if (state.refreshInFlight || state.busy || dragSourceIdx !== null) return;
+  if (!state.student) return;
+
+  if (state.mode === "local") {
+    if (!state.simStudentId) return;
+    state.refreshInFlight = true;
+    try {
+      const prevFingerprint = buildLocalPayloadFingerprint({
+        config: state.config,
+        submission: state.submission,
+        result: state.result,
+        appeal: state.appeal,
+      });
+      const prevStage = state.config && state.config.stage;
+      const prevOffered = normalizeOfferedSubjects(state.config && state.config.offeredSubjects);
+      const prevOrdered = [...state.orderedSubjects];
+      const prevSubStamp = getSubmissionStamp(state.submission);
+      const prevOptions = state.stage1OptionsDirty
+        ? {
+            mathModule: $("mathModuleSelect") ? $("mathModuleSelect").value : "",
+            external3rd: getCurrentExternal3rd(),
+            external4th: getCurrentExternal4th(),
+          }
+        : null;
+      const prevAppealDraft = prevStage === "stage2_open" ? captureAppealFormDraft() : null;
+      const prevAppealStamp = getSubmissionStamp(state.appeal);
+
+      let data;
+      try {
+        data = await apiJson(`/api/student-portal/me?student_id=${encodeURIComponent(state.simStudentId)}`);
+      } catch (err) {
+        if (err && err.status === 404) {
+          const picker = await apiJson("/api/student-portal/roster-picker").catch(() => null);
+          if (picker && Array.isArray(picker.students) && picker.students.length > 0) {
+            state.simRoster = picker.students;
+            populateSimPickers();
+            await loadLocalStudent(picker.students[0].studentId);
+          }
+        }
+        return;
+      }
+
+      const nextFingerprint = buildLocalPayloadFingerprint(data);
+      if (nextFingerprint === prevFingerprint) return;
+
+      const nextSubStamp = getSubmissionStamp(data.submission);
+      const nextAppealStamp = getSubmissionStamp(data.appeal);
+      const subChanged = nextSubStamp !== prevSubStamp;
+      const keepInProgressOrder =
+        prevStage === "stage1_open" &&
+        data.config &&
+        data.config.stage === "stage1_open" &&
+        prevOrdered.length > 0 &&
+        (state.stage1Dirty || !subChanged);
+
+      state.config = data.config;
+      state.student = data.student;
+      state.submission = data.submission;
+      state.submissionRawSubmittedAt = data.submission ? data.submission.submittedAt : null;
+      state.result = data.result;
+      state.appeal = data.appeal;
+      state.appealRawSubmittedAt = data.appeal ? data.appeal.submittedAt : null;
+      if (state.config && state.config.stage && $("simStageSelect")) {
+        $("simStageSelect").value = state.config.stage;
+      }
+
+      renderWorkspace({
+        stage1Refresh: {
+          preserveInProgress: keepInProgressOrder,
+          prevOffered,
+          prevOrdered,
+          prevOptions: state.stage1OptionsDirty ? prevOptions : null,
+        },
+      });
+      if (
+        prevAppealDraft &&
+        state.config &&
+        state.config.stage === "stage2_open" &&
+        nextAppealStamp === prevAppealStamp
+      ) {
+        restoreAppealFormDraft(prevAppealDraft);
+      }
+    } catch (_) {
+      // Silent refresh errors should not interrupt active student edits
+    } finally {
+      state.refreshInFlight = false;
+    }
+    return;
+  }
+
+  if (state.mode === "firebase" && state.fb) {
+    const now = Date.now();
+    if (trigger !== "broadcast" && now - state.lastRemoteRefreshAt < FIREBASE_REFRESH_MIN_INTERVAL_MS) {
+      return;
+    }
+    state.refreshInFlight = true;
+    try {
+      const { db, fsMod } = state.fb;
+      const pubSnap = await fsMod.getDoc(fsMod.doc(db, "config", "public"));
+      state.lastRemoteRefreshAt = Date.now();
+      if (!pubSnap.exists()) return;
+      const nextCfg = pubSnap.data();
+      if (buildConfigFingerprint(nextCfg) === buildConfigFingerprint(state.config)) return;
+
+      const prevStage = state.config && state.config.stage;
+      const prevOffered = normalizeOfferedSubjects(state.config && state.config.offeredSubjects);
+      const prevOrdered = [...state.orderedSubjects];
+      const prevOptions = state.stage1OptionsDirty
+        ? {
+            mathModule: $("mathModuleSelect") ? $("mathModuleSelect").value : "",
+            external3rd: getCurrentExternal3rd(),
+            external4th: getCurrentExternal4th(),
+          }
+        : null;
+      const prevAppealDraft = prevStage === "stage2_open" ? captureAppealFormDraft() : null;
+
+      state.config = nextCfg;
+      renderWorkspace({
+        stage1Refresh: {
+          preserveInProgress:
+            prevStage === "stage1_open" &&
+            nextCfg.stage === "stage1_open" &&
+            prevOrdered.length > 0,
+          prevOffered,
+          prevOrdered,
+          prevOptions,
+        },
+      });
+      if (prevAppealDraft && nextCfg.stage === "stage2_open") {
+        restoreAppealFormDraft(prevAppealDraft);
+      }
+    } catch (_) {
+      // Ignore transient network failures during background metadata refresh
+    } finally {
+      state.refreshInFlight = false;
+    }
+  }
+}
+
+function setupLiveRefresh() {
+  if (typeof BroadcastChannel !== "undefined") {
+    try {
+      const ch = new BroadcastChannel(PORTAL_BROADCAST_CHANNEL);
+      ch.addEventListener("message", () => {
+        refreshPortalMetadataSilently("broadcast");
+      });
+      state.broadcastChannel = ch;
+    } catch (_) {
+      // Ignore BroadcastChannel errors in restricted contexts
+    }
+  }
+  window.addEventListener("focus", () => {
+    refreshPortalMetadataSilently("focus");
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      refreshPortalMetadataSilently("visibility");
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -495,7 +758,7 @@ function startCountdown(deadlineVal) {
   }
 }
 
-function renderWorkspace() {
+function renderWorkspace(options = {}) {
   const cfg = state.config || {};
   const stu = state.student || {};
   const stage = cfg.stage || "closed";
@@ -549,7 +812,7 @@ function renderWorkspace() {
   $("appealPanel").hidden = stage !== "stage2_open";
 
   if (stage === "stage1_open") {
-    renderStage1Ranker();
+    renderStage1Ranker(options.stage1Refresh || {});
   }
   if (["round1_published", "stage2_open", "final_published"].includes(stage)) {
     renderResultsPanel(stage);
@@ -558,6 +821,7 @@ function renderWorkspace() {
     renderAppealPanel();
   }
 
+  state.lastOfferedSubjects = normalizeOfferedSubjects(cfg.offeredSubjects);
   renderReadonlyStage1Receipt(stage);
   setOnlyView("studentWorkspace");
 }
@@ -570,6 +834,223 @@ export function normalizeExternalChoice(rawVal) {
   const txt = String(rawVal ?? "").trim();
   if (!txt || /^none$/i.test(txt)) return "";
   return txt;
+}
+
+export function normalizeOfferedSubjects(rawOffered) {
+  if (!Array.isArray(rawOffered)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawOffered) {
+    const name = String(item ?? "").trim();
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+  }
+  return out;
+}
+
+export function normalizeOrderedSubjects(currentOrder, offeredSubjects) {
+  const offered = normalizeOfferedSubjects(offeredSubjects);
+  if (offered.length === 0) return [];
+  const canonicalByLower = new Map(offered.map((s) => [s.toLowerCase(), s]));
+  const result = [];
+  const seen = new Set();
+  if (Array.isArray(currentOrder)) {
+    for (const item of currentOrder) {
+      const raw = String(item ?? "").trim();
+      if (!raw) continue;
+      const canonical = canonicalByLower.get(raw.toLowerCase());
+      if (canonical && !seen.has(canonical)) {
+        seen.add(canonical);
+        result.push(canonical);
+      }
+    }
+  }
+  for (const subj of offered) {
+    if (!seen.has(subj)) {
+      seen.add(subj);
+      result.push(subj);
+    }
+  }
+  return result;
+}
+
+export function isValidRanksPermutation(ranks, expectedLength) {
+  if (!Array.isArray(ranks) || expectedLength <= 0 || ranks.length !== expectedLength) {
+    return false;
+  }
+  const seen = new Set();
+  for (const raw of ranks) {
+    if (typeof raw === "boolean") return false;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 1 || n > expectedLength || seen.has(n)) {
+      return false;
+    }
+    seen.add(n);
+  }
+  return seen.size === expectedLength;
+}
+
+function subjectListsMatchExact(a, b) {
+  const na = normalizeOfferedSubjects(a);
+  const nb = normalizeOfferedSubjects(b);
+  if (na.length !== nb.length) return false;
+  return na.every((s, idx) => s.toLowerCase() === nb[idx].toLowerCase());
+}
+
+export function isSubmissionStaleForOffered(submission, offeredSubjects) {
+  if (!submission || typeof submission !== "object") return false;
+  const offered = normalizeOfferedSubjects(offeredSubjects);
+  if (Array.isArray(submission.choices)) {
+    const rawChoices = submission.choices.map((s) => String(s ?? "").trim()).filter(Boolean);
+    if (rawChoices.length !== offered.length) return true;
+    const offeredLower = new Set(offered.map((s) => s.toLowerCase()));
+    const choiceLower = new Set(rawChoices.map((s) => s.toLowerCase()));
+    if (choiceLower.size !== offered.length) return true;
+    for (const c of choiceLower) {
+      if (!offeredLower.has(c)) return true;
+    }
+    return false;
+  }
+  if (Array.isArray(submission.ranks)) {
+    if (Array.isArray(submission.offeredSubjects) && !subjectListsMatchExact(submission.offeredSubjects, offered)) {
+      return true;
+    }
+    return !isValidRanksPermutation(submission.ranks, offered.length);
+  }
+  return false;
+}
+
+function decodeSubmissionOrder(submission, offered, previousOffered = null) {
+  if (!submission || typeof submission !== "object") return null;
+  if (Array.isArray(submission.choices) && submission.choices.length > 0) {
+    return normalizeOrderedSubjects(submission.choices, offered);
+  }
+  if (Array.isArray(submission.ranks)) {
+    const subOffered = Array.isArray(submission.offeredSubjects)
+      ? normalizeOfferedSubjects(submission.offeredSubjects)
+      : [];
+    if (subOffered.length > 0 && isValidRanksPermutation(submission.ranks, subOffered.length)) {
+      const sorted = subOffered
+        .map((subj, idx) => ({ subj, rank: Number(submission.ranks[idx]) }))
+        .sort((a, b) => a.rank - b.rank)
+        .map((p) => p.subj);
+      return normalizeOrderedSubjects(sorted, offered);
+    }
+    const prevOff = normalizeOfferedSubjects(previousOffered);
+    if (
+      prevOff.length > 0 &&
+      prevOff.length !== offered.length &&
+      isValidRanksPermutation(submission.ranks, prevOff.length)
+    ) {
+      const sorted = prevOff
+        .map((subj, idx) => ({ subj, rank: Number(submission.ranks[idx]) }))
+        .sort((a, b) => a.rank - b.rank)
+        .map((p) => p.subj);
+      return normalizeOrderedSubjects(sorted, offered);
+    }
+    if (isValidRanksPermutation(submission.ranks, offered.length)) {
+      return offered
+        .map((subj, idx) => ({ subj, rank: Number(submission.ranks[idx]) }))
+        .sort((a, b) => a.rank - b.rank)
+        .map((p) => p.subj);
+    }
+  }
+  return null;
+}
+
+export function resolveOrderedSubjects({
+  offeredSubjects,
+  submission = null,
+  draftOrder = null,
+  previousOffered = null,
+  preferDraft = false,
+}) {
+  const offered = normalizeOfferedSubjects(offeredSubjects);
+  if (offered.length === 0) return [];
+  if (preferDraft && Array.isArray(draftOrder) && draftOrder.length > 0) {
+    return normalizeOrderedSubjects(draftOrder, offered);
+  }
+  const fromSub = decodeSubmissionOrder(submission, offered, previousOffered);
+  if (fromSub) return fromSub;
+  if (Array.isArray(draftOrder) && draftOrder.length > 0) {
+    return normalizeOrderedSubjects(draftOrder, offered);
+  }
+  return [...offered];
+}
+
+export function getAppealAddOptions(offeredSubjects, heldSubjects = [], hasFreeBlock = false) {
+  const offered = normalizeOfferedSubjects(offeredSubjects);
+  const heldLower = new Set(
+    (Array.isArray(heldSubjects) ? heldSubjects : [])
+      .map((s) => String(s ?? "").trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const subjects = offered.filter((s) => !heldLower.has(s.toLowerCase()));
+  return {
+    subjects,
+    includeExternal3rd: !hasFreeBlock,
+  };
+}
+
+function getSubmissionStamp(sub) {
+  if (!sub) return "";
+  const raw = sub.updatedAt || sub.submittedAt;
+  if (!raw) return "";
+  const d = toDateObj(raw);
+  return d ? d.toISOString() : String(raw);
+}
+
+function getDraftStorageKey(studentId) {
+  const sid = String(studentId ?? "").trim();
+  if (!sid) return null;
+  return `${DRAFT_STORAGE_PREFIX}:${state.mode}:${sid}`;
+}
+
+function readLocalDraft(studentId) {
+  if (typeof window === "undefined" || !window.localStorage) return null;
+  const key = getDraftStorageKey(studentId);
+  if (!key) return null;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj !== "object") return null;
+    return {
+      orderedSubjects: Array.isArray(obj.orderedSubjects) ? obj.orderedSubjects : [],
+      offeredSubjects: Array.isArray(obj.offeredSubjects) ? obj.offeredSubjects : [],
+      dirty: Boolean(obj.dirty),
+      submissionStamp: String(obj.submissionStamp || ""),
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeLocalDraft(studentId, draft) {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  const key = getDraftStorageKey(studentId);
+  if (!key) return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify({ ...draft, savedAt: Date.now() }));
+  } catch (_) {
+    // Ignore storage quota or private browsing errors
+  }
+}
+
+function persistCurrentDraft(dirty) {
+  const sid = state.student && state.student.studentId;
+  if (!sid) return;
+  const offered = normalizeOfferedSubjects(state.config && state.config.offeredSubjects);
+  if (offered.length === 0) return;
+  writeLocalDraft(sid, {
+    orderedSubjects: normalizeOrderedSubjects(state.orderedSubjects, offered),
+    offeredSubjects: offered,
+    dirty: Boolean(dirty),
+    submissionStamp: getSubmissionStamp(state.submission),
+  });
 }
 
 export function getBaseInSchoolBlocks(config = null) {
@@ -675,44 +1156,73 @@ function getCurrentExternal4th() {
   return normalizeExternalChoice(state.submission && state.submission.external4th);
 }
 
-function getOrderedSubjectsForSubmission(submission, offered) {
-  if (submission && Array.isArray(submission.ranks) && submission.ranks.length === offered.length) {
-    return offered
-      .map((subj, idx) => ({ subj, rank: Number(submission.ranks[idx]) }))
-      .sort((a, b) => a.rank - b.rank);
+function getOrderedSubjectsForSubmission(submission, offered, previousOffered = null) {
+  const normOffered = normalizeOfferedSubjects(offered);
+  const decoded = decodeSubmissionOrder(submission, normOffered, previousOffered);
+  if (decoded) {
+    return decoded.map((subj, idx) => ({ subj, rank: idx + 1 }));
   }
-  return state.orderedSubjects.map((subj, idx) => ({ subj, rank: idx + 1 }));
+  return normalizeOrderedSubjects(state.orderedSubjects, normOffered).map((subj, idx) => ({
+    subj,
+    rank: idx + 1,
+  }));
 }
 
-function initOrderedSubjectsFromState() {
-  const offered = Array.isArray(state.config && state.config.offeredSubjects)
-    ? [...state.config.offeredSubjects]
-    : [];
-  const sub = state.submission;
-  if (sub && Array.isArray(sub.ranks) && sub.ranks.length === offered.length) {
-    const pairs = offered.map((subj, idx) => ({ subj, rank: Number(sub.ranks[idx]) || idx + 1 }));
-    const uniqueRanks = new Set(pairs.map((p) => p.rank));
-    const allInBounds = pairs.every((p) => Number.isInteger(p.rank) && p.rank >= 1 && p.rank <= offered.length);
-    if (uniqueRanks.size === offered.length && allInBounds) {
-      pairs.sort((a, b) => a.rank - b.rank);
-      state.orderedSubjects = pairs.map((p) => p.subj);
-      return;
+function initOrderedSubjectsFromState({
+  preserveInProgress = false,
+  prevOffered = null,
+  prevOrdered = null,
+} = {}) {
+  const offered = normalizeOfferedSubjects(state.config && state.config.offeredSubjects);
+  if (preserveInProgress && Array.isArray(prevOrdered) && prevOrdered.length > 0) {
+    state.orderedSubjects = normalizeOrderedSubjects(prevOrdered, offered);
+    if (state.stage1Dirty) {
+      persistCurrentDraft(true);
     }
+    return;
   }
-  state.orderedSubjects = offered;
+
+  const sid = state.student && state.student.studentId;
+  const draft = sid ? readLocalDraft(sid) : null;
+  const sub = state.submission;
+  const subStamp = getSubmissionStamp(sub);
+  const draftMatchesSub = Boolean(draft && draft.dirty && draft.submissionStamp === subStamp);
+  const fallbackPrevOffered =
+    prevOffered && prevOffered.length > 0
+      ? prevOffered
+      : draft && draft.offeredSubjects.length > 0
+        ? draft.offeredSubjects
+        : state.lastOfferedSubjects;
+
+  state.orderedSubjects = resolveOrderedSubjects({
+    offeredSubjects: offered,
+    submission: sub,
+    draftOrder: draft ? draft.orderedSubjects : null,
+    previousOffered: fallbackPrevOffered,
+    preferDraft: draftMatchesSub,
+  });
+
+  if (draftMatchesSub) {
+    state.stage1Dirty = true;
+    persistCurrentDraft(true);
+  } else if (sub && !isSubmissionStaleForOffered(sub, offered)) {
+    // Store clean snapshot so future offeredSubjects updates preserve relative order even after reload
+    persistCurrentDraft(false);
+  }
 }
 
 function buildRanksArrayForOffered() {
-  const offered = (state.config && state.config.offeredSubjects) || [];
+  const offered = normalizeOfferedSubjects(state.config && state.config.offeredSubjects);
+  const normalizedOrder = normalizeOrderedSubjects(state.orderedSubjects, offered);
   const posMap = new Map();
-  state.orderedSubjects.forEach((subj, idx) => {
+  normalizedOrder.forEach((subj, idx) => {
     posMap.set(subj, idx + 1);
   });
   return offered.map((subj) => posMap.get(subj) || 0);
 }
 
 function validateRankOrder() {
-  const offered = (state.config && state.config.offeredSubjects) || [];
+  const offered = normalizeOfferedSubjects(state.config && state.config.offeredSubjects);
   const m = offered.length;
   if (m === 0) return { valid: false, message: "No offered subjects configured." };
   const ranks = buildRanksArrayForOffered();
@@ -729,19 +1239,28 @@ function validateRankOrder() {
 
 let dragSourceIdx = null;
 
-function renderStage1Ranker() {
+function renderStage1Ranker({
+  preserveInProgress = false,
+  prevOffered = null,
+  prevOrdered = null,
+  prevOptions = null,
+} = {}) {
   const cfg = state.config || {};
-  const offered = cfg.offeredSubjects || [];
+  const offered = normalizeOfferedSubjects(cfg.offeredSubjects);
   const m = offered.length;
   const expired = isDeadlinePassed(cfg.stage1Deadline);
 
   $("stage1Panel").classList.toggle("panel--locked", expired);
-  initOrderedSubjectsFromState();
+  initOrderedSubjectsFromState({ preserveInProgress, prevOffered, prevOrdered });
 
   // Populate optional selectors (preserving exact payload values)
   const askMath = cfg.askMathModule !== false;
   $("mathModuleField").hidden = !askMath;
-  $("mathModuleSelect").value = (state.submission && state.submission.mathModule) || "";
+  const nextMath =
+    prevOptions && prevOptions.mathModule !== undefined
+      ? prevOptions.mathModule
+      : (state.submission && state.submission.mathModule) || "";
+  $("mathModuleSelect").value = nextMath;
   $("mathModuleSelect").disabled = expired;
 
   const baseBlocks = getBaseInSchoolBlocks(cfg);
@@ -752,30 +1271,49 @@ function renderStage1Ranker() {
   }
   const ext3Opts = Array.isArray(cfg.external3rdOptions) ? [...cfg.external3rdOptions] : ["Music", "ERS", "PE"];
   const savedExt3 = normalizeExternalChoice(state.submission && state.submission.external3rd);
+  const activeExt3 =
+    prevOptions && prevOptions.external3rd !== undefined
+      ? normalizeExternalChoice(prevOptions.external3rd)
+      : savedExt3;
   if (savedExt3 && !ext3Opts.includes(savedExt3)) ext3Opts.push(savedExt3);
   $("ext3Select").innerHTML =
     `<option value="">None</option>` +
     ext3Opts.map((o) => `<option value="${escapeHtml(o)}">${escapeHtml(o)}</option>`).join("");
-  $("ext3Select").value = savedExt3;
+  $("ext3Select").value = ext3Opts.includes(activeExt3) ? activeExt3 : "";
   $("ext3Select").disabled = expired;
 
   const ext4Opts = Array.isArray(cfg.external4thOptions) ? [...cfg.external4thOptions] : ["VA", "Music", "ERS", "PE"];
   const savedExt4 = normalizeExternalChoice(state.submission && state.submission.external4th);
+  const activeExt4 =
+    prevOptions && prevOptions.external4th !== undefined
+      ? normalizeExternalChoice(prevOptions.external4th)
+      : savedExt4;
   if (savedExt4 && !ext4Opts.includes(savedExt4)) ext4Opts.push(savedExt4);
   $("ext4Select").innerHTML =
     `<option value="">None</option>` +
     ext4Opts.map((o) => `<option value="${escapeHtml(o)}">${escapeHtml(o)}</option>`).join("");
-  $("ext4Select").value = savedExt4;
+  $("ext4Select").value = ext4Opts.includes(activeExt4) ? activeExt4 : "";
   $("ext4Select").disabled = expired;
 
   // Compact saved receipt strip
   if (state.submission) {
+    const stale = isSubmissionStaleForOffered(state.submission, offered);
     const ts = state.submission.updatedAt || state.submission.submittedAt;
     const recInfo = describePrimaryHighlight(savedExt3, cfg, m, savedExt4);
-    const savedOrdered = getOrderedSubjectsForSubmission(state.submission, offered);
+    const draft = state.student ? readLocalDraft(state.student.studentId) : null;
+    const savedOrdered = getOrderedSubjectsForSubmission(
+      state.submission,
+      offered,
+      prevOffered || (draft ? draft.offeredSubjects : state.lastOfferedSubjects)
+    );
     const savedTopList = savedOrdered.slice(0, recInfo.primaryCount).map((x) => x.subj).join(", ");
     const timeStr = formatTimeShort(ts);
     const extPart = savedExt3 ? ` + ${savedExt3}` : "";
+    const pillEl = $("s1ReceiptPill");
+    if (pillEl) {
+      pillEl.textContent = stale ? "Update needed" : "Saved";
+      pillEl.className = stale ? "pill pill--warn" : "pill pill--success";
+    }
     const metaEl = $("s1ReceiptMeta");
     metaEl.textContent = [timeStr, savedTopList ? `${savedTopList}${extPart}` : ""].filter(Boolean).join(" — ");
     metaEl.title = `Saved ${formatDateTime(ts)} (ID: ${state.student.studentId})`;
@@ -793,8 +1331,11 @@ function renderStage1Ranker() {
 
 function renderRankRows() {
   const listEl = $("rankList");
-  const m = state.orderedSubjects.length;
   const cfg = state.config || {};
+  const offered = normalizeOfferedSubjects(cfg.offeredSubjects);
+  // Strictly strip any unoffered subject (e.g. 0-class VA) before rendering
+  state.orderedSubjects = normalizeOrderedSubjects(state.orderedSubjects, offered);
+  const m = state.orderedSubjects.length;
   const expired = isDeadlinePassed(cfg.stage1Deadline);
   const currentExt3 = getCurrentExternal3rd();
   const currentExt4 = getCurrentExternal4th();
@@ -884,6 +1425,8 @@ function renderRankRows() {
       copy[idx] = copy[targetIdx];
       copy[targetIdx] = temp;
       state.orderedSubjects = copy;
+      state.stage1Dirty = true;
+      persistCurrentDraft(true);
       renderRankRows();
     });
   });
@@ -895,6 +1438,8 @@ function renderRankRows() {
       const copy = [...state.orderedSubjects];
       [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
       state.orderedSubjects = copy;
+      state.stage1Dirty = true;
+      persistCurrentDraft(true);
       renderRankRows();
     });
   });
@@ -906,6 +1451,8 @@ function renderRankRows() {
       const copy = [...state.orderedSubjects];
       [copy[idx], copy[idx + 1]] = [copy[idx + 1], copy[idx]];
       state.orderedSubjects = copy;
+      state.stage1Dirty = true;
+      persistCurrentDraft(true);
       renderRankRows();
     });
   });
@@ -946,6 +1493,8 @@ function renderRankRows() {
         copy.splice(targetIdx, 0, moved);
         dragSourceIdx = null;
         state.orderedSubjects = copy;
+        state.stage1Dirty = true;
+        persistCurrentDraft(true);
         renderRankRows();
       });
       row.addEventListener("dragend", () => {
@@ -967,6 +1516,8 @@ function renderRankRows() {
   const helperEl = $("s1SubmitHelper");
   if (expired) {
     helperEl.textContent = "Deadline passed — read-only.";
+  } else if (state.submission && isSubmissionStaleForOffered(state.submission, offered)) {
+    helperEl.textContent = "Subjects updated — save to confirm";
   } else if (state.submission) {
     const ts = state.submission.updatedAt || state.submission.submittedAt;
     helperEl.textContent = ts ? `Saved ${formatTimeShort(ts)}` : "Saved";
@@ -1050,6 +1601,9 @@ async function handleSubmitStage1() {
       state.submissionRawSubmittedAt = state.submission.submittedAt;
     }
 
+    state.stage1Dirty = false;
+    state.stage1OptionsDirty = false;
+    persistCurrentDraft(false);
     renderStage1Ranker();
     $("s1ReceiptBanner").scrollIntoView({ behavior: "smooth", block: "nearest" });
   } catch (err) {
@@ -1210,8 +1764,8 @@ function renderAppealPanel() {
   const expired = isDeadlinePassed(cfg.stage2Deadline);
   const held = getRound1InSchoolSubjects();
   const hasFree = studentHasFreeBlock();
-  const offered = Array.isArray(cfg.offeredSubjects) ? cfg.offeredSubjects : [];
-  const otherOffered = offered.filter((s) => !held.includes(s));
+  const addOptionsMeta = getAppealAddOptions(cfg.offeredSubjects, held, hasFree);
+  const otherOffered = addOptionsMeta.subjects;
   const noResult = !state.result || (held.length === 0 && !hasFree);
 
   $("withdrawConfirmBox").hidden = true;
@@ -1259,11 +1813,17 @@ function renderAppealPanel() {
   const ap = state.appeal;
   const badge = $("appealStatusBadge");
   if (ap) {
-    $("appealDropSelect").value = ap.dropSubject || "";
-    $("appealAddSelect").value = ap.addSubject || "";
-    $("appealBackupSelect").value = ap.backupAdd || "";
-    $("appealDrop2Select").value = ap.dropSubject2 || "";
-    $("appealAdd2Select").value = ap.addSubject2 || "";
+    const setIfValidOption = (id, val) => {
+      const el = $(id);
+      if (!el) return;
+      const target = val || "";
+      el.value = target && Array.from(el.options).some((o) => o.value === target) ? target : "";
+    };
+    setIfValidOption("appealDropSelect", ap.dropSubject);
+    setIfValidOption("appealAddSelect", ap.addSubject);
+    setIfValidOption("appealBackupSelect", ap.backupAdd);
+    setIfValidOption("appealDrop2Select", ap.dropSubject2);
+    setIfValidOption("appealAdd2Select", ap.addSubject2);
     $("appealNoteInput").value = ap.note || "";
     $("appealPair2Disclosure").open = Boolean(ap.dropSubject2 && ap.addSubject2);
 
@@ -1354,6 +1914,21 @@ async function handleSubmitAppeal(event) {
     }
     if (dropSubject2 === dropSubject || addSubject2 === addSubject) {
       showAlert("Duplicate pair", "Your 2nd Drop/Add pair cannot reuse the same Drop or Add subject as your 1st pair.");
+      return;
+    }
+  }
+  const offeredSet = new Set(normalizeOfferedSubjects(state.config && state.config.offeredSubjects));
+  if (offeredSet.size > 0) {
+    if (addSubject !== ADD_EXTERNAL_3RD && !offeredSet.has(addSubject)) {
+      showAlert("Subject unavailable", `${addSubject} is not currently offered.`);
+      return;
+    }
+    if (backupAdd && !offeredSet.has(backupAdd)) {
+      showAlert("Subject unavailable", `${backupAdd} is not currently offered.`);
+      return;
+    }
+    if (addSubject2 && addSubject2 !== ADD_EXTERNAL_3RD && !offeredSet.has(addSubject2)) {
+      showAlert("Subject unavailable", `${addSubject2} is not currently offered.`);
       return;
     }
   }
@@ -1478,8 +2053,12 @@ async function handleWithdrawAppeal() {
 function renderReadonlyStage1Receipt(stage) {
   const disc = $("readonlyS1Disclosure");
   const sub = state.submission;
-  const offered = (state.config && state.config.offeredSubjects) || [];
-  if (stage === "stage1_open" || !sub || !Array.isArray(sub.ranks) || sub.ranks.length !== offered.length) {
+  const offered = normalizeOfferedSubjects(state.config && state.config.offeredSubjects);
+  const draft = state.student ? readLocalDraft(state.student.studentId) : null;
+  const decoded = sub
+    ? decodeSubmissionOrder(sub, offered, draft ? draft.offeredSubjects : state.lastOfferedSubjects)
+    : null;
+  if (stage === "stage1_open" || !sub || !decoded || decoded.length === 0) {
     disc.hidden = true;
     return;
   }
@@ -1489,7 +2068,7 @@ function renderReadonlyStage1Receipt(stage) {
 
   const ext3 = normalizeExternalChoice(sub.external3rd);
   const ext4 = normalizeExternalChoice(sub.external4th);
-  const info = describePrimaryHighlight(ext3, state.config, offered.length, ext4);
+  const info = describePrimaryHighlight(ext3, state.config, decoded.length, ext4);
 
   const tags = [`<span class="pill pill--accent">${escapeHtml(info.pillLabel)}</span>`];
   if (sub.mathModule) tags.push(`<span class="pill">Math: ${escapeHtml(sub.mathModule)}</span>`);
@@ -1497,7 +2076,7 @@ function renderReadonlyStage1Receipt(stage) {
   if (ext4) tags.push(`<span class="pill">External 4th: ${escapeHtml(ext4)}</span>`);
   $("readonlyS1Meta").innerHTML = tags.join("");
 
-  const ordered = getOrderedSubjectsForSubmission(sub, offered);
+  const ordered = decoded.map((subj, idx) => ({ subj, rank: idx + 1 }));
   $("readonlyS1List").innerHTML = ordered
     .map((x) => {
       const rowState = classifyRankRow(x.rank, info.primaryCount);
@@ -1508,17 +2087,24 @@ function renderReadonlyStage1Receipt(stage) {
   disc.hidden = false;
 }
 
-export function buildChoicePrintSlipMarkup({ student, config, submission, orderedSubjects = null }) {
+export function buildChoicePrintSlipMarkup({
+  student,
+  config,
+  submission,
+  orderedSubjects = null,
+  previousOffered = null,
+}) {
   const stu = student || {};
   const cfg = config || {};
   const sub = submission || null;
-  const offered = Array.isArray(cfg.offeredSubjects) ? cfg.offeredSubjects : [];
-  const ordered =
-    sub && Array.isArray(sub.ranks) && sub.ranks.length === offered.length
-      ? offered
-          .map((subj, idx) => ({ subj, rank: Number(sub.ranks[idx]) }))
-          .sort((a, b) => a.rank - b.rank)
-      : (orderedSubjects || offered).map((subj, idx) => ({ subj, rank: idx + 1 }));
+  const offered = normalizeOfferedSubjects(cfg.offeredSubjects);
+  const resolvedNames = resolveOrderedSubjects({
+    offeredSubjects: offered,
+    submission: sub,
+    draftOrder: orderedSubjects,
+    previousOffered,
+  });
+  const ordered = resolvedNames.map((subj, idx) => ({ subj, rank: idx + 1 }));
 
   const ext3 = normalizeExternalChoice(sub ? sub.external3rd : "");
   const ext4 = normalizeExternalChoice(sub ? sub.external4th : "");
@@ -1606,11 +2192,13 @@ function buildChoicePrintSlipHtml() {
         external4th: getCurrentExternal4th(),
         mathModule: $("mathModuleSelect") ? $("mathModuleSelect").value : "",
       };
+  const draft = state.student ? readLocalDraft(state.student.studentId) : null;
   return buildChoicePrintSlipMarkup({
     student: state.student,
     config: state.config,
     submission: effectiveSubmission,
     orderedSubjects: state.orderedSubjects,
+    previousOffered: draft ? draft.offeredSubjects : state.lastOfferedSubjects,
   });
 }
 
@@ -1724,6 +2312,9 @@ async function handleSignOut() {
   state.submission = null;
   state.result = null;
   state.appeal = null;
+  state.orderedSubjects = [];
+  state.stage1Dirty = false;
+  state.stage1OptionsDirty = false;
   $("identityBar").hidden = true;
 
   if (state.mode === "local") {
@@ -1777,7 +2368,12 @@ function wireEvents() {
     loadFirebaseStudent(state.authUser, sid);
   });
 
+  $("mathModuleSelect").addEventListener("change", () => {
+    state.stage1OptionsDirty = true;
+  });
+
   $("ext3Select").addEventListener("change", () => {
+    state.stage1OptionsDirty = true;
     const v = normalizeExternalChoice($("ext3Select").value);
     if (v && normalizeExternalChoice($("ext4Select").value).toLowerCase() === v.toLowerCase()) {
       $("ext4Select").value = "";
@@ -1785,6 +2381,7 @@ function wireEvents() {
     renderRankRows();
   });
   $("ext4Select").addEventListener("change", () => {
+    state.stage1OptionsDirty = true;
     const v = normalizeExternalChoice($("ext4Select").value);
     if (v && normalizeExternalChoice($("ext3Select").value).toLowerCase() === v.toLowerCase()) {
       $("ext3Select").value = "";
@@ -1793,7 +2390,9 @@ function wireEvents() {
   });
 
   $("btnResetDefaultOrder").addEventListener("click", () => {
-    state.orderedSubjects = [...((state.config && state.config.offeredSubjects) || [])];
+    state.orderedSubjects = normalizeOfferedSubjects(state.config && state.config.offeredSubjects);
+    state.stage1Dirty = false;
+    persistCurrentDraft(false);
     renderRankRows();
   });
   $("btnSubmitStage1").addEventListener("click", handleSubmitStage1);
@@ -1815,6 +2414,7 @@ function wireEvents() {
 
 async function boot() {
   wireEvents();
+  setupLiveRefresh();
 
   if (detectLocalSimulatorMode()) {
     try {

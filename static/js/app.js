@@ -4,6 +4,7 @@
 
 const DROP_NONE = "__NONE__";
 const ADD_EXTERNAL_3RD = "__EXTERNAL_3RD__";
+const PORTAL_BROADCAST_CHANNEL = "subject-allocator-portal";
 
 const state = {
   activeStage: "initial", // "initial" | "appeals"
@@ -13,6 +14,7 @@ const state = {
   excludedMap: {},        // id_str -> { id_str, class, num, name, chi_name, reason, excluded: bool }
   f4Repeaters: [],        // Array of F4 repeater / Tier-1 priority entrant student objects
   editingF4Idx: null,
+  f4DraftOrder: [],       // Full relative subject order preserving off subjects across 0 <-> >0 toggles
   blockNames: ["X1", "X2", "X3"],
   allocationMode: "cohort_satisfaction", // "cohort_satisfaction" | "strict_merit"
   scoringTarget: "both",                 // "both" | "linear" | "flat_top3_linear"
@@ -44,8 +46,117 @@ const state = {
     teacherUser: null,   // Firebase User object when signed in
     status: null,        // Latest fetch_submission_status payload
     loadedOnce: false,
+    lastSyncedLocalOfferedKey: null,
+    localSyncTimer: null,
+    localSyncSeq: 0,
+    remoteOfferedSubjects: null,
   },
 };
+
+export function deriveOfferedSubjects(subjectsConfig, fallbackSubjects = []) {
+  const dedupe = (list) => {
+    const out = [];
+    const seen = new Set();
+    for (const raw of list || []) {
+      const name = String(raw ?? "").trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(name);
+    }
+    return out;
+  };
+  if (Array.isArray(subjectsConfig) && subjectsConfig.length > 0) {
+    const active = subjectsConfig
+      .filter((sc) => sc && Number(sc.max_classes) > 0)
+      .map((sc) => sc.subject);
+    return dedupe(active);
+  }
+  return dedupe(fallbackSubjects);
+}
+
+export function subjectListsEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (String(a[i] ?? "").trim() !== String(b[i] ?? "").trim()) return false;
+  }
+  return true;
+}
+
+export function hasRemoteOfferedSubjectDrift({ isRemoteConnected, stage1Offered, remoteOffered }) {
+  if (!isRemoteConnected || !Array.isArray(stage1Offered) || !Array.isArray(remoteOffered)) {
+    return false;
+  }
+  return !subjectListsEqual(stage1Offered, remoteOffered);
+}
+
+export function buildFullF4Order(allSubjects, prevFullOrder = [], activeRankEntries = []) {
+  const all = Array.isArray(allSubjects) ? allSubjects.map((s) => String(s ?? "").trim()).filter(Boolean) : [];
+  if (all.length === 0) return [];
+  const allSet = new Set(all);
+  const baseOrder = [];
+  const seen = new Set();
+  for (const s of prevFullOrder || []) {
+    if (allSet.has(s) && !seen.has(s)) {
+      seen.add(s);
+      baseOrder.push(s);
+    }
+  }
+  for (const s of all) {
+    if (!seen.has(s)) {
+      seen.add(s);
+      baseOrder.push(s);
+    }
+  }
+  if (!Array.isArray(activeRankEntries) || activeRankEntries.length === 0) {
+    return baseOrder;
+  }
+  const activeSet = new Set(activeRankEntries.map((e) => e.subject).filter((s) => allSet.has(s)));
+  if (activeSet.size === 0) return baseOrder;
+  const basePos = new Map(baseOrder.map((s, i) => [s, i]));
+  const sortedActive = [...activeRankEntries]
+    .filter((e) => activeSet.has(e.subject))
+    .sort((a, b) => {
+      const ra = Number.isFinite(a.rank) ? a.rank : Number.MAX_SAFE_INTEGER;
+      const rb = Number.isFinite(b.rank) ? b.rank : Number.MAX_SAFE_INTEGER;
+      if (ra !== rb) return ra - rb;
+      return (basePos.get(a.subject) ?? 0) - (basePos.get(b.subject) ?? 0);
+    })
+    .map((e) => e.subject);
+
+  let cursor = 0;
+  return baseOrder.map((subj) => (activeSet.has(subj) ? sortedActive[cursor++] : subj));
+}
+
+export function computeVisibleF4Ranks(allSubjects, offeredSubjects, fullOrder = []) {
+  const normalizedFull = buildFullF4Order(allSubjects, fullOrder, []);
+  const offeredSet = new Set(offeredSubjects || []);
+  const visibleOrdered = normalizedFull.filter((s) => offeredSet.has(s));
+  const rankBySubject = new Map();
+  visibleOrdered.forEach((subj, idx) => {
+    rankBySubject.set(subj, idx + 1);
+  });
+  return rankBySubject;
+}
+
+function getStage1OfferedSubjects() {
+  if (!state.cohort || !Array.isArray(state.subjectsConfig) || state.subjectsConfig.length === 0) {
+    return null;
+  }
+  return deriveOfferedSubjects(state.subjectsConfig, []);
+}
+
+function broadcastPortalChange(reason = "update", extra = {}) {
+  if (typeof BroadcastChannel === "undefined") return;
+  try {
+    const ch = new BroadcastChannel(PORTAL_BROADCAST_CHANNEL);
+    ch.postMessage({ type: "portal-updated", reason, timestamp: Date.now(), ...extra });
+    ch.close();
+  } catch (_) {
+    // Ignore BroadcastChannel errors in restricted contexts
+  }
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -155,7 +266,12 @@ function updateHeaderStatus() {
   } else {
     if (state.cohort) {
       const part = getActiveParticipants();
-      badge.textContent = `${part.activeAll.length} students, ${state.cohort.subjects.length} subjects`;
+      const offered = getStage1OfferedSubjects();
+      const subjLabel =
+        offered && offered.length < state.cohort.subjects.length
+          ? `${offered.length} offered`
+          : `${state.cohort.subjects.length} subjects`;
+      badge.textContent = `${part.activeAll.length} students, ${subjLabel}`;
     } else {
       badge.textContent = "No cohort";
     }
@@ -273,6 +389,8 @@ function applyCohort(cohortData) {
   state.excludedMap = {};
   state.f4Repeaters = [];
   state.editingF4Idx = null;
+  state.f4DraftOrder = [...(cohortData.subjects || [])];
+  state.portal.lastSyncedLocalOfferedKey = null;
 
   // Populate pre-marked excluded F3 repeaters and F4 priority repeaters from choices file
   (cohortData.excluded_candidates || []).forEach((cand) => {
@@ -373,10 +491,8 @@ function applyCohort(cohortData) {
   renderSubjectsConfigTable();
   updateScoringTargetLabels();
   updateCapacitySummary();
-  if ($("portalSubjectsInput")) {
-    $("portalSubjectsInput").value = (cohortData.subjects || []).join(", ");
-    refreshPortalBridgeUI();
-  }
+  refreshPortalBridgeUI();
+  scheduleLocalOfferedSubjectsSync({ immediate: true, force: true });
 }
 
 function buildSuggestedSubjectsConfig(cohortData, nBlocks, defaultCap) {
@@ -629,10 +745,33 @@ function getF4PrimaryCount() {
         .map((x) => x.trim())
         .filter((x) => x && !/^none$/i.test(x))
     : [];
+  const offered = getStage1OfferedSubjects();
+  const rawPrimary = Math.max(1, k - ext3Items.length);
+  const primaryCount = offered && offered.length > 0 ? Math.min(rawPrimary, offered.length) : rawPrimary;
   return {
-    primaryCount: Math.max(1, k - ext3Items.length),
+    primaryCount,
     ext3Items,
   };
+}
+
+function snapshotF4DraftOrderFromGrid() {
+  if (!state.cohort) return;
+  const grid = $("f4RanksGrid");
+  if (!grid) return;
+  const subjs = state.cohort.subjects || [];
+  const entries = [];
+  grid.querySelectorAll("input[data-f4-subj-idx]").forEach((inp) => {
+    const idx = Number(inp.dataset.f4SubjIdx);
+    const subj = subjs[idx];
+    if (!subj) return;
+    const rv = parseInt(inp.value, 10);
+    if (Number.isInteger(rv) && rv >= 1) {
+      entries.push({ subject: subj, rank: rv });
+    }
+  });
+  if (entries.length > 0) {
+    state.f4DraftOrder = buildFullF4Order(subjs, state.f4DraftOrder, entries);
+  }
 }
 
 function updateF4RankHighlights() {
@@ -658,30 +797,48 @@ function renderF4RanksGrid(presetRanks = null) {
   if (!state.cohort) return;
   const grid = $("f4RanksGrid");
   const subjs = state.cohort.subjects || [];
-  const existingVals = {};
-  if (!presetRanks) {
-    grid.querySelectorAll("input[data-f4-subj-idx]").forEach((inp) => {
-      existingVals[Number(inp.dataset.f4SubjIdx)] = inp.value;
-    });
+  const offered = getStage1OfferedSubjects() || subjs;
+  const offeredSet = new Set(offered);
+
+  if (Array.isArray(presetRanks) && presetRanks.length === subjs.length) {
+    const entries = subjs.map((s, idx) => ({
+      subject: s,
+      rank: Number.isFinite(Number(presetRanks[idx])) ? Number(presetRanks[idx]) : idx + 1,
+    }));
+    state.f4DraftOrder = buildFullF4Order(subjs, subjs, entries);
+  } else {
+    snapshotF4DraftOrderFromGrid();
+    state.f4DraftOrder = buildFullF4Order(subjs, state.f4DraftOrder, []);
   }
+
+  if (offered.length === 0) {
+    grid.innerHTML = `<span class="merit-note">No offered subjects.</span>`;
+    updateF4RankHighlights();
+    return;
+  }
+
+  const visibleRanks = computeVisibleF4Ranks(subjs, offered, state.f4DraftOrder);
   grid.innerHTML = subjs
     .map((s, idx) => {
-      const val = presetRanks
-        ? presetRanks[idx]
-        : existingVals[idx] !== undefined
-          ? existingVals[idx]
-          : idx + 1;
+      if (!offeredSet.has(s)) return "";
+      const val = visibleRanks.get(s) ?? 1;
       return `
         <label class="f4-rank-cell">
           <span>${escapeHtml(s)}</span>
-          <input type="number" class="input input--num" min="1" max="${subjs.length}" value="${val}"
-            aria-label="F4 repeater rank for ${escapeHtml(s)}" data-f4-subj-idx="${idx}">
+          <input type="number" class="input input--num" min="1" max="${offered.length}" value="${val}"
+            aria-label="F4 repeater rank for ${escapeHtml(s)}" data-f4-subj-idx="${idx}" data-f4-subj-name="${escapeHtml(s)}">
         </label>
       `;
     })
     .join("");
   grid.querySelectorAll("input[data-f4-subj-idx]").forEach((inp) => {
-    inp.addEventListener("input", updateF4RankHighlights);
+    inp.addEventListener("input", () => {
+      updateF4RankHighlights();
+    });
+    inp.addEventListener("change", () => {
+      snapshotF4DraftOrderFromGrid();
+      updateF4RankHighlights();
+    });
   });
   updateF4RankHighlights();
 }
@@ -741,6 +898,12 @@ function handleSaveF4Repeater() {
   helper.textContent = "";
 
   const subjs = state.cohort.subjects || [];
+  const offered = getStage1OfferedSubjects() || subjs;
+  if (offered.length === 0) {
+    helper.classList.add("field__helper--error");
+    helper.textContent = "Enable at least one offered subject before adding an F4 repeater.";
+    return;
+  }
   const clsVal = $("f4ClassInput").value.trim() || "4H";
   const numVal = Math.max(1, parseInt($("f4NumInput").value, 10) || 1);
   const idStr = $("f4IdInput").value.trim() || `${clsVal}-${String(numVal).padStart(2, "0")}`;
@@ -751,19 +914,34 @@ function handleSaveF4Repeater() {
   const ext3 = ext3Raw ? ext3Raw.split(/[,;]+/).map((x) => x.trim()).filter(Boolean) : [];
   const ext4 = ext4Raw ? ext4Raw.split(/[,;]+/).map((x) => x.trim()).filter(Boolean) : [];
 
-  const ranks = [];
+  const activeEntries = [];
+  const rawByIdx = new Map();
   let badRank = false;
   $("f4RanksGrid")
     .querySelectorAll("input[data-f4-subj-idx]")
     .forEach((inp) => {
+      const idx = Number(inp.dataset.f4SubjIdx);
       const rv = parseInt(inp.value, 10);
-      if (Number.isNaN(rv) || rv < 1 || rv > subjs.length) badRank = true;
-      ranks[Number(inp.dataset.f4SubjIdx)] = Math.min(Math.max(rv || subjs.length, 1), subjs.length);
+      if (Number.isNaN(rv) || rv < 1 || rv > offered.length) badRank = true;
+      const clamped = Math.min(Math.max(rv || offered.length, 1), offered.length);
+      rawByIdx.set(idx, clamped);
+      activeEntries.push({ subject: subjs[idx], rank: clamped });
     });
-  if (badRank || ranks.length !== subjs.length) {
+  if (badRank || activeEntries.length !== offered.length) {
     helper.classList.add("field__helper--error");
-    helper.textContent = `Enter ranks 1 to ${subjs.length} for every subject.`;
+    helper.textContent = `Enter ranks 1 to ${offered.length} for every offered subject.`;
     return;
+  }
+
+  let ranks;
+  const distinctActive = new Set(activeEntries.map((e) => e.rank)).size === offered.length;
+  if (distinctActive) {
+    const fullOrder = buildFullF4Order(subjs, state.f4DraftOrder, activeEntries);
+    const posMap = new Map(fullOrder.map((s, i) => [s, i + 1]));
+    ranks = subjs.map((s) => posMap.get(s) || subjs.length);
+  } else {
+    let tailRank = offered.length + 1;
+    ranks = subjs.map((_, idx) => (rawByIdx.has(idx) ? rawByIdx.get(idx) : tailRank++));
   }
 
   const entry = {
@@ -816,13 +994,16 @@ function renderF4Table() {
   }
   wrap.hidden = false;
   const subjs = state.cohort.subjects || [];
+  const offered = getStage1OfferedSubjects() || subjs;
+  const offeredSet = new Set(offered);
   tbody.innerHTML = state.f4Repeaters
     .map((rep, idx) => {
       const top3 = subjs
         .map((s, si) => ({ s, r: rep.ranks[si] }))
+        .filter((x) => offeredSet.has(x.s))
         .sort((a, b) => a.r - b.r)
         .slice(0, 3)
-        .map((x) => `${x.r}.${x.s}`)
+        .map((x, rankIdx) => `${rankIdx + 1}.${x.s}`)
         .join(", ");
       const extParts = [
         ...(rep.external_3rd || []).map((x) => `${x} (3rd)`),
@@ -1089,41 +1270,61 @@ function renderSubjectsConfigTable() {
     })
     .join("");
 
-  tbody.querySelectorAll("input[data-field], select[data-field]").forEach((el) => {
-    el.addEventListener("change", () => {
-      const idx = Number(el.dataset.subjIdx);
-      const field = el.dataset.field;
-      const sc = state.subjectsConfig[idx];
-      if (field === "block_rule") {
-        sc.block_rule = el.value;
-      } else {
-        const val = Math.max(field === "max_class_size" ? 1 : 0, parseInt(el.value, 10) || 0);
-        sc[field] = val;
-        if (field === "min_classes" && sc.max_classes < val) {
-          sc.max_classes = val;
-          const maxInp = tbody.querySelector(`input[data-field="max_classes"][data-subj-idx="${idx}"]`);
-          if (maxInp) maxInp.value = String(val);
-        }
-        if (field === "max_classes" && sc.min_classes > val) {
-          sc.min_classes = val;
-          const minInp = tbody.querySelector(`input[data-field="min_classes"][data-subj-idx="${idx}"]`);
-          if (minInp) minInp.value = String(val);
-        }
-        const row = tbody.querySelector(`tr[data-subj-row="${idx}"]`);
-        const badgeSlot = tbody.querySelector(`span[data-subj-badge="${idx}"]`);
-        const nowOff = sc.max_classes === 0;
-        const nowOpt = sc.min_classes === 0 && sc.max_classes > 0;
-        if (row) row.classList.toggle("is-subject-off", nowOff);
-        if (badgeSlot) {
-          badgeSlot.innerHTML = nowOff
-            ? `<span class="tag tag--off" title="Excluded; student ranks shift up automatically">Off</span>`
-            : nowOpt
-              ? `<span class="tag tag--muted" title="May run 0 to ${sc.max_classes} classes">Optional</span>`
-              : "";
-        }
-      }
+  const applyFieldUpdate = (el, { isLiveInput = false } = {}) => {
+    const idx = Number(el.dataset.subjIdx);
+    const field = el.dataset.field;
+    const sc = state.subjectsConfig[idx];
+    if (!sc) return;
+    if (field === "block_rule") {
+      sc.block_rule = el.value;
       updateCapacitySummary();
-    });
+      return;
+    }
+    const rawStr = String(el.value ?? "").trim();
+    if (isLiveInput && !/^\d+$/.test(rawStr)) {
+      return;
+    }
+    const wasOff = sc.max_classes === 0;
+    const val = Math.max(field === "max_class_size" ? 1 : 0, parseInt(rawStr, 10) || 0);
+    sc[field] = val;
+    if (!isLiveInput && String(val) !== rawStr) {
+      el.value = String(val);
+    }
+    if (field === "min_classes" && sc.max_classes < val) {
+      sc.max_classes = val;
+      const maxInp = tbody.querySelector(`input[data-field="max_classes"][data-subj-idx="${idx}"]`);
+      if (maxInp) maxInp.value = String(val);
+    }
+    if (field === "max_classes" && sc.min_classes > val) {
+      sc.min_classes = val;
+      const minInp = tbody.querySelector(`input[data-field="min_classes"][data-subj-idx="${idx}"]`);
+      if (minInp) minInp.value = String(val);
+    }
+    const row = tbody.querySelector(`tr[data-subj-row="${idx}"]`);
+    const badgeSlot = tbody.querySelector(`span[data-subj-badge="${idx}"]`);
+    const nowOff = sc.max_classes === 0;
+    const nowOpt = sc.min_classes === 0 && sc.max_classes > 0;
+    if (row) row.classList.toggle("is-subject-off", nowOff);
+    if (badgeSlot) {
+      badgeSlot.innerHTML = nowOff
+        ? `<span class="tag tag--off" title="Excluded; student ranks shift up automatically">Off</span>`
+        : nowOpt
+          ? `<span class="tag tag--muted" title="May run 0 to ${sc.max_classes} classes">Optional</span>`
+          : "";
+    }
+    updateCapacitySummary();
+    if (wasOff !== nowOff) {
+      renderF4RanksGrid();
+      renderF4Table();
+      scheduleLocalOfferedSubjectsSync({ immediate: false });
+    }
+  };
+
+  tbody.querySelectorAll("input[data-field], select[data-field]").forEach((el) => {
+    el.addEventListener("change", () => applyFieldUpdate(el, { isLiveInput: false }));
+    if (el.tagName === "INPUT" && (el.dataset.field === "min_classes" || el.dataset.field === "max_classes")) {
+      el.addEventListener("input", () => applyFieldUpdate(el, { isLiveInput: true }));
+    }
   });
 
   tbody.querySelectorAll('input[type="checkbox"][data-blk-idx]').forEach((cb) => {
@@ -3022,7 +3223,107 @@ function setPortalTarget(target) {
   if (disc && isFb && !pid) {
     disc.open = true;
   }
+  updatePortalSubjectDriftBadge();
   updateHeaderStatus();
+}
+
+function syncPortalSubjectsField() {
+  const input = $("portalSubjectsInput");
+  if (!input) return;
+  const stage1Offered = getStage1OfferedSubjects();
+  if (stage1Offered !== null) {
+    input.value = stage1Offered.join(", ");
+    input.readOnly = true;
+    input.title = "Synced from Stage 1 subjects with max classes > 0";
+  } else {
+    input.readOnly = false;
+    input.title = "";
+  }
+}
+
+function updatePortalSubjectDriftBadge() {
+  const badge = $("portalSubjectDriftBadge");
+  if (!badge) return;
+  const stage1Offered = getStage1OfferedSubjects();
+  const isRemoteConnected = Boolean(
+    state.portal.target === "firebase" || state.portal.teacherUser
+  );
+  const remoteOffered = state.portal.remoteOfferedSubjects;
+  const hasDrift = hasRemoteOfferedSubjectDrift({
+    isRemoteConnected,
+    stage1Offered,
+    remoteOffered,
+  });
+  badge.hidden = !hasDrift;
+  if (hasDrift) {
+    const s1Set = new Set(stage1Offered);
+    const remSet = new Set(remoteOffered);
+    const removed = remoteOffered.filter((s) => !s1Set.has(s));
+    const added = stage1Offered.filter((s) => !remSet.has(s));
+    const parts = [];
+    if (removed.length) parts.push(`Off: ${removed.join(", ")}`);
+    if (added.length) parts.push(`Added: ${added.join(", ")}`);
+    badge.title = parts.length
+      ? `${parts.join(" · ")} — click Update stage to publish`
+      : "Offered subject order differs from live Firebase — click Update stage to publish";
+  } else {
+    badge.title = "";
+  }
+}
+
+async function flushLocalOfferedSubjectsSync(offered, seq, force = false) {
+  const key = JSON.stringify(offered);
+  if (!force && key === state.portal.lastSyncedLocalOfferedKey) {
+    return;
+  }
+  try {
+    const yearEl = $("portalYearInput");
+    const schoolYear = (yearEl && yearEl.value.trim()) || "2026-2027";
+    // Strictly local endpoint — never auto-pushes to remote Cloud Firestore
+    const res = await apiJson("/api/portal/local-offered-subjects", {
+      method: "POST",
+      body: JSON.stringify({ offeredSubjects: offered, schoolYear }),
+    });
+    if (seq !== state.portal.localSyncSeq) return;
+    const syncedList = Array.isArray(res.offeredSubjects) ? res.offeredSubjects : offered;
+    state.portal.lastSyncedLocalOfferedKey = JSON.stringify(syncedList);
+    if (
+      state.portal.target === "simulator" &&
+      state.portal.status &&
+      state.portal.status.config
+    ) {
+      state.portal.status.config.offeredSubjects = [...syncedList];
+    }
+    broadcastPortalChange("offered_subjects", { offeredSubjects: syncedList });
+  } catch (_) {
+    // Silent fallback; explicit Update stage / Refresh surfaces server errors
+  }
+}
+
+function scheduleLocalOfferedSubjectsSync({ immediate = false, force = false } = {}) {
+  const offered = getStage1OfferedSubjects();
+  syncPortalSubjectsField();
+  updatePortalSubjectDriftBadge();
+  updateHeaderStatus();
+  if (offered === null) return;
+
+  if (state.portal.localSyncTimer) {
+    window.clearTimeout(state.portal.localSyncTimer);
+    state.portal.localSyncTimer = null;
+  }
+  const key = JSON.stringify(offered);
+  if (!force && key === state.portal.lastSyncedLocalOfferedKey) {
+    return;
+  }
+  const seq = ++state.portal.localSyncSeq;
+  if (immediate) {
+    flushLocalOfferedSubjectsSync(offered, seq, force);
+    return;
+  }
+  state.portal.localSyncTimer = window.setTimeout(() => {
+    state.portal.localSyncTimer = null;
+    flushLocalOfferedSubjectsSync(offered, seq, force);
+  }, 120);
 }
 
 function splitCsvList(str) {
@@ -3048,13 +3349,16 @@ function datetimeLocalToIso(val) {
 }
 
 function collectPortalSettingsFromForm() {
-  const subjFromForm = splitCsvList($("portalSubjectsInput").value);
-  const offered =
-    subjFromForm.length > 0
-      ? subjFromForm
-      : state.cohort && Array.isArray(state.cohort.subjects)
-        ? [...state.cohort.subjects]
-        : [];
+  const stage1Offered = getStage1OfferedSubjects();
+  let offered;
+  if (stage1Offered !== null) {
+    offered = [...stage1Offered];
+    if ($("portalSubjectsInput")) {
+      $("portalSubjectsInput").value = offered.join(", ");
+    }
+  } else {
+    offered = splitCsvList($("portalSubjectsInput").value);
+  }
   return {
     schoolYear: $("portalYearInput").value.trim() || "2026-2027",
     offeredSubjects: offered,
@@ -3085,8 +3389,12 @@ function applyPortalConfigToForm(cfg) {
   const ps = cfg.portalSettings || {};
   if (ps.schoolYear) $("portalYearInput").value = ps.schoolYear;
   if (ps.stage) $("portalStageSelect").value = ps.stage;
-  if (Array.isArray(ps.offeredSubjects) && ps.offeredSubjects.length > 0) {
+  if (getStage1OfferedSubjects() !== null) {
+    syncPortalSubjectsField();
+  } else if (Array.isArray(ps.offeredSubjects) && ps.offeredSubjects.length > 0) {
     $("portalSubjectsInput").value = ps.offeredSubjects.join(", ");
+  } else if (Array.isArray(cfg.simulatorOfferedSubjects) && cfg.simulatorOfferedSubjects.length > 0) {
+    $("portalSubjectsInput").value = cfg.simulatorOfferedSubjects.join(", ");
   }
   if (Array.isArray(ps.external3rdOptions)) {
     $("portalExt3Input").value = ps.external3rdOptions.join(", ");
@@ -3207,6 +3515,7 @@ function renderPortalAuthMeta() {
     if (u && u.email) tags.push(`<span class="tag tag--success">${escapeHtml(u.email)}</span>`);
     $("portalConfigMeta").innerHTML = tags.join("");
   }
+  updatePortalSubjectDriftBadge();
 }
 
 async function handlePortalTeacherSignIn() {
@@ -3275,8 +3584,17 @@ async function portalApiPost(endpoint, body = {}) {
   });
 }
 
-function renderPortalStatus(data) {
+function renderPortalStatus(data, statusTarget = state.portal.target) {
   state.portal.status = data;
+  if (
+    statusTarget === "firebase" &&
+    data &&
+    data.config &&
+    Array.isArray(data.config.offeredSubjects)
+  ) {
+    state.portal.remoteOfferedSubjects = [...data.config.offeredSubjects];
+  }
+  updatePortalSubjectDriftBadge();
   updateHeaderStatus();
 
   const stageNames = {
@@ -3364,9 +3682,8 @@ function renderPortalStatus(data) {
 }
 
 function refreshPortalBridgeUI() {
-  if (state.cohort && !$("portalSubjectsInput").value.trim()) {
-    $("portalSubjectsInput").value = (state.cohort.subjects || []).join(", ");
-  }
+  syncPortalSubjectsField();
+  updatePortalSubjectDriftBadge();
 
   const sel = $("portalScenarioSelect");
   const scenarios = (state.results && state.results.scenarios) || [];
@@ -3398,11 +3715,12 @@ function refreshPortalBridgeUI() {
 
 async function handlePortalRefreshStatus(silent = false) {
   if (!silent) clearAlert();
+  const reqTarget = state.portal.target;
   try {
     const data = await portalApiPost("/api/portal/status", {
       auto_seed_sample: false,
     });
-    renderPortalStatus(data);
+    renderPortalStatus(data, reqTarget);
   } catch (err) {
     if (!silent) showAlert("Could not fetch portal progress", err.message);
   }
@@ -3411,6 +3729,7 @@ async function handlePortalRefreshStatus(silent = false) {
 async function handlePortalPushConfigOnly() {
   clearAlert();
   clearPortalFeedback();
+  const reqTarget = state.portal.target;
   try {
     const settings = collectPortalSettingsFromForm();
     const admins = splitCsvList($("portalAdminsInput").value);
@@ -3418,9 +3737,22 @@ async function handlePortalPushConfigOnly() {
       config: settings,
       admin_emails: admins,
     });
+    const pushedOffered = Array.isArray(res.config && res.config.offeredSubjects)
+      ? [...res.config.offeredSubjects]
+      : [...(settings.offeredSubjects || [])];
+    if (reqTarget === "firebase") {
+      state.portal.remoteOfferedSubjects = pushedOffered;
+      updatePortalSubjectDriftBadge();
+    } else {
+      state.portal.lastSyncedLocalOfferedKey = JSON.stringify(pushedOffered);
+      broadcastPortalChange("stage_config", {
+        stage: res.config.stage,
+        offeredSubjects: pushedOffered,
+      });
+    }
     showPortalFeedback(
       "Stage updated",
-      `Set to ${res.config.stage} (${(res.config.offeredSubjects || []).length} subjects).`
+      `Set to ${res.config.stage} (${pushedOffered.length} subjects).`
     );
     await handlePortalRefreshStatus(true);
   } catch (err) {
@@ -3435,11 +3767,12 @@ async function handlePortalPushRosterAndConfig() {
     showAlert("No cohort loaded", "Load a student cohort in Stage 1 (or click Load sample cohort) before pushing the roster.");
     return;
   }
+  const reqTarget = state.portal.target;
   const part = getActiveParticipants();
   const settings = collectPortalSettingsFromForm();
   if (settings.offeredSubjects.length === 0) {
-    settings.offeredSubjects = [...(state.cohort.subjects || [])];
-    $("portalSubjectsInput").value = settings.offeredSubjects.join(", ");
+    showAlert("No offered subjects", "Enable at least one subject (max classes > 0) in Stage 1 before pushing config.");
+    return;
   }
   try {
     const res = await portalApiPost("/api/portal/push-roster", {
@@ -3449,6 +3782,17 @@ async function handlePortalPushRosterAndConfig() {
       config: settings,
       admin_emails: splitCsvList($("portalAdminsInput").value),
     });
+    const pushedOffered = [...settings.offeredSubjects];
+    if (reqTarget === "firebase") {
+      state.portal.remoteOfferedSubjects = pushedOffered;
+      updatePortalSubjectDriftBadge();
+    } else {
+      state.portal.lastSyncedLocalOfferedKey = JSON.stringify(pushedOffered);
+      broadcastPortalChange("roster_config", {
+        stage: settings.stage,
+        offeredSubjects: pushedOffered,
+      });
+    }
     showPortalFeedback(
       "Roster pushed",
       `Sent ${res.pushed_count} students${res.skipped_excluded ? ` (${res.skipped_excluded} excluded skipped)` : ""}.`
@@ -3463,7 +3807,8 @@ async function handlePortalPullStage1() {
   clearAlert();
   clearPortalFeedback();
   try {
-    const subjList = splitCsvList($("portalSubjectsInput").value);
+    const stage1Offered = getStage1OfferedSubjects();
+    const subjList = stage1Offered !== null ? stage1Offered : splitCsvList($("portalSubjectsInput").value);
     const res = await portalApiPost("/api/portal/pull-stage1", {
       subjects: subjList.length > 0 ? subjList : null,
       save_backup: true,
@@ -3503,12 +3848,22 @@ async function handlePortalPublishRound1() {
     showAlert("No scenario selected", "Solve Stage 1 first before publishing Round 1 results.");
     return;
   }
+  const reqTarget = state.portal.target;
   const flip = $("portalFlipRound1Check").checked ? "round1_published" : null;
   try {
     const res = await portalApiPost("/api/portal/publish-round1", {
       scenario: sc,
       flip_stage: flip,
     });
+    if (reqTarget === "firebase" && flip && Array.isArray(sc.offered_subjects) && sc.offered_subjects.length > 0) {
+      state.portal.remoteOfferedSubjects = [...sc.offered_subjects];
+      updatePortalSubjectDriftBadge();
+    } else if (reqTarget === "simulator") {
+      if (flip && Array.isArray(sc.offered_subjects) && sc.offered_subjects.length > 0) {
+        state.portal.lastSyncedLocalOfferedKey = JSON.stringify(sc.offered_subjects);
+      }
+      broadcastPortalChange("round1_published", { stage: flip });
+    }
     showPortalFeedback(
       "Round 1 published",
       `Published ${res.published_count} timetables from ${formatScoringLabel(res.scenario_label)}.`
@@ -3557,6 +3912,7 @@ async function handlePortalPublishFinal() {
     showAlert("No Stage 2 results", "Run Stage 2 appeal optimization before publishing final results.");
     return;
   }
+  const reqTarget = state.portal.target;
   const flip = $("portalFlipFinalCheck").checked ? "final_published" : null;
   try {
     const res = await portalApiPost("/api/portal/publish-final", {
@@ -3564,6 +3920,9 @@ async function handlePortalPublishFinal() {
       baseline: state.stage2.baseline,
       flip_stage: flip,
     });
+    if (reqTarget === "simulator") {
+      broadcastPortalChange("final_published", { stage: flip });
+    }
     showPortalFeedback(
       "Final results published",
       `Published ${res.published_count} timetables (${res.appeals_notified} appeal outcomes).`
@@ -3607,8 +3966,10 @@ async function handleSimSeedDemo(kind) {
   try {
     const body = { kind };
     if (kind === "stage1" && state.cohort) {
+      const offered = getStage1OfferedSubjects() || [];
       body.students = getActiveParticipants().activeAll;
-      body.subjects = state.cohort.subjects;
+      body.subjects = offered;
+      body.all_subjects = state.cohort.subjects;
       body.schoolYear = $("portalYearInput").value.trim() || "2026-2027";
     }
     if (kind === "stage2" && state.stage2.baseline) {
@@ -3619,13 +3980,21 @@ async function handleSimSeedDemo(kind) {
       body: JSON.stringify(body),
     });
     if (kind === "stage1") {
-      renderPortalStatus(res);
+      renderPortalStatus(res, "simulator");
+      if (res.config && Array.isArray(res.config.offeredSubjects)) {
+        state.portal.lastSyncedLocalOfferedKey = JSON.stringify(res.config.offeredSubjects);
+      }
+      broadcastPortalChange("demo_seeded", { kind: "stage1" });
       showPortalFeedback(
         "Demo choices seeded",
         `${res.submitted_count}/${res.total_roster} submissions ready.`
       );
     } else {
-      renderPortalStatus(res.status);
+      renderPortalStatus(res.status, "simulator");
+      if (res.status && res.status.config && Array.isArray(res.status.config.offeredSubjects)) {
+        state.portal.lastSyncedLocalOfferedKey = JSON.stringify(res.status.config.offeredSubjects);
+      }
+      broadcastPortalChange("demo_seeded", { kind: "stage2" });
       showPortalFeedback(
         "Demo appeals seeded",
         `${res.seeded_appeals} appeal(s) ready.`
@@ -3703,7 +4072,10 @@ function init() {
     const cap = Math.max(1, parseInt($("defaultCapInput").value, 10) || 32);
     state.subjectsConfig = buildSuggestedSubjectsConfig(state.cohort, state.blockNames.length, cap);
     renderSubjectsConfigTable();
+    renderF4RanksGrid();
+    renderF4Table();
     updateCapacitySummary();
+    scheduleLocalOfferedSubjectsSync({ immediate: true });
   });
 
   $("btnModeCohort").addEventListener("click", () => setAllocationMode("cohort_satisfaction"));
@@ -3876,8 +4248,17 @@ function init() {
   $("btnSimSeedStage2").addEventListener("click", () => handleSimSeedDemo("stage2"));
   $("btnSimReset").addEventListener("click", async () => {
     try {
-      const res = await apiJson("/api/student-portal/reset-sample", { method: "POST", body: "{}" });
-      renderPortalStatus(res.status);
+      const stage1Offered = getStage1OfferedSubjects();
+      const payload = stage1Offered !== null ? { offeredSubjects: stage1Offered } : {};
+      const res = await apiJson("/api/student-portal/reset-sample", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      renderPortalStatus(res.status, "simulator");
+      if (res.status && res.status.config && Array.isArray(res.status.config.offeredSubjects)) {
+        state.portal.lastSyncedLocalOfferedKey = JSON.stringify(res.status.config.offeredSubjects);
+      }
+      broadcastPortalChange("reset");
       showPortalFeedback("Simulator reset", "Clean sample roster restored.");
     } catch (err) {
       showAlert("Reset failed", err.message);
@@ -3888,4 +4269,6 @@ function init() {
   setActiveStage(state.activeStage, false);
 }
 
-init();
+if (typeof document !== "undefined" && typeof window !== "undefined") {
+  init();
+}
