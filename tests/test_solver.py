@@ -882,6 +882,58 @@ class TestSolver(unittest.TestCase):
         self.assertIsNotNone(flat_asgn)
         self.assertEqual(flat_obj[0], 240856)
 
+    def test_va_defaults_to_zero_when_omitted_and_solves_when_explicitly_enabled(self) -> None:
+        csv_bytes = (
+            "Class,#,ID,Name,姓名,Phy,Chem,Bio,Econ,Visual Arts\n"
+            "3A,1,1,Stu1,甲,2nd,3rd,4th,5th,1st\n"
+            "3A,2,2,Stu2,乙,1st,2nd,3rd,4th,5th\n"
+            "3A,3,3,Stu3,丙,1st,3rd,2nd,4th,5th\n"
+            "3A,4,4,Stu4,丁,4th,1st,2nd,3rd,5th\n"
+            "3A,5,5,Stu5,戊,3rd,4th,1st,2nd,5th\n"
+            "3A,6,6,Stu6,己,2nd,4th,3rd,1st,5th\n"
+        ).encode("utf-8")
+        cohort = parse_student_choices(csv_bytes, "va_default.csv")
+        # Parser canonicalizes 'Visual Arts' -> 'VA' and suggests 0..0 while keeping the row
+        va_sugg = next(c for c in cohort["suggested_config"] if c["subject"] == "VA")
+        self.assertEqual((va_sugg["min_classes"], va_sugg["max_classes"]), (0, 0))
+
+        # Omitting VA from subjects_config defaults VA to 0 classes in solve_scenarios
+        omitted_cfg = {
+            "block_names": ["X1", "X2", "X3"],
+            "allocation_mode": "cohort_satisfaction",
+            "scoring_target": "linear",
+            "subjects_config": [
+                {"subject": s, "min_classes": 1, "max_classes": 1, "max_class_size": 6}
+                for s in cohort["subjects"]
+                if s != "VA"
+            ],
+        }
+        res_default = solve_scenarios(cohort["students"], cohort["subjects"], omitted_cfg)
+        sc_default = res_default["scenarios"][0]
+        self.assertEqual(sc_default["excluded_subjects"], ["VA"])
+        self.assertEqual(sc_default["offered_subjects"], ["Phy", "Chem", "Bio", "Econ"])
+
+        # Raw uncanonicalized 'Visual Arts' alias also defaults to 0 when omitted
+        alias_subjects = ["Phy", "Chem", "Bio", "Econ", "Visual Arts"]
+        res_alias = solve_scenarios(cohort["students"], alias_subjects, omitted_cfg)
+        self.assertEqual(res_alias["scenarios"][0]["excluded_subjects"], ["Visual Arts"])
+
+        # Explicit VA = 1 solves cleanly with VA offered
+        explicit_va1_cfg = {
+            "block_names": ["X1", "X2", "X3"],
+            "allocation_mode": "cohort_satisfaction",
+            "scoring_target": "linear",
+            "subjects_config": [
+                {"subject": s, "min_classes": 1, "max_classes": 1, "max_class_size": 6}
+                for s in cohort["subjects"]
+            ],
+        }
+        res_va1 = solve_scenarios(cohort["students"], cohort["subjects"], explicit_va1_cfg)
+        sc_va1 = res_va1["scenarios"][0]
+        self.assertEqual(sc_va1["excluded_subjects"], [])
+        self.assertIn("VA", sc_va1["offered_subjects"])
+        self.assertEqual(sc_va1["m_offered"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,7 @@ from allocator.exporter import (
 from allocator.firebase_sync import (
     DEFAULT_EXTERNAL_3RD_OPTIONS,
     DEFAULT_EXTERNAL_4TH_OPTIONS,
+    DEFAULT_OFFERED_SUBJECTS,
     DEFAULT_SCHOOL_DOMAIN,
     VALID_PORTAL_STAGES,
     FirestoreError,
@@ -67,6 +68,7 @@ from allocator.parsers import (
     attach_choices_to_baseline,
     attach_order_to_baseline,
     baseline_from_stage1_scenario,
+    is_default_zero_class_subject,
     parse_allocation_order,
     parse_appeals,
     parse_f4_repeaters,
@@ -372,9 +374,12 @@ def _get_portal_backup(backup_id: str) -> tuple[str, bytes] | None:
 
 def _default_sample_offered_subjects(cohort: dict[str, Any]) -> list[str]:
     """Derive initial default offered subjects (max_classes > 0) for the sample cohort."""
+    fallback = [
+        s for s in (cohort.get("subjects") or []) if not is_default_zero_class_subject(s)
+    ] or list(DEFAULT_OFFERED_SUBJECTS)
     return derive_offered_subjects(
         cohort.get("suggested_config") or [],
-        fallback_subjects=cohort.get("subjects") or [],
+        fallback_subjects=fallback,
     )
 
 
@@ -1465,7 +1470,11 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                 pub_doc = client.get_doc("config/public") or {}
                 raw_offered = pub_doc.get("offeredSubjects")
             if raw_offered is None:
-                raw_offered = all_subjects or []
+                raw_offered = (
+                    [s for s in all_subjects if not is_default_zero_class_subject(s)]
+                    if isinstance(all_subjects, list) and all_subjects
+                    else list(DEFAULT_OFFERED_SUBJECTS)
+                )
             offered = normalize_offered_subjects(raw_offered)
             choices_res = push_submissions_from_cohort(
                 client,
@@ -1578,7 +1587,13 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                 if subjects is None:
                     subjects = _default_sample_offered_subjects(sample["cohort"])
             elif subjects is None:
-                subjects = list(all_subjects or (store.get_doc("config/public") or {}).get("offeredSubjects") or [])
+                if isinstance(all_subjects, list) and all_subjects:
+                    subjects = [s for s in all_subjects if not is_default_zero_class_subject(s)]
+                else:
+                    subjects = list(
+                        (store.get_doc("config/public") or {}).get("offeredSubjects")
+                        or DEFAULT_OFFERED_SUBJECTS
+                    )
             offered = normalize_offered_subjects(subjects)
             if not offered:
                 raise ValueError("At least one offered subject (max classes > 0) is required to seed choices.")

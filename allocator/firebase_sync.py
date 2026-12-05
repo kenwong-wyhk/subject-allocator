@@ -65,6 +65,9 @@ STAGE_LABELS = {
     "final_published": "Final Results Published",
 }
 
+DEFAULT_OFFERED_SUBJECTS = [
+    "Phy", "Chem", "Bio", "Econ", "BAFS", "Geog", "Hist", "C.Hist", "ICT",
+]
 DEFAULT_EXTERNAL_3RD_OPTIONS = ["Music", "ERS", "PE"]
 DEFAULT_EXTERNAL_4TH_OPTIONS = ["VA", "Music", "ERS", "PE"]
 VALID_MATH_MODULES = ("", "M1", "M2", "M1>M2", "M2>M1", "Neither", "Prefer M1", "Prefer M2")
@@ -615,8 +618,12 @@ def sanitize_public_config_doc(config: dict[str, Any]) -> dict[str, Any]:
 
     raw_subjects = config.get("offeredSubjects")
     if raw_subjects is None:
-        raw_subjects = config.get("offered_subjects") or []
-    offered_subjects = normalize_offered_subjects(raw_subjects)
+        raw_subjects = config.get("offered_subjects")
+    offered_subjects = (
+        normalize_offered_subjects(raw_subjects)
+        if raw_subjects is not None
+        else list(DEFAULT_OFFERED_SUBJECTS)
+    )
 
     raw_ext3 = config.get("external3rdOptions")
     if raw_ext3 is None:
@@ -2681,7 +2688,7 @@ def load_local_portal_config(config_path: Path) -> dict[str, Any]:
         "adminEmails": [DEFAULT_BOOTSTRAP_ADMIN],
         "portalSettings": {
             "schoolYear": "2026-2027",
-            "offeredSubjects": [],
+            "offeredSubjects": list(DEFAULT_OFFERED_SUBJECTS),
             "external3rdOptions": list(DEFAULT_EXTERNAL_3RD_OPTIONS),
             "external4thOptions": list(DEFAULT_EXTERNAL_4TH_OPTIONS),
             "askMathModule": True,

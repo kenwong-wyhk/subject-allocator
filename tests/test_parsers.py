@@ -9,9 +9,11 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from allocator.parsers import (
+    is_default_zero_class_subject,
     parse_allocation_order,
     parse_student_choices,
     read_xlsx_sheets,
+    suggest_subject_config,
 )
 from allocator.sample_data import generate_sample_csvs
 
@@ -299,6 +301,34 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(md["m1_backup"], 45)
         self.assertEqual(md["m2_backup"], 47)
         self.assertEqual(md["total_applicants"], 127)
+        va_cfg = next(c for c in parsed["suggested_config"] if c["subject"] == "VA")
+        self.assertEqual((va_cfg["min_classes"], va_cfg["max_classes"]), (0, 0))
+        self.assertEqual(sum(c["min_classes"] for c in parsed["suggested_config"]), 15)
+        self.assertEqual(sum(c["max_classes"] for c in parsed["suggested_config"]), 15)
+
+    def test_suggest_subject_config_defaults_va_and_aliases_to_zero(self) -> None:
+        for alias in ("VA", "va", "Visual Arts", "visual art", "V.A.", "Choice [Visual Arts]"):
+            self.assertTrue(is_default_zero_class_subject(alias), alias)
+        for offered_subj in ("Phy", "Chem", "ICT", "Hist", "C.Hist"):
+            self.assertFalse(is_default_zero_class_subject(offered_subj), offered_subj)
+
+        subjects = ["Phy", "Chem", "Bio", "Hist", "C.Hist", "Visual Arts"]
+        demand = {
+            "Phy": {"top_3": 64},
+            "Chem": {"top_3": 64},
+            "Bio": {"top_3": 32},
+            "Hist": {"top_3": 4},
+            "C.Hist": {"top_3": 6},
+            "Visual Arts": {"top_3": 45},  # Even high demand defaults to 0..0 until teacher opts in
+        }
+        cfg = suggest_subject_config(subjects, demand, n_blocks=3, default_cap=32)
+        by_subj = {c["subject"]: c for c in cfg}
+        self.assertIn("Visual Arts", by_subj)
+        self.assertEqual((by_subj["Visual Arts"]["min_classes"], by_subj["Visual Arts"]["max_classes"]), (0, 0))
+        # VA does not consume the 2-subject low-demand 0..1 flexible range budget
+        self.assertEqual((by_subj["Hist"]["min_classes"], by_subj["Hist"]["max_classes"]), (0, 1))
+        self.assertEqual((by_subj["C.Hist"]["min_classes"], by_subj["C.Hist"]["max_classes"]), (0, 1))
+        self.assertEqual((by_subj["Phy"]["min_classes"], by_subj["Phy"]["max_classes"]), (2, 2))
 
 
 if __name__ == "__main__":

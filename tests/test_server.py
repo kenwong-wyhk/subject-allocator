@@ -67,6 +67,13 @@ class TestHttpServer(unittest.TestCase):
         self.assertIn(b"master_marksheet", body)
         self.assertIn(b"repeatersDisclosure", body)
         self.assertIn(b"btnAddF4Repeater", body)
+        self.assertIn(
+            b'id="portalSubjectsInput" class="input" type="text" '
+            b'value="Phy, Chem, Bio, Econ, BAFS, Geog, Hist, C.Hist, ICT" '
+            b'placeholder="Phy, Chem, Bio, Econ, BAFS, Geog, Hist, C.Hist, ICT"',
+            body,
+        )
+        self.assertIn(b'id="portalExt4Input" class="input" type="text" value="VA, Music, ERS, PE"', body)
 
         status, css, ctype = self._get("/css/app.css")
         self.assertEqual(status, 200)
@@ -170,6 +177,113 @@ class TestHttpServer(unittest.TestCase):
         self.assertGreater(data["cohort"]["reduced_load_students"], 0)
         self.assertGreater(data["cohort"]["extra_elective_students"], 0)
         self.assertTrue(data["order"]["active"])
+        sugg = data["cohort"]["suggested_config"]
+        va_cfg = next(c for c in sugg if c["subject"] == "VA")
+        self.assertEqual((va_cfg["min_classes"], va_cfg["max_classes"]), (0, 0))
+        total_seats = sum(c["min_classes"] * c["max_class_size"] for c in sugg)
+        self.assertGreaterEqual(total_seats, data["cohort"]["required_in_school_seats"])
+
+    def test_sample_default_va_zero_stage1_to_stage2_appeals_e2e(self) -> None:
+        from allocator.sample_data import generate_sample_appeals_for_baseline
+
+        # 1. Load sample cohort -> VA defaults to 0..0 while remaining editable
+        status, raw, _ = self._get("/api/sample")
+        self.assertEqual(status, 200)
+        sample = json.loads(raw)
+        cohort = sample["cohort"]
+        order = sample["order"]
+        sugg = cohort["suggested_config"]
+        self.assertIn("VA", cohort["subjects"])
+        self.assertEqual(
+            next((c["min_classes"], c["max_classes"]) for c in sugg if c["subject"] == "VA"),
+            (0, 0),
+        )
+
+        # 2. Solve Stage 1 out of the box (VA = 0)
+        status, s1_raw, _ = self._post_json(
+            "/api/solve",
+            {
+                "students": cohort["students"],
+                "subjects": cohort["subjects"],
+                "config": {
+                    "block_names": ["X1", "X2", "X3"],
+                    "allocation_mode": "cohort_satisfaction",
+                    "scoring_target": "linear",
+                    "subjects_config": sugg,
+                },
+                "order": order,
+            },
+        )
+        self.assertEqual(status, 200)
+        sc = json.loads(s1_raw)["scenarios"][0]
+        self.assertEqual(sc["excluded_subjects"], ["VA"])
+        self.assertEqual(sc["m_offered"], 9)
+        self.assertNotIn("VA", sc["offered_subjects"])
+
+        # 3. Proceed to Stage 2 appeals on the solved VA = 0 baseline -> generate & solve appeals
+        status, bl_raw, _ = self._post_json(
+            "/api/stage2/baseline-from-scenario",
+            {"scenario": sc, "order": order, "cohort": cohort},
+        )
+        self.assertEqual(status, 200)
+        baseline = json.loads(bl_raw)["baseline"]
+        self.assertNotIn("VA", baseline["subjects"])
+        self.assertEqual(baseline["excluded_subjects"], ["VA"])
+        appeals = generate_sample_appeals_for_baseline(baseline)
+        self.assertGreaterEqual(len(appeals), 6)
+        status, s2_raw, _ = self._post_json(
+            "/api/stage2/solve",
+            {
+                "baseline": baseline,
+                "appeals": appeals,
+                "block_swap_mode": "allow_block_swaps",
+                "appeal_priority_mode": "max_appeals",
+            },
+        )
+        self.assertEqual(status, 200)
+        s2_res = json.loads(s2_raw)
+        self.assertEqual(s2_res["summary"]["non_appealing_kept_pct"], 100.0)
+        self.assertGreater(s2_res["summary"]["granted_appeals"], 0)
+
+        # 4. Also verify GET /api/stage2/sample ("Sample appeals") solves cleanly with VA = 0
+        status, samp_s2_raw, _ = self._get("/api/stage2/sample")
+        self.assertEqual(status, 200)
+        samp_s2 = json.loads(samp_s2_raw)
+        self.assertNotIn("VA", samp_s2["baseline"]["subjects"])
+        status, samp_s2_solve_raw, _ = self._post_json(
+            "/api/stage2/solve",
+            {
+                "baseline": samp_s2["baseline"],
+                "appeals": samp_s2["appeals"],
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(samp_s2_solve_raw)["summary"]["non_appealing_kept_pct"], 100.0)
+
+        # 5. Explicitly raising VA to 1 still solves cleanly with all 10 offered subjects
+        va1_cfg = [
+            {**c, "min_classes": 1, "max_classes": 1} if c["subject"] == "VA" else c
+            for c in sugg
+        ]
+        status, va1_raw, _ = self._post_json(
+            "/api/solve",
+            {
+                "students": cohort["students"],
+                "subjects": cohort["subjects"],
+                "config": {
+                    "block_names": ["X1", "X2", "X3"],
+                    "allocation_mode": "cohort_satisfaction",
+                    "scoring_target": "linear",
+                    "subjects_config": va1_cfg,
+                },
+                "order": order,
+            },
+        )
+        self.assertEqual(status, 200)
+        sc_va1 = json.loads(va1_raw)["scenarios"][0]
+        self.assertEqual(sc_va1["excluded_subjects"], [])
+        self.assertEqual(sc_va1["m_offered"], 10)
+        self.assertIn("VA", sc_va1["offered_subjects"])
 
     def test_stage2_api_workflow_and_exports(self) -> None:
         # 1. Stage 2 sample endpoint

@@ -26,6 +26,7 @@ from typing import Any
 from .parsers import (
     DEFAULT_MATH_MODULE_CAP,
     MATH_ORDER_KEY,
+    is_default_zero_class_subject,
     normalize_math_module_cap,
     normalize_math_module_choice,
     parse_math_module_prefs,
@@ -2583,7 +2584,8 @@ def solve_scenarios(
     norm_specs: list[dict[str, Any]] = []
     for s_idx, s_name in enumerate(subjects):
         sc = cfg_by_subj.get(s_name, {})
-        min_c = max(0, int(sc.get("min_classes", 1)))
+        default_classes = 0 if is_default_zero_class_subject(s_name) else 1
+        min_c = max(0, int(sc.get("min_classes", default_classes)))
         max_c = max(min_c, int(sc.get("max_classes", min_c)))
         cap = max(1, int(sc.get("max_class_size", 32)))
         rule = sc.get("block_rule", "spread")

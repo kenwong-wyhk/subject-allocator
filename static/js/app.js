@@ -8,6 +8,26 @@ const PORTAL_BROADCAST_CHANNEL = "subject-allocator-portal";
 const CUSTOM_WEIGHT_MIN = -10000;
 const CUSTOM_WEIGHT_MAX = 10000;
 const DEFAULT_WEIGHT_PRESET = "steep_tail";
+export const DEFAULT_OFFERED_SUBJECTS = [
+  "Phy", "Chem", "Bio", "Econ", "BAFS", "Geog", "Hist", "C.Hist", "ICT",
+];
+const DEFAULT_ZERO_CLASS_ALIASES = new Set(["va", "visual arts", "visual art"]);
+
+export function isDefaultZeroClassSubject(subject) {
+  let raw = String(subject ?? "").trim();
+  if (!raw) return false;
+  const br = raw.match(/\[([^\[\]]+)\]\s*$/);
+  if (br) {
+    const inner = br[1].trim();
+    if (inner && !/^\d+$/.test(inner) && inner.toUpperCase() !== "F") {
+      raw = inner;
+    }
+  }
+  const key = raw.replace(/\s+/g, " ").toLowerCase();
+  if (DEFAULT_ZERO_CLASS_ALIASES.has(key)) return true;
+  const compact = key.replace(/[^a-z0-9\u4e00-\u9fff]+/g, "");
+  return compact === "va" || compact === "visualarts" || compact === "visualart";
+}
 
 function createEmptyFormulaDraft() {
   return {
@@ -941,18 +961,20 @@ function renderChoicesPreview() {
     .join("");
 }
 
-function buildSuggestedSubjectsConfig(cohortData, nBlocks, defaultCap) {
-  const subjects = cohortData.subjects || [];
-  const demand = cohortData.demand || {};
+export function buildSuggestedSubjectsConfig(cohortData, nBlocks, defaultCap) {
+  const subjects = (cohortData && cohortData.subjects) || [];
+  const demand = (cohortData && cohortData.demand) || {};
   const topKey = `top_${nBlocks}`;
   const threshold = Math.max(2, Math.floor(defaultCap * 0.22));
+  const defaultZeroSet = new Set(subjects.filter((s) => isDefaultZeroClassSubject(s)));
   const lowDem = subjects
+    .filter((s) => !defaultZeroSet.has(s))
     .map((s) => {
       const d = demand[s] || {};
       return { s, v: d[topKey] !== undefined ? d[topKey] : (d.top_3 || 0) };
     })
     .filter((x) => x.v <= threshold)
-    .sort((a, b) => a.v - b.v)
+    .sort((a, b) => a.v - b.v || (a.s < b.s ? -1 : (a.s > b.s ? 1 : 0)))
     .slice(0, 2);
   const flexSet = new Set(lowDem.map((x) => x.s));
 
@@ -961,7 +983,10 @@ function buildSuggestedSubjectsConfig(cohortData, nBlocks, defaultCap) {
     const topDem = d[topKey] !== undefined ? d[topKey] : (d.top_3 || 0);
     let minC = 1;
     let maxC = 1;
-    if (flexSet.has(subj)) {
+    if (defaultZeroSet.has(subj)) {
+      minC = 0;
+      maxC = 0;
+    } else if (flexSet.has(subj)) {
       minC = 0;
       maxC = 1;
     } else {
@@ -5185,6 +5210,8 @@ function applyPortalConfigToForm(cfg) {
     $("portalSubjectsInput").value = ps.offeredSubjects.join(", ");
   } else if (Array.isArray(cfg.simulatorOfferedSubjects) && cfg.simulatorOfferedSubjects.length > 0) {
     $("portalSubjectsInput").value = cfg.simulatorOfferedSubjects.join(", ");
+  } else {
+    $("portalSubjectsInput").value = DEFAULT_OFFERED_SUBJECTS.join(", ");
   }
   if (Array.isArray(ps.external3rdOptions)) {
     $("portalExt3Input").value = ps.external3rdOptions.join(", ");

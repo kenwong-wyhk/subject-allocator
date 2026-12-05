@@ -778,6 +778,8 @@ CANONICAL_SUBJECT_ALIASES: dict[str, str] = {
     "visual art": "VA",
 }
 
+DEFAULT_ZERO_CLASS_SUBJECTS: frozenset[str] = frozenset({"VA"})
+
 EXT_3RD_RE = re.compile(r"\b(?:3rd|third|replace|replacing|replacement)\b", re.IGNORECASE)
 EXT_4TH_RE = re.compile(r"\b(?:4th|5th|fourth|fifth|extra|additional)\b", re.IGNORECASE)
 EXT_GENERIC_SUBJ_RE = re.compile(
@@ -1529,6 +1531,11 @@ def canonicalize_subject_name(raw_header: str) -> str:
     return s
 
 
+def is_default_zero_class_subject(subject: str) -> bool:
+    """Return True when a subject (including aliases like 'Visual Arts') defaults to 0 classes."""
+    return canonicalize_subject_name(subject) in DEFAULT_ZERO_CLASS_SUBJECTS
+
+
 def _match_subject_to_cohort(header_str: str, subjects: list[str]) -> str | None:
     """Match an allocation-order or marksheet header against cohort subject names and aliases."""
     s = _clean_str(header_str)
@@ -1832,14 +1839,20 @@ def suggest_subject_config(
     n_blocks: int = 3,
     default_cap: int = 32,
 ) -> list[dict[str, Any]]:
-    """Suggest sensible initial min/max classes and caps from subject top-K demand."""
+    """Suggest sensible initial min/max classes and caps from subject top-K demand.
+
+    VA (Visual Arts) defaults to 0 classes (unoffered in-school) while staying
+    present as an editable row so a teacher can still enable it explicitly.
+    """
     top_key = f"top_{n_blocks}"
     threshold = max(2, int(default_cap * 0.22))
+    default_zero = {s for s in subjects if is_default_zero_class_subject(s)}
     # Cap automatic 0..1 ranges to at most 2 lowest-demand subjects so small cohorts never explode combinations
     low_demand = sorted(
         (demand.get(s, {}).get(top_key, demand.get(s, {}).get("top_3", 0)), s)
         for s in subjects
-        if demand.get(s, {}).get(top_key, demand.get(s, {}).get("top_3", 0)) <= threshold
+        if s not in default_zero
+        and demand.get(s, {}).get(top_key, demand.get(s, {}).get("top_3", 0)) <= threshold
     )
     flexible_subjs = {s for _, s in low_demand[:2]}
 
@@ -1847,7 +1860,9 @@ def suggest_subject_config(
     for subj in subjects:
         d = demand.get(subj, {})
         top_demand = d.get(top_key, d.get("top_3", 0))
-        if subj in flexible_subjs:
+        if subj in default_zero:
+            min_c, max_c = 0, 0
+        elif subj in flexible_subjs:
             min_c, max_c = 0, 1
         else:
             est = max(1, min(n_blocks, int(round(top_demand / default_cap))))

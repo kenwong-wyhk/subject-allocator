@@ -29,6 +29,8 @@ from allocator.firebase_sync import (
     ALLOWED_RESULT_KEYS,
     ALLOWED_ROSTER_KEYS,
     ALLOWED_SUBMISSION_KEYS,
+    DEFAULT_EXTERNAL_4TH_OPTIONS,
+    DEFAULT_OFFERED_SUBJECTS,
     FORBIDDEN_SENSITIVE_KEYS,
     FirestoreError,
     FirestoreRestClient,
@@ -1617,16 +1619,40 @@ class TestOfferedSubjectsExclusionSync(unittest.TestCase):
                 return resp.status, json.loads(resp.read().decode("utf-8"))
 
         try:
-            # 1. Fresh server startup leaves LocalPortalStore empty until explicitly seeded
+            # 1. Fresh server startup leaves LocalPortalStore empty until explicitly seeded;
+            # default portalSettings.offeredSubjects excludes VA while keeping VA in External 4th
             self.assertFalse(store.is_initialized)
             cfg_empty = get_json("/api/portal/config")
             self.assertEqual(cfg_empty["simulatorRosterCount"], 0)
             self.assertEqual(cfg_empty["simulatorOfferedSubjects"], [])
+            self.assertEqual(cfg_empty["portalSettings"]["offeredSubjects"], self.OFFERED_9)
+            self.assertEqual(DEFAULT_OFFERED_SUBJECTS, self.OFFERED_9)
+            self.assertNotIn("VA", cfg_empty["portalSettings"]["offeredSubjects"])
+            self.assertIn("VA", cfg_empty["portalSettings"]["external4thOptions"])
+            self.assertEqual(DEFAULT_EXTERNAL_4TH_OPTIONS, ["VA", "Music", "ERS", "PE"])
+            self.assertEqual(
+                sanitize_public_config_doc({"stage": "stage1_open"})["offeredSubjects"],
+                self.OFFERED_9,
+            )
+            self.assertEqual(
+                sanitize_public_config_doc({"stage": "stage1_open", "offeredSubjects": []})["offeredSubjects"],
+                [],
+            )
 
+            # Default sample seed derives offeredSubjects from suggested_config (VA = 0 -> 9 offered subjects)
             post_json("/api/student-portal/reset-sample", {"seed_sample": True})
             self.assertTrue(store.is_initialized)
             cfg_resp = get_json("/api/portal/config")
-            self.assertEqual(cfg_resp["simulatorOfferedSubjects"], self.ALL_10)
+            self.assertEqual(cfg_resp["simulatorOfferedSubjects"], self.OFFERED_9)
+            self.assertNotIn("VA", cfg_resp["simulatorOfferedSubjects"])
+
+            # /api/student-portal/me excludes VA from offeredSubjects by default, keeping VA in External 4th
+            picker = get_json("/api/student-portal/roster-picker")
+            st0 = picker["students"][0]
+            sid = st0["studentId"]
+            me_default = get_json(f"/api/student-portal/me?student_id={sid}")
+            self.assertEqual(me_default["config"]["offeredSubjects"], self.OFFERED_9)
+            self.assertIn("VA", me_default["config"]["external4thOptions"])
 
             # Save a dummy Firebase config to ensure local-offered-subjects NEVER attempts remote network calls
             post_json(
@@ -1637,10 +1663,13 @@ class TestOfferedSubjectsExclusionSync(unittest.TestCase):
                 },
             )
 
-            # 2. Submit a 10-subject ranking where VA is 2nd
-            picker = get_json("/api/student-portal/roster-picker")
-            st0 = picker["students"][0]
-            sid = st0["studentId"]
+            # 2. Explicitly enable VA = 1, then submit a 10-subject ranking where VA is 2nd
+            status_en, en_res = post_json(
+                "/api/portal/local-offered-subjects",
+                {"offeredSubjects": self.ALL_10},
+            )
+            self.assertEqual(status_en, 200)
+            self.assertEqual(en_res["offeredSubjects"], self.ALL_10)
             old_ranks = [3, 5, 10, 1, 6, 7, 8, 9, 4, 2]  # Econ=1, VA=2, Phy=3, ..., Bio=10
             post_json(
                 "/api/student-portal/submit-stage1",
@@ -1806,6 +1835,9 @@ import {{
   classifyRankRow,
 }} from {json.dumps(student_js_uri)};
 import {{
+  DEFAULT_OFFERED_SUBJECTS,
+  isDefaultZeroClassSubject,
+  buildSuggestedSubjectsConfig,
   deriveOfferedSubjects,
   hasRemoteOfferedSubjectDrift,
   buildFullF4Order,
@@ -1922,6 +1954,40 @@ const vis10Restored = computeVisibleF4Ranks(all10, all10, fullWithVa2);
 assert.equal(vis10Restored.get("Econ"), 1);
 assert.equal(vis10Restored.get("VA"), 2);
 assert.equal(vis10Restored.get("Phy"), 3);
+
+// 7. Default offered subjects exclude VA, and buildSuggestedSubjectsConfig defaults VA / Visual Arts to 0..0
+assert.deepEqual(DEFAULT_OFFERED_SUBJECTS, offered9);
+assert.ok(!DEFAULT_OFFERED_SUBJECTS.includes("VA"));
+for (const alias of ["VA", "va", "Visual Arts", "visual art", "V.A.", "Elective [Visual Arts]"]) {{
+  assert.equal(isDefaultZeroClassSubject(alias), true, alias);
+}}
+assert.equal(isDefaultZeroClassSubject("Phy"), false);
+assert.equal(isDefaultZeroClassSubject("ICT"), false);
+const sugg = buildSuggestedSubjectsConfig(
+  {{
+    subjects: ["Phy", "Chem", "Bio", "Hist", "C.Hist", "Visual Arts"],
+    demand: {{
+      Phy: {{ top_3: 64 }},
+      Chem: {{ top_3: 64 }},
+      Bio: {{ top_3: 32 }},
+      Hist: {{ top_3: 5 }},
+      "C.Hist": {{ top_3: 6 }},
+      "Visual Arts": {{ top_3: 48 }},
+    }},
+  }},
+  3,
+  32
+);
+const vaRow = sugg.find((r) => r.subject === "Visual Arts");
+assert.ok(vaRow, "Visual Arts stays present as editable row");
+assert.equal(vaRow.min_classes, 0);
+assert.equal(vaRow.max_classes, 0);
+// Visual Arts must not consume the 2-subject low-demand 0..1 flexible budget
+assert.equal(sugg.find((r) => r.subject === "Hist").min_classes, 0);
+assert.equal(sugg.find((r) => r.subject === "Hist").max_classes, 1);
+assert.equal(sugg.find((r) => r.subject === "C.Hist").min_classes, 0);
+assert.equal(sugg.find((r) => r.subject === "C.Hist").max_classes, 1);
+assert.deepEqual(deriveOfferedSubjects(sugg), ["Phy", "Chem", "Bio", "Hist", "C.Hist"]);
 
 console.log("NODE_OFFERED_SYNC_OK");
 """
