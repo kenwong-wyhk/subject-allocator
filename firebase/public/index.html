@@ -281,7 +281,7 @@
           </div>
         </div>
 
-        <form id="appealForm" class="appeal-form">
+        <form id="appealForm" class="appeal-form" novalidate>
           <div class="appeal-grid">
             <div class="field">
               <label class="field__label" for="appealDropSelect">Drop</label>
@@ -326,10 +326,11 @@
 
           <div class="field">
             <div class="label-row">
-              <label class="field__label" for="appealNoteInput">Reason (optional)</label>
+              <label class="field__label" for="appealNoteInput">Justification <span class="field__req" aria-hidden="true">*</span></label>
               <span id="appealNoteCounter" class="mono-meta">0 / 300</span>
             </div>
-            <textarea id="appealNoteInput" class="textarea" maxlength="300" rows="2" placeholder="Short note"></textarea>
+            <textarea id="appealNoteInput" class="textarea" maxlength="300" rows="3" required aria-required="true" aria-describedby="appealNoteError" placeholder="Explain your reason for this appeal"></textarea>
+            <p id="appealNoteError" class="field__error" role="alert" aria-live="assertive" hidden></p>
           </div>
 
           <!-- Required Parent / Guardian Discussion & Agreement Confirmation -->

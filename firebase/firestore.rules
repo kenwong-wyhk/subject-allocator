@@ -277,7 +277,7 @@ service cloud.firestore {
           'updatedAt'
         ])
         && !('override' in d)
-        && d.keys().hasAll(['studentId', 'email', 'parentDiscussed', 'submittedAt'])
+        && d.keys().hasAll(['studentId', 'email', 'note', 'parentDiscussed', 'submittedAt'])
         && d.parentDiscussed == true
         && d.studentId is string
         && d.studentId == studentId
@@ -325,7 +325,9 @@ service cloud.firestore {
             && d.dropSubject2.size() > 0
           )
         )
-        && optionalShortString(d, 'note', 300)
+        && d.note is string
+        && d.note.trim().size() > 0
+        && d.note.size() <= 300
         && d.submittedAt is timestamp
         && (
           d.submittedAt == request.time

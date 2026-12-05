@@ -1721,8 +1721,10 @@ class LocalPortalStore:
         else:
             if backup_s or drop_2 or add_2:
                 raise ValueError("Backup Add and second pair require a primary Drop and Add subject pair.")
+        if not note:
+            raise ValueError("Enter a justification for your appeal before submitting.")
         if len(note) > 300:
-            raise ValueError("Reason note must be 300 characters or fewer.")
+            raise ValueError("Justification must be 300 characters or fewer.")
 
         has_parent_flag = "parentDiscussed" in payload
         if has_parent_flag and payload.get("parentDiscussed") is not True:

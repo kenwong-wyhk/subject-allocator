@@ -1955,7 +1955,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                             "dropSubject2": ap.get("drop_subject_2"),
                             "addSubject2": ap.get("add_subject_2"),
                             "mathAppeal": ap.get("math_appeal") or "",
-                            "note": ap.get("note") or "",
+                            "note": str(ap.get("note") or "").strip() or "Sample appeal justification",
                             "parentDiscussed": True,
                         },
                     )

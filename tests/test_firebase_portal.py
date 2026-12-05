@@ -905,11 +905,29 @@ class TestLocalStudentPortalAndTeacherApi(unittest.TestCase):
                     "email": st0["email"],
                     "dropSubject": held[0],
                     "addSubject": add_cand,
+                    "note": "Need subject for university prerequisite",
                     "parentDiscussed": False,
                 },
             )
         self.assertEqual(ctx.exception.code, 400)
         ctx.exception.close()
+
+        # Blank or whitespace-only justification blocked (400)
+        for bad_note in ("", "   \n\t "):
+            with self.assertRaises(urllib.error.HTTPError) as ctx_note:
+                self._post_json(
+                    "/api/student-portal/submit-appeal",
+                    {
+                        "student_id": sid,
+                        "email": st0["email"],
+                        "dropSubject": held[0],
+                        "addSubject": add_cand,
+                        "note": bad_note,
+                        "parentDiscussed": True,
+                    },
+                )
+            self.assertEqual(ctx_note.exception.code, 400)
+            ctx_note.exception.close()
 
         status_ap, ok_ap = self._post_json(
             "/api/student-portal/submit-appeal",
@@ -918,11 +936,13 @@ class TestLocalStudentPortalAndTeacherApi(unittest.TestCase):
                 "email": st0["email"],
                 "dropSubject": held[0],
                 "addSubject": add_cand,
+                "note": "Need subject for university prerequisite",
                 "parentDiscussed": True,
             },
         )
         self.assertEqual(status_ap, 200)
         self.assertIs(ok_ap["appeal"]["parentDiscussed"], True)
+        self.assertEqual(ok_ap["appeal"]["note"], "Need subject for university prerequisite")
 
         # 4. Firestore rules whitelist parentDiscussed, require true on student writes, keep optional on teacher seeding
         rules = (REPO_ROOT / "firebase" / "firestore.rules").read_text(encoding="utf-8")
@@ -940,6 +960,12 @@ class TestLocalStudentPortalAndTeacherApi(unittest.TestCase):
         self.assertIn("(!('parentDiscussed' in d) || d.parentDiscussed is bool)", m_tch.group(1))
         self.assertIn("'parentDiscussed'", m_app.group(1))
         self.assertIn("d.parentDiscussed == true", m_app.group(1))
+        self.assertIn("'note'", m_app.group(1))
+        self.assertIn("d.note.trim().size() > 0", m_app.group(1))
+        stu_html = (REPO_ROOT / "firebase" / "public" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("Justification", stu_html)
+        self.assertIn("appealNoteError", stu_html)
+        self.assertNotIn("Reason (optional)", stu_html)
 
     def test_local_portal_config_save_and_load(self) -> None:
         status, saved = self._post_json(
@@ -1232,7 +1258,9 @@ class TestFirebaseProjectConfigAndRules(unittest.TestCase):
         self.assertIn("stage2Deadline", rules)
         self.assertIn("!('override' in d)", rules)
         self.assertIn("d.dropSubject != d.addSubject", rules)
-        self.assertIn("optionalShortString(d, 'note', 300)", rules)
+        self.assertIn("d.note is string", rules)
+        self.assertIn("d.note.trim().size() > 0", rules)
+        self.assertIn("d.note.size() <= 300", rules)
         # Dynamic validation against publicConfig().offeredSubjects (no hardcoded 10 or 'VA')
         self.assertIn("let offered = publicConfig().offeredSubjects;", rules)
         self.assertIn("isValidRankPermutation(d.ranks, offered.size())", rules)

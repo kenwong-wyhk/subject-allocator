@@ -590,6 +590,7 @@ function restoreAppealFormDraft(draft) {
   if ($("appealNoteInput")) {
     $("appealNoteInput").value = draft.note;
     updateAppealNoteCounter();
+  setAppealNoteError("");
   }
   if ($("appealPair2Disclosure") && draft.pair2Open) {
     $("appealPair2Disclosure").open = true;
@@ -2195,6 +2196,7 @@ function renderAppealPanel() {
   }
 
   updateAppealNoteCounter();
+  setAppealNoteError("");
 
   const locked = expired || noResult;
   const s2ConsentCheck = $("s2ParentDiscussedCheck");
@@ -2227,9 +2229,30 @@ function renderAppealPanel() {
   }
 }
 
+function setAppealNoteError(message) {
+  const input = $("appealNoteInput");
+  const errEl = $("appealNoteError");
+  const hasErr = Boolean(message);
+  if (input) {
+    input.classList.toggle("is-invalid", hasErr);
+    if (hasErr) {
+      input.setAttribute("aria-invalid", "true");
+    } else {
+      input.removeAttribute("aria-invalid");
+    }
+  }
+  if (errEl) {
+    errEl.textContent = hasErr ? message : "";
+    errEl.hidden = !hasErr;
+  }
+}
+
 function updateAppealNoteCounter() {
-  const len = ($("appealNoteInput").value || "").length;
-  $("appealNoteCounter").textContent = `${len} / 300`;
+  const raw = ($("appealNoteInput").value || "");
+  $("appealNoteCounter").textContent = `${raw.length} / 300`;
+  if (raw.trim().length > 0 && raw.trim().length <= 300) {
+    setAppealNoteError("");
+  }
 }
 
 async function handleSubmitAppeal(event) {
@@ -2302,10 +2325,17 @@ async function handleSubmitAppeal(event) {
     showAlert("Incomplete appeal", "Backup Add and 2nd change require a primary Drop and Add pair.");
     return;
   }
-  if (note.length > 300) {
-    showAlert("Reason too long", "Reason must be 300 characters or fewer.");
+  if (!note) {
+    setAppealNoteError("Enter a justification for your appeal before submitting.");
+    $("appealNoteInput").focus();
     return;
   }
+  if (note.length > 300) {
+    setAppealNoteError("Justification must be 300 characters or fewer.");
+    $("appealNoteInput").focus();
+    return;
+  }
+  setAppealNoteError("");
   const s2ConsentCheck = $("s2ParentDiscussedCheck");
   if (!s2ConsentCheck || !s2ConsentCheck.checked) {
     setConsentError(

@@ -1217,7 +1217,10 @@ class TestPortalFirestoreRulesAndSampleShowcase(unittest.TestCase):
         self.assertIsNone(rdoc1["finalMathModule"])
 
         # Submit standalone math-only appeal (8001 switch M1->M2) & combined appeal (8002 switch M2->M1 + elective)
-        ap1 = store.student_submit_appeal("8001", {"mathAppeal": "switch_m1_m2", "parentDiscussed": True})
+        ap1 = store.student_submit_appeal(
+            "8001",
+            {"mathAppeal": "switch_m1_m2", "note": "Prefer M2 for engineering", "parentDiscussed": True},
+        )
         self.assertTrue(set(ap1.keys()).issubset(ALLOWED_APPEAL_KEYS))
         self.assertEqual(ap1["dropSubject"], "")
         self.assertEqual(ap1["mathAppeal"], "switch_m1_m2")
@@ -1227,7 +1230,13 @@ class TestPortalFirestoreRulesAndSampleShowcase(unittest.TestCase):
         add2 = next(s for s in sc["offered_subjects"] if s not in held2)
         store.student_submit_appeal(
             "8002",
-            {"dropSubject": held2[-1], "addSubject": add2, "mathAppeal": "switch_m2_m1", "parentDiscussed": True},
+            {
+                "dropSubject": held2[-1],
+                "addSubject": add2,
+                "mathAppeal": "switch_m2_m1",
+                "note": "Better aligned with stats",
+                "parentDiscussed": True,
+            },
         )
 
         bl = baseline_from_stage1_scenario(sc, cohort_data=pulled["cohort"])
