@@ -129,7 +129,7 @@ function clearAlert() {
 }
 
 function setOnlyView(viewId) {
-  ["configMissingView", "loadingView", "signInView", "idLookupView", "studentWorkspace"].forEach((id) => {
+  ["configMissingView", "loadingView", "signInView", "simEmptyView", "idLookupView", "studentWorkspace"].forEach((id) => {
     $(id).hidden = id !== viewId;
   });
 }
@@ -264,35 +264,80 @@ function inferStudentIdFromEmail(email) {
 // Data Loading (Local Simulator vs Live Firestore)
 // ---------------------------------------------------------------------------
 
+function showLocalEmptyState() {
+  if (state.countdownTimer) {
+    window.clearInterval(state.countdownTimer);
+    state.countdownTimer = null;
+  }
+  state.simStudentId = null;
+  state.student = null;
+  state.submission = null;
+  state.submissionRawSubmittedAt = null;
+  state.result = null;
+  state.appeal = null;
+  state.appealRawSubmittedAt = null;
+  state.orderedSubjects = [];
+  state.stage1Dirty = false;
+  state.stage1OptionsDirty = false;
+  $("identityBar").hidden = true;
+  if (state.config && state.config.schoolYear) {
+    $("schoolYearSubtitle").textContent = state.config.schoolYear;
+    $("schoolYearSubtitle").hidden = false;
+  } else {
+    $("schoolYearSubtitle").hidden = true;
+  }
+  $("simStageSelect").value = (state.config && state.config.stage) ? state.config.stage : "closed";
+  const url = new URL(window.location.href);
+  if (url.searchParams.has("student")) {
+    url.searchParams.delete("student");
+    window.history.replaceState({}, "", url.toString());
+  }
+  setOnlyView("simEmptyView");
+}
+
 async function initLocalSimulator() {
   state.mode = "local";
   $("simBar").hidden = false;
   $("googleSignInBox").hidden = true;
   $("simSignInBox").hidden = false;
+  $("signInLead").textContent = "Choose a student to preview.";
 
   const params = new URLSearchParams(window.location.search);
-  const requestedStage = params.get("stage");
-  if (requestedStage && STAGE_TITLES[requestedStage]) {
-    await apiJson("/api/student-portal/stage", {
-      method: "POST",
-      body: JSON.stringify({ stage: requestedStage }),
-    }).catch(() => {});
-  }
-
   const picker = await apiJson("/api/student-portal/roster-picker");
   state.simRoster = picker.students || [];
   state.config = picker.config || null;
+
+  const requestedStage = params.get("stage");
+  if (
+    requestedStage &&
+    STAGE_TITLES[requestedStage] &&
+    (state.simRoster.length > 0 || state.config !== null)
+  ) {
+    const stageRes = await apiJson("/api/student-portal/stage", {
+      method: "POST",
+      body: JSON.stringify({ stage: requestedStage }),
+    }).catch(() => null);
+    if (stageRes && stageRes.config) {
+      state.config = stageRes.config;
+    }
+  }
+
   populateSimPickers();
+
+  if (state.simRoster.length === 0) {
+    showLocalEmptyState();
+    return;
+  }
 
   if (state.config && state.config.schoolYear) {
     $("schoolYearSubtitle").textContent = state.config.schoolYear;
     $("schoolYearSubtitle").hidden = false;
+  } else {
+    $("schoolYearSubtitle").hidden = true;
   }
-  if (state.config && state.config.stage) {
-    $("simStageSelect").value = state.config.stage;
-  }
+  $("simStageSelect").value = (state.config && state.config.stage) ? state.config.stage : "closed";
 
-  const requestedStudent = params.get("student") || (state.simRoster[0] ? state.simRoster[0].studentId : "");
+  const requestedStudent = params.get("student") || state.simRoster[0].studentId;
   if (params.get("signedOut") === "1" || !requestedStudent) {
     $("identityBar").hidden = true;
     setOnlyView("signInView");
@@ -303,6 +348,15 @@ async function initLocalSimulator() {
 }
 
 function populateSimPickers() {
+  const hasStudents = state.simRoster.length > 0;
+  if (!hasStudents) {
+    $("simStudentSelect").innerHTML = `<option value="">No students (0)</option>`;
+    $("simStudentSelect").disabled = true;
+    $("simLoginSelect").innerHTML = `<option value="">No students</option>`;
+    $("simLoginSelect").disabled = true;
+    $("btnSimSignIn").disabled = true;
+    return;
+  }
   const opts = state.simRoster
     .map(
       (s) =>
@@ -310,7 +364,10 @@ function populateSimPickers() {
     )
     .join("");
   $("simStudentSelect").innerHTML = opts;
+  $("simStudentSelect").disabled = false;
   $("simLoginSelect").innerHTML = opts;
+  $("simLoginSelect").disabled = false;
+  $("btnSimSignIn").disabled = false;
 }
 
 async function loadLocalStudent(studentId) {
@@ -540,10 +597,41 @@ function restoreAppealFormDraft(draft) {
 
 async function refreshPortalMetadataSilently(trigger = "focus") {
   if (state.refreshInFlight || state.busy || dragSourceIdx !== null) return;
-  if (!state.student) return;
 
   if (state.mode === "local") {
-    if (!state.simStudentId) return;
+    if (!state.student || !state.simStudentId) {
+      state.refreshInFlight = true;
+      try {
+        const hadRoster = state.simRoster.length > 0;
+        const picker = await apiJson("/api/student-portal/roster-picker").catch(() => null);
+        if (!picker || !Array.isArray(picker.students)) return;
+        state.simRoster = picker.students;
+        state.config = picker.config || null;
+        populateSimPickers();
+        if (state.simRoster.length === 0) {
+          showLocalEmptyState();
+          return;
+        }
+        $("simStageSelect").value = (state.config && state.config.stage) ? state.config.stage : "closed";
+        if (state.config && state.config.schoolYear) {
+          $("schoolYearSubtitle").textContent = state.config.schoolYear;
+          $("schoolYearSubtitle").hidden = false;
+        } else {
+          $("schoolYearSubtitle").hidden = true;
+        }
+        const params = new URLSearchParams(window.location.search);
+        if (!hadRoster && params.get("signedOut") !== "1") {
+          await loadLocalStudent(state.simRoster[0].studentId);
+        } else if (!hadRoster) {
+          setOnlyView("signInView");
+        }
+      } catch (_) {
+        // Ignore transient refresh failures in empty/signed-out simulator view
+      } finally {
+        state.refreshInFlight = false;
+      }
+      return;
+    }
     state.refreshInFlight = true;
     try {
       const prevFingerprint = buildLocalPayloadFingerprint({
@@ -572,10 +660,15 @@ async function refreshPortalMetadataSilently(trigger = "focus") {
       } catch (err) {
         if (err && err.status === 404) {
           const picker = await apiJson("/api/student-portal/roster-picker").catch(() => null);
-          if (picker && Array.isArray(picker.students) && picker.students.length > 0) {
+          if (picker && Array.isArray(picker.students)) {
             state.simRoster = picker.students;
+            state.config = picker.config || null;
             populateSimPickers();
-            await loadLocalStudent(picker.students[0].studentId);
+            if (picker.students.length > 0) {
+              await loadLocalStudent(picker.students[0].studentId);
+            } else {
+              showLocalEmptyState();
+            }
           }
         }
         return;
@@ -628,6 +721,8 @@ async function refreshPortalMetadataSilently(trigger = "focus") {
     }
     return;
   }
+
+  if (!state.student) return;
 
   if (state.mode === "firebase" && state.fb) {
     const now = Date.now();
@@ -2397,10 +2492,13 @@ function wireEvents() {
   $("simStageSelect").addEventListener("change", async (e) => {
     const stage = e.target.value;
     try {
-      await apiJson("/api/student-portal/stage", {
+      const resp = await apiJson("/api/student-portal/stage", {
         method: "POST",
         body: JSON.stringify({ stage }),
       });
+      if (resp && resp.config) {
+        state.config = resp.config;
+      }
       if (state.simStudentId) {
         await loadLocalStudent(state.simStudentId);
       }

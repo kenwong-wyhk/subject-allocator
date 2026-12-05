@@ -643,8 +643,6 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         # --- Local Student Portal Simulator GET endpoints ---
         if path == "/api/student-portal/roster-picker":
             store = self._portal_store()
-            if not store.is_initialized or not store.list_docs("students"):
-                _seed_local_portal_sample(store)
             students = sorted(
                 store.list_docs("students"),
                 key=lambda s: (str(s.get("class") or ""), int(s.get("num") or 0), str(s.get("studentId") or "")),
@@ -652,6 +650,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             payload = {
                 "config": strip_for_json(store.get_doc("config/public")),
                 "students": students,
+                "is_initialized": store.is_initialized,
             }
             assert_outbound_safe(payload, context="student-portal/roster-picker")
             self._send_json(payload)
@@ -659,8 +658,6 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
 
         if path == "/api/student-portal/me":
             store = self._portal_store()
-            if not store.is_initialized or not store.list_docs("students"):
-                _seed_local_portal_sample(store)
             sid = str(qs.get("student_id", [""])[0]).strip()
             if not sid:
                 self._send_json({"error": "Missing student_id query parameter."}, status=HTTPStatus.BAD_REQUEST)
@@ -1482,7 +1479,8 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
     def _handle_portal_status(self) -> None:
         body = self._read_json_body()
         client = self._resolve_portal_client(body)
-        if isinstance(client, LocalPortalStore) and not client.is_initialized and body.get("auto_seed_sample"):
+        auto_seed_sample = body.get("auto_seed_sample", False) is True
+        if isinstance(client, LocalPortalStore) and not client.is_initialized and auto_seed_sample:
             _seed_local_portal_sample(client)
         roster_students = body.get("students")
         res = fetch_submission_status(client, roster_students=roster_students)
@@ -1668,11 +1666,6 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         if stage not in VALID_PORTAL_STAGES:
             raise ValueError(f"Invalid stage '{stage}'.")
         store = self._portal_store()
-        _seed_local_portal_sample(
-            store,
-            include_results=(stage in ("round1_published", "stage2_open", "final_published")),
-            include_final=(stage == "final_published"),
-        )
         cfg = store.get_doc("config/public") or {}
         cfg["stage"] = stage
         saved = store.patch_doc("config/public", sanitize_public_config_doc(cfg))
@@ -1704,11 +1697,17 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
 
     def _handle_student_portal_reset_sample(self) -> None:
         body = self._read_json_body()
-        raw_offered = body.get("offeredSubjects") if "offeredSubjects" in body else body.get("offered_subjects")
-        offered_override = normalize_offered_subjects(raw_offered) if isinstance(raw_offered, list) else None
         store = self._portal_store()
         store.reset()
-        _seed_local_portal_sample(store, offered_subjects=offered_override)
+        if body.get("seed_sample", False) is True:
+            raw_offered = body.get("offeredSubjects") if "offeredSubjects" in body else body.get("offered_subjects")
+            offered_override = normalize_offered_subjects(raw_offered) if isinstance(raw_offered, list) else None
+            _seed_local_portal_sample(
+                store,
+                include_results=bool(body.get("include_results", False)),
+                include_final=bool(body.get("include_final", False)),
+                offered_subjects=offered_override,
+            )
         self._send_json({"ok": True, "status": fetch_submission_status(store)})
 
 
@@ -1731,9 +1730,6 @@ def create_server(
         srv.portal_backups_dir = portal_backups_dir  # type: ignore[attr-defined]
     if local_portal is not None:
         srv.local_portal = local_portal  # type: ignore[attr-defined]
-    target_store = local_portal if local_portal is not None else _DEFAULT_LOCAL_PORTAL
-    if not target_store.is_initialized:
-        _seed_local_portal_sample(target_store)
     return srv
 
 

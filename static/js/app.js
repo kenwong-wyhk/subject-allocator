@@ -5021,7 +5021,7 @@ function renderPortalStatus(data, statusTarget = state.portal.target) {
 
   const classBody = $("portalClassProgressBody");
   if (!data.by_class || data.by_class.length === 0) {
-    classBody.innerHTML = `<tr><td colspan="4" class="muted-cell">No student roster pushed yet.</td></tr>`;
+    classBody.innerHTML = `<tr><td colspan="4" class="muted-cell">No roster loaded.</td></tr>`;
   } else {
     classBody.innerHTML = data.by_class
       .map(
@@ -5050,7 +5050,7 @@ function renderPortalStatus(data, statusTarget = state.portal.target) {
     missBody.innerHTML =
       data.total_roster > 0
         ? `<tr><td colspan="5" class="muted-cell">All ${data.total_roster} students have submitted!</td></tr>`
-        : `<tr><td colspan="5" class="muted-cell">No roster pushed yet.</td></tr>`;
+        : `<tr><td colspan="5" class="muted-cell">No roster loaded.</td></tr>`;
   } else {
     missBody.innerHTML = missing
       .map(
@@ -5278,9 +5278,7 @@ async function handlePortalRefreshStatus(silent = false) {
   if (!silent) clearAlert();
   const reqTarget = state.portal.target;
   try {
-    const data = await portalApiPost("/api/portal/status", {
-      auto_seed_sample: false,
-    });
+    const data = await portalApiPost("/api/portal/status", {});
     renderPortalStatus(data, reqTarget);
   } catch (err) {
     if (!silent) showAlert("Could not fetch portal progress", err.message);
@@ -5871,24 +5869,6 @@ function init() {
   $("btnPortalPublishFinal").addEventListener("click", handlePortalPublishFinal);
   $("btnSimSeedStage1").addEventListener("click", () => handleSimSeedDemo("stage1"));
   $("btnSimSeedStage2").addEventListener("click", () => handleSimSeedDemo("stage2"));
-  $("btnSimReset").addEventListener("click", async () => {
-    try {
-      const stage1Offered = getStage1OfferedSubjects();
-      const payload = stage1Offered !== null ? { offeredSubjects: stage1Offered } : {};
-      const res = await apiJson("/api/student-portal/reset-sample", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-      renderPortalStatus(res.status, "simulator");
-      if (res.status && res.status.config && Array.isArray(res.status.config.offeredSubjects)) {
-        state.portal.lastSyncedLocalOfferedKey = JSON.stringify(res.status.config.offeredSubjects);
-      }
-      broadcastPortalChange("reset");
-      showPortalFeedback("Simulator reset", "Clean sample roster restored.");
-    } catch (err) {
-      showAlert("Reset failed", err.message);
-    }
-  });
 
   // Apply initial stage visibility
   setActiveStage(state.activeStage, false);

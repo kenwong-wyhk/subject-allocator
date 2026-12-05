@@ -66,7 +66,7 @@ from allocator.parsers import (
 )
 from allocator.sample_data import generate_sample_csvs
 from allocator.solver import solve_scenarios
-from app import create_server
+from app import _seed_local_portal_sample, create_server
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -843,9 +843,119 @@ class TestLocalStudentPortalAndTeacherApi(unittest.TestCase):
         reloaded = json.loads(raw.decode("utf-8"))
         self.assertEqual(reloaded["firebaseConfig"]["projectId"], "wyhk-local-test")
 
+    def test_fresh_server_defaults_to_empty_no_auto_seed(self) -> None:
+        fresh_store = LocalPortalStore()
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            srv = create_server(
+                "127.0.0.1",
+                0,
+                quiet=True,
+                portal_config_path=td_path / ".portal_config.json",
+                portal_backups_dir=td_path / "portal_backups",
+                local_portal=fresh_store,
+            )
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+
+            def _get_json(path: str) -> tuple[int, dict[str, Any]]:
+                with urllib.request.urlopen(f"{base}{path}", timeout=10) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+
+            def _post_json(path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+                req = urllib.request.Request(
+                    f"{base}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+
+            try:
+                # Fresh server starts completely empty
+                self.assertFalse(fresh_store.is_initialized)
+                self.assertEqual(fresh_store.list_docs("students"), [])
+
+                code, cfg = _get_json("/api/portal/config")
+                self.assertEqual(code, 200)
+                self.assertFalse(cfg["simulatorInitialized"])
+                self.assertEqual(cfg["simulatorRosterCount"], 0)
+                self.assertEqual(cfg["simulatorSubmissionsCount"], 0)
+                self.assertEqual(cfg["simulatorAppealsCount"], 0)
+                self.assertEqual(cfg["simulatorResultsCount"], 0)
+                self.assertEqual(cfg["simulatorStage"], "closed")
+                self.assertEqual(cfg["simulatorOfferedSubjects"], [])
+
+                # POST /api/portal/status (as Student portal tab calls on open) never auto-seeds
+                for body in ({}, {"target": "simulator"}, {"target": "simulator", "auto_seed_sample": False}):
+                    code, st = _post_json("/api/portal/status", body)
+                    self.assertEqual(code, 200)
+                    self.assertEqual(st["total_roster"], 0)
+                    self.assertEqual(st["submitted_count"], 0)
+                    self.assertEqual(st["pending_count"], 0)
+                    self.assertEqual(st["appeals_count"], 0)
+                    self.assertIsNone(st["config"])
+                    self.assertFalse(fresh_store.is_initialized)
+
+                # GET /api/student-portal/roster-picker (/student bootstrap) returns empty roster
+                code, picker = _get_json("/api/student-portal/roster-picker")
+                self.assertEqual(code, 200)
+                self.assertEqual(picker["students"], [])
+                self.assertIsNone(picker["config"])
+                self.assertFalse(picker["is_initialized"])
+                self.assertFalse(fresh_store.is_initialized)
+
+                # GET /api/student-portal/me returns 404 without auto-seeding
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    _get_json("/api/student-portal/me?student_id=260001")
+                self.assertEqual(ctx.exception.code, 404)
+                ctx.exception.close()
+                self.assertFalse(fresh_store.is_initialized)
+
+                # POST /api/student-portal/stage only flips config/public.stage without seeding students/results
+                code, stg = _post_json("/api/student-portal/stage", {"stage": "stage2_open"})
+                self.assertEqual(code, 200)
+                self.assertEqual(stg["config"]["stage"], "stage2_open")
+                self.assertEqual(fresh_store.list_docs("students"), [])
+                self.assertEqual(fresh_store.list_docs("results"), [])
+
+                # Explicit seed_sample=True seeds 120 sample students; plain reset returns to empty
+                code, seeded = _post_json("/api/student-portal/reset-sample", {"seed_sample": True})
+                self.assertEqual(code, 200)
+                self.assertEqual(seeded["status"]["total_roster"], 120)
+
+                code, cleared = _post_json("/api/student-portal/reset-sample", {})
+                self.assertEqual(code, 200)
+                self.assertEqual(cleared["status"]["total_roster"], 0)
+                self.assertEqual(cleared["status"]["submitted_count"], 0)
+                self.assertFalse(fresh_store.is_initialized)
+
+                # Verify UI guards: no auto_seed_sample: true, no redundant btnSimReset, empty view present
+                index_html = (REPO_ROOT / "static" / "index.html").read_text(encoding="utf-8")
+                app_js = (REPO_ROOT / "static" / "js" / "app.js").read_text(encoding="utf-8")
+                student_html = (REPO_ROOT / "firebase" / "public" / "index.html").read_text(encoding="utf-8")
+                self.assertNotIn("btnSimReset", index_html)
+                self.assertIn("btnPortalClear", index_html)
+                self.assertNotIn("auto_seed_sample: true", app_js)
+                self.assertIn("simEmptyView", student_html)
+                self.assertIn("No students in Simulator", student_html)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=3)
+
     def test_simulator_student_flow_and_rule_enforcement(self) -> None:
         self.store.reset()
-        # 1. Roster picker auto-seeds sanitized sample cohort
+        # 1. Roster picker stays empty until sample cohort is explicitly seeded
+        status, raw, _ = self._get("/api/student-portal/roster-picker")
+        self.assertEqual(status, 200)
+        empty_picker = json.loads(raw.decode("utf-8"))
+        self.assertEqual(empty_picker["students"], [])
+        self.assertFalse(empty_picker["is_initialized"])
+
+        self._post_json("/api/student-portal/reset-sample", {"seed_sample": True})
         status, raw, _ = self._get("/api/student-portal/roster-picker")
         self.assertEqual(status, 200)
         picker = json.loads(raw.decode("utf-8"))
@@ -899,7 +1009,8 @@ class TestLocalStudentPortalAndTeacherApi(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 403)
         ctx.exception.close()
 
-        # 6. Switch to stage2_open (auto-seeds sanitized Round 1 results)
+        # 6. Explicitly seed sanitized Round 1 results and switch to stage2_open
+        _seed_local_portal_sample(self.store, include_results=True)
         self._post_json("/api/student-portal/stage", {"stage": "stage2_open"})
         _, me_raw, _ = self._get(f"/api/student-portal/me?student_id={sid}")
         me = json.loads(me_raw.decode("utf-8"))
@@ -1424,7 +1535,13 @@ class TestOfferedSubjectsExclusionSync(unittest.TestCase):
                 return resp.status, json.loads(resp.read().decode("utf-8"))
 
         try:
-            # 1. Fresh server startup initializes LocalPortalStore offeredSubjects matching defaults
+            # 1. Fresh server startup leaves LocalPortalStore empty until explicitly seeded
+            self.assertFalse(store.is_initialized)
+            cfg_empty = get_json("/api/portal/config")
+            self.assertEqual(cfg_empty["simulatorRosterCount"], 0)
+            self.assertEqual(cfg_empty["simulatorOfferedSubjects"], [])
+
+            post_json("/api/student-portal/reset-sample", {"seed_sample": True})
             self.assertTrue(store.is_initialized)
             cfg_resp = get_json("/api/portal/config")
             self.assertEqual(cfg_resp["simulatorOfferedSubjects"], self.ALL_10)
@@ -1485,8 +1602,9 @@ class TestOfferedSubjectsExclusionSync(unittest.TestCase):
             me_restored = get_json(f"/api/student-portal/me?student_id={sid}")
             self.assertEqual(me_restored["submission"]["ranks"], [2, 4, 9, 1, 5, 6, 7, 8, 3, 10])
 
-            # 5. Stage 2 preview auto-seed aligns offeredSubjects to 9-subject baseline (no VA) & blocks VA appeal
+            # 5. Explicit Stage 2 sample seed aligns offeredSubjects to 9-subject baseline (no VA) & blocks VA appeal
             store.reset()
+            post_json("/api/student-portal/reset-sample", {"seed_sample": True, "include_results": True})
             post_json("/api/student-portal/stage", {"stage": "stage2_open"})
             me_s2 = get_json(f"/api/student-portal/me?student_id={sid}")
             self.assertNotIn("VA", me_s2["config"]["offeredSubjects"])
