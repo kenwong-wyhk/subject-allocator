@@ -630,6 +630,40 @@ function handleAddExcludedStudent() {
   updateHeaderStatus();
 }
 
+function getF4PrimaryCount() {
+  const k = Math.max(1, (state.blockNames && state.blockNames.length) || 3);
+  const ext3Raw = ($("f4Ext3Input") ? $("f4Ext3Input").value : "").trim();
+  const ext3Items = ext3Raw
+    ? ext3Raw
+        .split(/[,;]+/)
+        .map((x) => x.trim())
+        .filter((x) => x && !/^none$/i.test(x))
+    : [];
+  return {
+    primaryCount: Math.max(1, k - ext3Items.length),
+    ext3Items,
+  };
+}
+
+function updateF4RankHighlights() {
+  const grid = $("f4RanksGrid");
+  if (!grid) return;
+  const { primaryCount, ext3Items } = getF4PrimaryCount();
+  const label = $("f4RanksLabel");
+  if (label) {
+    label.textContent = ext3Items.length
+      ? `Preference order across offered subjects (1 = highest; Top ${primaryCount} in-school highlighted + External 3rd: ${ext3Items.join(", ")})`
+      : `Preference order across offered subjects (1 = highest; Top ${primaryCount} in-school highlighted)`;
+  }
+  grid.querySelectorAll(".f4-rank-cell").forEach((cell) => {
+    const inp = cell.querySelector("input[data-f4-subj-idx]");
+    const rv = inp ? parseInt(inp.value, 10) : NaN;
+    const isPrimary = Number.isInteger(rv) && rv >= 1 && rv <= primaryCount;
+    cell.classList.toggle("f4-rank-cell--primary", isPrimary);
+    cell.dataset.tier = isPrimary ? "primary" : "reserve";
+  });
+}
+
 function renderF4RanksGrid(presetRanks = null) {
   if (!state.cohort) return;
   const grid = $("f4RanksGrid");
@@ -656,6 +690,10 @@ function renderF4RanksGrid(presetRanks = null) {
       `;
     })
     .join("");
+  grid.querySelectorAll("input[data-f4-subj-idx]").forEach((inp) => {
+    inp.addEventListener("input", updateF4RankHighlights);
+  });
+  updateF4RankHighlights();
 }
 
 function renderOrderPriorityHint() {
@@ -997,6 +1035,7 @@ function handleBlockCountChange() {
   renderSubjectsConfigTable();
   updateScoringTargetLabels();
   updateCapacitySummary();
+  updateF4RankHighlights();
 }
 
 function renderSubjectsConfigTable() {
@@ -3590,6 +3629,7 @@ function init() {
   $("btnAddExcluded").addEventListener("click", handleAddExcludedStudent);
   $("btnAddF4Repeater").addEventListener("click", handleSaveF4Repeater);
   $("btnCancelF4Edit").addEventListener("click", cancelF4Edit);
+  $("f4Ext3Input").addEventListener("input", updateF4RankHighlights);
 
   $("orderFormatSelect").addEventListener("change", () => {
     if (state.orderRawFile) parseOrderFromSource(state.orderRawFile);

@@ -1342,8 +1342,18 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-3xs);
+  padding: var(--space-2xs);
+  border-radius: var(--radius-input);
+  border: var(--rule-hair) solid transparent;
   font-size: var(--text-xs);
   color: var(--color-ink-2);
+}
+
+.f4-rank-cell--primary {
+  background: color-mix(in oklab, var(--color-accent-soft) 45%, var(--color-surface));
+  border-color: var(--color-accent);
+  color: var(--color-ink);
+  font-weight: 500;
 }
 
 .f4-rank-cell input {

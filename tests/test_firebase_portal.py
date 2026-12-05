@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -949,6 +951,167 @@ class TestFirebaseProjectConfigAndRules(unittest.TestCase):
         gi = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
         for pat in (".portal_config.json", "firebase/public/firebase-config.js", "firebase/.firebaserc", "portal_backups/"):
             self.assertIn(pat, gi)
+
+
+class TestDynamicPrimaryRankerHighlight(unittest.TestCase):
+    """Verify dynamic Top-2 vs Top-3 primary highlighting for External 3rd/4th electives."""
+
+    def test_student_js_primary_highlight_and_print_slip_via_node(self) -> None:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "Node.js is required to execute student.js module tests")
+        student_js_uri = (REPO_ROOT / "firebase" / "public" / "js" / "student.js").resolve().as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+import {{
+  normalizeExternalChoice,
+  getBaseInSchoolBlocks,
+  getPrimaryChoiceCount,
+  describePrimaryHighlight,
+  classifyRankRow,
+  buildChoicePrintSlipMarkup,
+}} from {json.dumps(student_js_uri)};
+
+// normalizeExternalChoice
+assert.equal(normalizeExternalChoice(""), "");
+assert.equal(normalizeExternalChoice("None"), "");
+assert.equal(normalizeExternalChoice("  none  "), "");
+assert.equal(normalizeExternalChoice(null), "");
+assert.equal(normalizeExternalChoice(" Music "), "Music");
+
+// Default 3 in-school blocks
+assert.equal(getBaseInSchoolBlocks(null), 3);
+assert.equal(getPrimaryChoiceCount("", null, 10), 3);
+assert.equal(getPrimaryChoiceCount("None", null, 10), 3);
+assert.equal(getPrimaryChoiceCount("Music", null, 10), 2);
+assert.equal(getPrimaryChoiceCount("ERS", null, 10), 2);
+assert.equal(getPrimaryChoiceCount("PE", null, 10), 2);
+
+// Custom configured inSchoolBlocks
+assert.equal(getPrimaryChoiceCount("", {{ inSchoolBlocks: 4 }}, 10), 4);
+assert.equal(getPrimaryChoiceCount("Music", {{ inSchoolBlocks: 4 }}, 10), 3);
+assert.equal(getPrimaryChoiceCount("", {{ inSchoolBlocks: 3 }}, 2), 2);
+
+// External 3rd -> Top 2 highlighted, 3rd..10th reserve
+const ext3Info = describePrimaryHighlight("ERS", {{}}, 10, "");
+assert.equal(ext3Info.primaryCount, 2);
+assert.equal(ext3Info.hasExternal3rd, true);
+assert.equal(ext3Info.tierLabel, "Top 2");
+assert.equal(ext3Info.pillLabel, "Top 2 in-school + ERS");
+assert.ok(ext3Info.rankerCaption.includes("Top 2 in-school electives"));
+assert.ok(ext3Info.rankerCaption.includes("External 3rd: ERS"));
+assert.ok(ext3Info.rankerCaption.includes("3rd to 10th"));
+assert.ok(ext3Info.dividerLabel.includes("3rd to 10th"));
+assert.equal(ext3Info.slipPrimaryNote, "Top-2 in-school choice");
+assert.equal(ext3Info.receiptLoadLabel, "Top 2 in-school electives (+ External 3rd: ERS)");
+
+assert.deepEqual(classifyRankRow(1, ext3Info.primaryCount), {{ isPrimary: true, isReserve: false, tier: "primary" }});
+assert.deepEqual(classifyRankRow(2, ext3Info.primaryCount), {{ isPrimary: true, isReserve: false, tier: "primary" }});
+assert.deepEqual(classifyRankRow(3, ext3Info.primaryCount), {{ isPrimary: false, isReserve: true, tier: "reserve" }});
+
+// External 4th ONLY -> keeps Top 3 highlighted!
+const ext4Only = describePrimaryHighlight("", {{}}, 10, "VA");
+assert.equal(ext4Only.primaryCount, 3);
+assert.equal(ext4Only.hasExternal3rd, false);
+assert.equal(ext4Only.tierLabel, "Top 3");
+assert.ok(ext4Only.rankerCaption.includes("Top 3 in-school electives"));
+assert.ok(ext4Only.rankerCaption.includes("4th to 10th"));
+assert.equal(ext4Only.slipPrimaryNote, "Top-3 in-school choice");
+assert.equal(classifyRankRow(3, ext4Only.primaryCount).isPrimary, true);
+assert.equal(classifyRankRow(4, ext4Only.primaryCount).isReserve, true);
+
+// Clearing External 3rd back to None restores Top 3
+const restored = describePrimaryHighlight("None", {{}}, 10, "");
+assert.equal(restored.primaryCount, 3);
+assert.equal(restored.tierLabel, "Top 3");
+
+// Both External 3rd + External 4th -> Top 2 highlighted, both noted in receipt
+const bothExt = describePrimaryHighlight("Music", {{}}, 10, "VA");
+assert.equal(bothExt.primaryCount, 2);
+assert.ok(bothExt.receiptLoadLabel.includes("External 3rd: Music"));
+assert.ok(bothExt.receiptLoadLabel.includes("External 4th: VA"));
+
+// Printable Parent Sign-Off Slip markup checks
+const offered = ["Phy", "Chem", "Bio", "Econ", "BAFS", "Geog", "Hist", "C.Hist", "ICT", "VA"];
+const student = {{ studentId: "260003", class: "3A", num: 3, name: "Wong Wing Kit", chiName: "黃永傑", email: "s260003@wahyan.edu.hk" }};
+const slipExt3 = buildChoicePrintSlipMarkup({{
+  student,
+  config: {{ schoolYear: "2026-2027", offeredSubjects: offered }},
+  submission: {{ ranks: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], external3rd: "ERS", external4th: "", mathModule: "M1", submittedAt: "2026-12-05T02:00:00Z" }},
+}});
+assert.equal((slipExt3.match(/slip-row--primary/g) || []).length, 2);
+assert.equal((slipExt3.match(/slip-row--reserve/g) || []).length, 8);
+assert.ok(slipExt3.includes("Top-2 in-school choice"));
+assert.ok(!slipExt3.includes("Top-3 in-school choice"));
+assert.ok(slipExt3.includes("Top 2 in-school electives (+ External 3rd: ERS)"));
+
+const slipExt4 = buildChoicePrintSlipMarkup({{
+  student,
+  config: {{ schoolYear: "2026-2027", offeredSubjects: offered }},
+  submission: {{ ranks: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], external3rd: "", external4th: "VA", mathModule: "M2", submittedAt: "2026-12-05T02:00:00Z" }},
+}});
+assert.equal((slipExt4.match(/slip-row--primary/g) || []).length, 3);
+assert.equal((slipExt4.match(/slip-row--reserve/g) || []).length, 7);
+assert.ok(slipExt4.includes("Top-3 in-school choice"));
+assert.ok(!slipExt4.includes("Top-2 in-school choice"));
+
+const slipDraft = buildChoicePrintSlipMarkup({{
+  student,
+  config: {{ schoolYear: "2026-2027", offeredSubjects: offered }},
+  submission: {{ external3rd: "Music", external4th: "", mathModule: "" }},
+  orderedSubjects: offered,
+}});
+assert.ok(slipDraft.includes("Not submitted yet"));
+assert.equal((slipDraft.match(/slip-row--primary/g) || []).length, 2);
+console.log("NODE_PRIMARY_HIGHLIGHT_OK");
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node assertion failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
+        self.assertIn("NODE_PRIMARY_HIGHLIGHT_OK", proc.stdout)
+
+    def test_audit_log_summary_and_ui_wiring_top2_vs_top3(self) -> None:
+        # 1. LocalPortalStore audit logs record Top 2 when External 3rd is selected vs Top 3 otherwise
+        store = LocalPortalStore()
+        subjects = ["Phy", "Chem", "Bio", "Econ", "ICT"]
+        push_portal_config(store, {"schoolYear": "2026-2027", "offeredSubjects": subjects, "stage": "stage1_open"})
+        push_roster(store, [{"id_str": "260001", "class": "3A", "num": 1, "name": "Test Student", "chi_name": "測試"}])
+
+        store.student_submit_stage1(
+            "260001",
+            {"ranks": [1, 2, 3, 4, 5], "external3rd": "ERS", "external4th": ""},
+        )
+        logs = store.list_docs("auditLogs")
+        self.assertIn("Top 2 in-school: Phy, Chem | Ext3: ERS", logs[0]["summary"])
+
+        store.student_submit_stage1(
+            "260001",
+            {"ranks": [1, 2, 3, 4, 5], "external3rd": "None", "external4th": "VA"},
+        )
+        logs = sorted(store.list_docs("auditLogs"), key=lambda x: x["createdAt"])
+        self.assertIn("Top 3 in-school: Phy, Chem, Bio | Ext4: VA", logs[-1]["summary"])
+
+        # 2. Static markup, CSS classes, and interactive event wiring checks
+        stu_html = (REPO_ROOT / "firebase" / "public" / "index.html").read_text(encoding="utf-8")
+        for tok in ("rankTierBanner", "rankTierPill", "rankTierCaption", "ext3Select", "ext4Select", "rankList"):
+            self.assertIn(tok, stu_html)
+
+        stu_css = (REPO_ROOT / "firebase" / "public" / "css" / "student.css").read_text(encoding="utf-8")
+        self.assertIn(".rank-row--primary", stu_css)
+        self.assertIn(".rank-row--reserve", stu_css)
+        self.assertIn(".rank-divider", stu_css)
+        self.assertIn(".slip-row--primary", stu_css)
+        self.assertNotIn(".rank-row--top3", stu_css)
+
+        app_js = (REPO_ROOT / "static" / "js" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("updateF4RankHighlights", app_js)
+        self.assertIn('$("f4Ext3Input").addEventListener("input", updateF4RankHighlights)', app_js)
+
+        app_css = (REPO_ROOT / "static" / "css" / "app.css").read_text(encoding="utf-8")
+        self.assertIn(".f4-rank-cell--primary", app_css)
 
 
 if __name__ == "__main__":

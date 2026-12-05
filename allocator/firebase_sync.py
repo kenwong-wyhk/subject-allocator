@@ -1136,9 +1136,17 @@ class LocalPortalStore:
         }
         self.patch_doc(f"submissions/{stu['studentId']}", doc)
 
-        top3 = [
+        base_blocks_raw = pub.get("inSchoolBlocks") or pub.get("blockCount") or 3
+        try:
+            base_blocks = int(base_blocks_raw)
+        except (TypeError, ValueError):
+            base_blocks = 3
+        if base_blocks < 1 or base_blocks > 5:
+            base_blocks = 3
+        primary_k = min(m, max(1, base_blocks - 1) if ext3 else base_blocks)
+        top_choices = [
             subjects[idx]
-            for r in range(1, min(4, m + 1))
+            for r in range(1, primary_k + 1)
             for idx, val in enumerate(int_ranks)
             if val == r
         ]
@@ -1149,7 +1157,7 @@ class LocalPortalStore:
                 "email": stu["email"],
                 "action": "stage1_update" if existing else "stage1_submit",
                 "stage": "stage1_open",
-                "summary": f"Top choices: {', '.join(top3)}"
+                "summary": f"Top {primary_k} in-school: {', '.join(top_choices)}"
                 + (f" | Ext3: {ext3}" if ext3 else "")
                 + (f" | Ext4: {ext4}" if ext4 else ""),
                 "createdAt": now,

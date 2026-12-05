@@ -521,8 +521,125 @@ function renderWorkspace() {
 }
 
 // ---------------------------------------------------------------------------
-// Stage 1: Error-Proof Preference Ranker
+// Stage 1: Error-Proof Preference Ranker & Dynamic Primary/Reserve Highlight
 // ---------------------------------------------------------------------------
+
+export function normalizeExternalChoice(rawVal) {
+  const txt = String(rawVal ?? "").trim();
+  if (!txt || /^none$/i.test(txt)) return "";
+  return txt;
+}
+
+export function getBaseInSchoolBlocks(config = null) {
+  const raw =
+    config &&
+    (config.inSchoolBlocks ?? config.in_school_blocks ?? config.blockCount ?? config.n_blocks);
+  const parsed = Number(raw);
+  if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 5) {
+    return parsed;
+  }
+  return 3;
+}
+
+export function getPrimaryChoiceCount(external3rd, config = null, offeredCount = null) {
+  const baseBlocks = getBaseInSchoolBlocks(config);
+  const ext3 = normalizeExternalChoice(external3rd);
+  const rawCount = ext3 ? Math.max(1, baseBlocks - 1) : baseBlocks;
+  if (offeredCount !== null && offeredCount !== undefined) {
+    const m = Number(offeredCount);
+    if (Number.isInteger(m) && m > 0) {
+      return Math.min(rawCount, m);
+    }
+  }
+  return rawCount;
+}
+
+export function describePrimaryHighlight(external3rd, config = null, offeredCount = null, external4th = "") {
+  const baseBlocks = getBaseInSchoolBlocks(config);
+  const ext3 = normalizeExternalChoice(external3rd);
+  const ext4 = normalizeExternalChoice(external4th);
+  const hasExternal3rd = Boolean(ext3);
+  const primaryCount = getPrimaryChoiceCount(ext3, config, offeredCount);
+  const m = offeredCount !== null && offeredCount !== undefined ? Number(offeredCount) : null;
+  const hasReserve = m === null ? true : primaryCount < m;
+  const reserveRange =
+    m !== null && primaryCount + 1 < m
+      ? `${rankOrdinal(primaryCount + 1)} to ${rankOrdinal(m)}`
+      : `${rankOrdinal(primaryCount + 1)} and below`;
+
+  const pillLabel = hasExternal3rd
+    ? `Top ${primaryCount} in-school + ${ext3}`
+    : `Top ${primaryCount} in-school`;
+
+  const tierLabel = `Top ${primaryCount}`;
+  const ext3Suffix = hasExternal3rd
+    ? ` (+ External 3rd: ${ext3}, 1 free study block)`
+    : "";
+  const ext4Suffix = ext4 ? ` (+ External 4th: ${ext4})` : "";
+
+  const rankerCaption = hasExternal3rd
+    ? `Top ${primaryCount} in-school electives highlighted${ext3Suffix}.${hasReserve ? ` Ranks ${reserveRange} are reserve / backup choices.` : ""}`
+    : `Top ${primaryCount} in-school electives highlighted${ext4Suffix}.${hasReserve ? ` Ranks ${reserveRange} are reserve / backup choices.` : ""}`;
+
+  const dividerLabel = `Reserve / backup choices (${reserveRange})`;
+  const dividerExtLabel = hasExternal3rd
+    ? `External 3rd: ${ext3} (1 free study block)`
+    : "";
+
+  const receiptLoadLabel = hasExternal3rd
+    ? `Top ${primaryCount} in-school electives (+ External 3rd: ${ext3})${ext4Suffix}`
+    : `Top ${primaryCount} in-school electives${ext4Suffix}`;
+
+  const slipPrimaryNote = `Top-${primaryCount} in-school choice`;
+  const slipReserveNote = "Reserve / backup";
+
+  return {
+    baseBlocks,
+    primaryCount,
+    ext3,
+    ext4,
+    hasExternal3rd,
+    hasReserve,
+    pillLabel,
+    tierLabel,
+    rankerCaption,
+    dividerLabel,
+    dividerExtLabel,
+    receiptLoadLabel,
+    slipPrimaryNote,
+    slipReserveNote,
+  };
+}
+
+export function classifyRankRow(rankNum, primaryCount) {
+  const isPrimary = rankNum <= primaryCount;
+  return {
+    isPrimary,
+    isReserve: !isPrimary,
+    tier: isPrimary ? "primary" : "reserve",
+  };
+}
+
+function getCurrentExternal3rd() {
+  const el = $("ext3Select");
+  if (el) return normalizeExternalChoice(el.value);
+  return normalizeExternalChoice(state.submission && state.submission.external3rd);
+}
+
+function getCurrentExternal4th() {
+  const el = $("ext4Select");
+  if (el) return normalizeExternalChoice(el.value);
+  return normalizeExternalChoice(state.submission && state.submission.external4th);
+}
+
+function getOrderedSubjectsForSubmission(submission, offered) {
+  if (submission && Array.isArray(submission.ranks) && submission.ranks.length === offered.length) {
+    return offered
+      .map((subj, idx) => ({ subj, rank: Number(submission.ranks[idx]) }))
+      .sort((a, b) => a.rank - b.rank);
+  }
+  return state.orderedSubjects.map((subj, idx) => ({ subj, rank: idx + 1 }));
+}
 
 function initOrderedSubjectsFromState() {
   const offered = Array.isArray(state.config && state.config.offeredSubjects)
@@ -582,26 +699,36 @@ function renderStage1Ranker() {
   $("mathModuleSelect").value = (state.submission && state.submission.mathModule) || "";
   $("mathModuleSelect").disabled = expired;
 
-  const ext3Opts = Array.isArray(cfg.external3rdOptions) ? cfg.external3rdOptions : ["Music", "ERS", "PE"];
+  const baseBlocks = getBaseInSchoolBlocks(cfg);
+  const reducedBlocks = Math.max(1, baseBlocks - 1);
+  const ext3Opts = Array.isArray(cfg.external3rdOptions) ? [...cfg.external3rdOptions] : ["Music", "ERS", "PE"];
+  const savedExt3 = normalizeExternalChoice(state.submission && state.submission.external3rd);
+  if (savedExt3 && !ext3Opts.includes(savedExt3)) ext3Opts.push(savedExt3);
   $("ext3Select").innerHTML =
-    `<option value="">None (take 3 in-school electives)</option>` +
-    ext3Opts.map((o) => `<option value="${escapeHtml(o)}">${escapeHtml(o)} (as 3rd elective — 1 free block)</option>`).join("");
-  $("ext3Select").value = (state.submission && state.submission.external3rd) || "";
+    `<option value="">None (take ${baseBlocks} in-school electives)</option>` +
+    ext3Opts.map((o) => `<option value="${escapeHtml(o)}">${escapeHtml(o)} (as 3rd elective: ${reducedBlocks} in-school + 1 free block)</option>`).join("");
+  $("ext3Select").value = savedExt3;
   $("ext3Select").disabled = expired;
 
-  const ext4Opts = Array.isArray(cfg.external4thOptions) ? cfg.external4thOptions : ["VA", "Music", "ERS", "PE"];
+  const ext4Opts = Array.isArray(cfg.external4thOptions) ? [...cfg.external4thOptions] : ["VA", "Music", "ERS", "PE"];
+  const savedExt4 = normalizeExternalChoice(state.submission && state.submission.external4th);
+  if (savedExt4 && !ext4Opts.includes(savedExt4)) ext4Opts.push(savedExt4);
   $("ext4Select").innerHTML =
     `<option value="">None</option>` +
-    ext4Opts.map((o) => `<option value="${escapeHtml(o)}">${escapeHtml(o)} (as extra 4th elective)</option>`).join("");
-  $("ext4Select").value = (state.submission && state.submission.external4th) || "";
+    ext4Opts.map((o) => `<option value="${escapeHtml(o)}">${escapeHtml(o)} (as extra 4th elective, keeps ${baseBlocks} in-school)</option>`).join("");
+  $("ext4Select").value = savedExt4;
   $("ext4Select").disabled = expired;
 
-  // Receipt banner
+  // Receipt banner (reflects saved submission load: Top 2 + Ext3 vs Top 3)
   if (state.submission) {
     const ts = state.submission.updatedAt || state.submission.submittedAt;
     const origTs = state.submission.submittedAt;
     const updatedPart = origTs && ts !== origTs ? ` (first submitted ${formatDateTime(origTs)})` : "";
-    $("s1ReceiptMeta").textContent = `Timestamp: ${formatDateTime(ts)}${updatedPart}. Reference ID: ${state.student.studentId}.`;
+    const recInfo = describePrimaryHighlight(savedExt3, cfg, m, savedExt4);
+    const savedOrdered = getOrderedSubjectsForSubmission(state.submission, offered);
+    const savedTopList = savedOrdered.slice(0, recInfo.primaryCount).map((x) => x.subj).join(", ");
+    const topSummary = savedTopList ? `${recInfo.receiptLoadLabel}: ${savedTopList}. ` : `${recInfo.receiptLoadLabel}. `;
+    $("s1ReceiptMeta").textContent = `${topSummary}Timestamp: ${formatDateTime(ts)}${updatedPart}. Reference ID: ${state.student.studentId}.`;
     $("s1ReceiptBanner").hidden = false;
     $("btnSubmitStage1").textContent = "Update choices";
   } else {
@@ -616,42 +743,63 @@ function renderStage1Ranker() {
 function renderRankRows() {
   const listEl = $("rankList");
   const m = state.orderedSubjects.length;
-  const expired = isDeadlinePassed(state.config && state.config.stage1Deadline);
+  const cfg = state.config || {};
+  const expired = isDeadlinePassed(cfg.stage1Deadline);
+  const currentExt3 = getCurrentExternal3rd();
+  const currentExt4 = getCurrentExternal4th();
+  const info = describePrimaryHighlight(currentExt3, cfg, m, currentExt4);
+
+  const tierBanner = $("rankTierBanner");
+  if (tierBanner) {
+    tierBanner.classList.toggle("rank-tier-banner--reduced", info.hasExternal3rd);
+    $("rankTierPill").textContent = info.pillLabel;
+    $("rankTierCaption").textContent = info.rankerCaption;
+  }
 
   const rankOptions = Array.from({ length: m }, (_, i) => i + 1)
     .map((r) => `<option value="${r}">${rankOrdinal(r)}</option>`)
     .join("");
 
-  listEl.innerHTML = state.orderedSubjects
-    .map((subj, idx) => {
-      const rankNum = idx + 1;
-      const isTop3 = rankNum <= 3;
-      const tierBadge = isTop3 ? `<span class="rank-row__tier">Top 3</span>` : "";
-      return `
-        <li class="rank-row${isTop3 ? " rank-row--top3" : ""}" data-index="${idx}">
-          <select class="select rank-row__select" data-rank-idx="${idx}" aria-label="Rank for ${escapeHtml(subj)}" ${expired ? "disabled" : ""}>
-            ${rankOptions}
-          </select>
-          <div class="rank-row__subject">
-            <span>${escapeHtml(subj)}</span>
-            ${tierBadge}
-          </div>
-          <div class="rank-row__arrows">
-            <button type="button" class="btn btn--icon" data-move-up="${idx}" aria-label="Move ${escapeHtml(subj)} up" ${idx === 0 || expired ? "disabled" : ""}>
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M4 10l4-4 4 4"></path>
-              </svg>
-            </button>
-            <button type="button" class="btn btn--icon" data-move-down="${idx}" aria-label="Move ${escapeHtml(subj)} down" ${idx === m - 1 || expired ? "disabled" : ""}>
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M4 6l4 4 4-4"></path>
-              </svg>
-            </button>
-          </div>
+  const rowsHtml = [];
+  state.orderedSubjects.forEach((subj, idx) => {
+    const rankNum = idx + 1;
+    const rowState = classifyRankRow(rankNum, info.primaryCount);
+    const tierBadge = rowState.isPrimary
+      ? `<span class="rank-row__tier">${escapeHtml(info.tierLabel)}</span>`
+      : `<span class="rank-row__tier rank-row__tier--reserve">Reserve</span>`;
+    rowsHtml.push(`
+      <li class="rank-row ${rowState.isPrimary ? "rank-row--primary" : "rank-row--reserve"}" data-index="${idx}" data-rank="${rankNum}" data-tier="${rowState.tier}">
+        <select class="select rank-row__select" data-rank-idx="${idx}" aria-label="Rank for ${escapeHtml(subj)}" ${expired ? "disabled" : ""}>
+          ${rankOptions}
+        </select>
+        <div class="rank-row__subject">
+          <span>${escapeHtml(subj)}</span>
+          ${tierBadge}
+        </div>
+        <div class="rank-row__arrows">
+          <button type="button" class="btn btn--icon" data-move-up="${idx}" aria-label="Move ${escapeHtml(subj)} up" ${idx === 0 || expired ? "disabled" : ""}>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 10l4-4 4 4"></path>
+            </svg>
+          </button>
+          <button type="button" class="btn btn--icon" data-move-down="${idx}" aria-label="Move ${escapeHtml(subj)} down" ${idx === m - 1 || expired ? "disabled" : ""}>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 6l4 4 4-4"></path>
+            </svg>
+          </button>
+        </div>
+      </li>
+    `);
+    if (rankNum === info.primaryCount && info.hasReserve) {
+      rowsHtml.push(`
+        <li class="rank-divider" role="separator" data-primary-count="${info.primaryCount}">
+          <span>${escapeHtml(info.dividerLabel)}</span>
+          ${info.dividerExtLabel ? `<span class="rank-divider__ext">${escapeHtml(info.dividerExtLabel)}</span>` : ""}
         </li>
-      `;
-    })
-    .join("");
+      `);
+    }
+  });
+  listEl.innerHTML = rowsHtml.join("");
 
   listEl.querySelectorAll("select[data-rank-idx]").forEach((sel) => {
     const idx = Number(sel.dataset.rankIdx);
@@ -698,8 +846,10 @@ function renderRankRows() {
   $("btnSubmitStage1").disabled = !check.valid || expired || state.busy;
   if (expired) {
     $("s1SubmitHelper").textContent = "The Stage 1 submission deadline has passed. Choices are now read-only.";
+  } else if (info.hasExternal3rd) {
+    $("s1SubmitHelper").textContent = `Submitting ${info.primaryCount} primary in-school electives + External 3rd (${info.ext3}). Ranks ${rankOrdinal(info.primaryCount + 1)}+ serve as backups if a primary class is full.`;
   } else {
-    $("s1SubmitHelper").textContent = "You may update your ranking any time before the deadline. Every save is timestamped and audited.";
+    $("s1SubmitHelper").textContent = `Submitting ${info.primaryCount} primary in-school electives${info.ext4 ? ` + External 4th (${info.ext4})` : ""}. You may update your ranking any time before the deadline.`;
   }
 }
 
@@ -710,8 +860,8 @@ async function handleSubmitStage1() {
     showAlert("Invalid ranking", check.message);
     return;
   }
-  const ext3 = $("ext3Select").value.trim();
-  const ext4 = $("ext4Select").value.trim();
+  const ext3 = normalizeExternalChoice($("ext3Select").value);
+  const ext4 = normalizeExternalChoice($("ext4Select").value);
   if (ext3 && ext4 && ext3.toLowerCase() === ext4.toLowerCase()) {
     showAlert("Duplicate external elective", `You cannot select ${ext3} as both your External 3rd and External 4th elective.`);
     return;
@@ -758,9 +908,10 @@ async function handleSubmitStage1() {
       };
       await setDoc(doc(db, "submissions", sid), payload);
 
-      const top3 = state.orderedSubjects.slice(0, 3).join(", ");
+      const primaryCount = getPrimaryChoiceCount(ext3, state.config, state.orderedSubjects.length);
+      const topChoices = state.orderedSubjects.slice(0, primaryCount).join(", ");
       const summary =
-        `Top choices: ${top3}` +
+        `Top ${primaryCount} in-school: ${topChoices}` +
         (ext3 ? ` | Ext3: ${ext3}` : "") +
         (ext4 ? ` | Ext4: ${ext4}` : "");
       await addDoc(collection(db, "auditLogs"), {
@@ -1221,47 +1372,64 @@ function renderReadonlyStage1Receipt(stage) {
   const ts = sub.updatedAt || sub.submittedAt;
   $("readonlyS1Timestamp").textContent = `Submitted: ${formatDateTime(ts)}`;
 
-  const tags = [];
+  const ext3 = normalizeExternalChoice(sub.external3rd);
+  const ext4 = normalizeExternalChoice(sub.external4th);
+  const info = describePrimaryHighlight(ext3, state.config, offered.length, ext4);
+
+  const tags = [`<span class="pill pill--accent">${escapeHtml(info.pillLabel)}</span>`];
   if (sub.mathModule) tags.push(`<span class="pill">Math: ${escapeHtml(sub.mathModule)}</span>`);
-  if (sub.external3rd) tags.push(`<span class="pill pill--accent">External 3rd: ${escapeHtml(sub.external3rd)}</span>`);
-  if (sub.external4th) tags.push(`<span class="pill">External 4th: ${escapeHtml(sub.external4th)}</span>`);
+  if (ext3) tags.push(`<span class="pill pill--accent">External 3rd: ${escapeHtml(ext3)} (1 free block)</span>`);
+  if (ext4) tags.push(`<span class="pill">External 4th: ${escapeHtml(ext4)}</span>`);
   $("readonlyS1Meta").innerHTML = tags.join("");
 
-  const ordered = offered
-    .map((subj, idx) => ({ subj, rank: Number(sub.ranks[idx]) }))
-    .sort((a, b) => a.rank - b.rank);
+  const ordered = getOrderedSubjectsForSubmission(sub, offered);
   $("readonlyS1List").innerHTML = ordered
-    .map((x) => `<li><strong>${escapeHtml(rankOrdinal(x.rank))}</strong> — ${escapeHtml(x.subj)}</li>`)
+    .map((x) => {
+      const rowState = classifyRankRow(x.rank, info.primaryCount);
+      const label = rowState.isPrimary ? info.tierLabel : "Reserve";
+      return `<li class="readonly-ranks__item--${rowState.tier}"><strong>${escapeHtml(rankOrdinal(x.rank))}</strong>: ${escapeHtml(x.subj)} <span class="mono-meta">(${escapeHtml(label)})</span></li>`;
+    })
     .join("");
   disc.hidden = false;
 }
 
-function buildChoicePrintSlipHtml() {
-  const stu = state.student || {};
-  const cfg = state.config || {};
-  const sub = state.submission;
-  const offered = cfg.offeredSubjects || [];
+export function buildChoicePrintSlipMarkup({ student, config, submission, orderedSubjects = null }) {
+  const stu = student || {};
+  const cfg = config || {};
+  const sub = submission || null;
+  const offered = Array.isArray(cfg.offeredSubjects) ? cfg.offeredSubjects : [];
   const ordered =
     sub && Array.isArray(sub.ranks) && sub.ranks.length === offered.length
       ? offered
           .map((subj, idx) => ({ subj, rank: Number(sub.ranks[idx]) }))
           .sort((a, b) => a.rank - b.rank)
-      : state.orderedSubjects.map((subj, idx) => ({ subj, rank: idx + 1 }));
+      : (orderedSubjects || offered).map((subj, idx) => ({ subj, rank: idx + 1 }));
 
-  const ts = sub ? formatDateTime(sub.updatedAt || sub.submittedAt) : "Not submitted yet";
+  const ext3 = normalizeExternalChoice(sub ? sub.external3rd : "");
+  const ext4 = normalizeExternalChoice(sub ? sub.external4th : "");
+  const info = describePrimaryHighlight(ext3, cfg, ordered.length, ext4);
+
+  const ts =
+    sub && (sub.updatedAt || sub.submittedAt)
+      ? formatDateTime(sub.updatedAt || sub.submittedAt)
+      : "Not submitted yet";
   const mathVal = sub ? sub.mathModule || "Not specified" : "Not specified";
-  const ext3Val = sub && sub.external3rd ? `${sub.external3rd} (2 in-school electives + 1 free block)` : "None (3 in-school electives)";
-  const ext4Val = sub && sub.external4th ? sub.external4th : "None";
+  const ext3Val = ext3
+    ? `${ext3} (${info.primaryCount} in-school electives + 1 free block)`
+    : `None (${info.primaryCount} in-school electives)`;
+  const ext4Val = ext4 ? `${ext4} (keeps ${info.primaryCount} in-school electives)` : "None";
 
   const rowsHtml = ordered
-    .map(
-      (item) => `
-      <tr>
+    .map((item) => {
+      const rowState = classifyRankRow(item.rank, info.primaryCount);
+      const note = rowState.isPrimary ? info.slipPrimaryNote : info.slipReserveNote;
+      return `
+      <tr class="slip-row--${rowState.tier}">
         <td>${escapeHtml(rankOrdinal(item.rank))}</td>
         <td>${escapeHtml(item.subj)}</td>
-        <td>${item.rank <= 3 ? "Top-3 choice" : ""}</td>
-      </tr>`
-    )
+        <td>${escapeHtml(note)}</td>
+      </tr>`;
+    })
     .join("");
 
   return `
@@ -1285,12 +1453,17 @@ function buildChoicePrintSlipHtml() {
       <div><strong>External 4th Elective:</strong> ${escapeHtml(ext4Val)}</div>
     </div>
 
+    <div class="slip-load-note">
+      <strong>Elective Load Summary:</strong> ${escapeHtml(info.receiptLoadLabel)}.
+      ${info.hasReserve ? `Ranks ${escapeHtml(rankOrdinal(info.primaryCount + 1))} to ${escapeHtml(rankOrdinal(ordered.length))} are recorded as reserve / backup choices.` : ""}
+    </div>
+
     <table class="slip-table">
       <thead>
         <tr>
           <th style="width:90px;">Preference</th>
           <th>Elective Subject</th>
-          <th style="width:140px;">Notes</th>
+          <th style="width:190px;">Priority Tier</th>
         </tr>
       </thead>
       <tbody>${rowsHtml}</tbody>
@@ -1310,6 +1483,22 @@ function buildChoicePrintSlipHtml() {
       </div>
     </div>
   `;
+}
+
+function buildChoicePrintSlipHtml() {
+  const effectiveSubmission = state.submission
+    ? state.submission
+    : {
+        external3rd: getCurrentExternal3rd(),
+        external4th: getCurrentExternal4th(),
+        mathModule: $("mathModuleSelect") ? $("mathModuleSelect").value : "",
+      };
+  return buildChoicePrintSlipMarkup({
+    student: state.student,
+    config: state.config,
+    submission: effectiveSubmission,
+    orderedSubjects: state.orderedSubjects,
+  });
 }
 
 function buildResultPrintSlipHtml() {
@@ -1476,16 +1665,18 @@ function wireEvents() {
   });
 
   $("ext3Select").addEventListener("change", () => {
-    const v = $("ext3Select").value;
-    if (v && $("ext4Select").value.toLowerCase() === v.toLowerCase()) {
+    const v = normalizeExternalChoice($("ext3Select").value);
+    if (v && normalizeExternalChoice($("ext4Select").value).toLowerCase() === v.toLowerCase()) {
       $("ext4Select").value = "";
     }
+    renderRankRows();
   });
   $("ext4Select").addEventListener("change", () => {
-    const v = $("ext4Select").value;
-    if (v && $("ext3Select").value.toLowerCase() === v.toLowerCase()) {
+    const v = normalizeExternalChoice($("ext4Select").value);
+    if (v && normalizeExternalChoice($("ext3Select").value).toLowerCase() === v.toLowerCase()) {
       $("ext3Select").value = "";
     }
+    renderRankRows();
   });
 
   $("btnResetDefaultOrder").addEventListener("click", () => {
@@ -1552,4 +1743,6 @@ async function boot() {
   }
 }
 
-boot();
+if (typeof document !== "undefined" && typeof window !== "undefined") {
+  boot();
+}
