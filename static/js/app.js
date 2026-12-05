@@ -595,6 +595,12 @@ function applyCohort(cohortData) {
   if (cohortData.deduplicated_submissions > 0) {
     metaParts.push(`<span class="tag">${cohortData.deduplicated_submissions} duplicate${cohortData.deduplicated_submissions === 1 ? "" : "s"} merged</span>`);
   }
+  const pullMeta = cohortData.portal_pull;
+  if (pullMeta && pullMeta.missing_count > 0) {
+    metaParts.push(
+      `<span class="tag tag--backup" title="Students on portal roster who have not submitted yet">${pullMeta.missing_count} pending (${pullMeta.submitted_count}/${pullMeta.total_roster})</span>`
+    );
+  }
   $("choicesMeta").innerHTML = metaParts.join("");
 
   // External-elective summary badge
@@ -1505,6 +1511,7 @@ function renderExcludedChecklist() {
       if (state.excludedMap[id]) {
         state.excludedMap[id].excluded = cb.checked;
       }
+      if (state.results) setStage1ResultsStale(true);
       renderRepeatersUI();
       renderSubjectsConfigTable();
       updateCapacitySummary();
@@ -1553,6 +1560,7 @@ function handleAddExcludedStudent() {
     reason,
     excluded: true,
   };
+  if (state.results) setStage1ResultsStale(true);
   renderRepeatersUI();
   renderSubjectsConfigTable();
   updateCapacitySummary();
@@ -1801,6 +1809,7 @@ function handleSaveF4Repeater() {
     cancelF4Edit();
   }
 
+  if (state.results) setStage1ResultsStale(true);
   renderRepeatersUI();
   renderSubjectsConfigTable();
   updateCapacitySummary();
@@ -1879,6 +1888,7 @@ function renderF4Table() {
         r.priority_rank = i + 1;
       });
       if (state.editingF4Idx === idx) cancelF4Edit();
+      if (state.results) setStage1ResultsStale(true);
       renderRepeatersUI();
       renderSubjectsConfigTable();
       updateCapacitySummary();
@@ -1916,6 +1926,7 @@ async function handleF4FileUpload(file) {
       r.priority_rank = i + 1;
     });
     $("f4BuilderHelper").textContent = `Imported ${data.count} F4 repeater(s) from ${file.name}.`;
+    if (state.results) setStage1ResultsStale(true);
     renderRepeatersUI();
     renderSubjectsConfigTable();
     updateCapacitySummary();
@@ -2036,7 +2047,11 @@ function renderBlockNameInputs() {
   row.querySelectorAll("input").forEach((inp) => {
     inp.addEventListener("input", () => {
       const i = Number(inp.dataset.blockIdx);
-      state.blockNames[i] = inp.value.trim() || `X${i + 1}`;
+      const nextName = inp.value.trim() || `X${i + 1}`;
+      if (state.blockNames[i] !== nextName) {
+        state.blockNames[i] = nextName;
+        if (state.results) setStage1ResultsStale(true);
+      }
       renderSubjectsConfigTable();
     });
   });
@@ -2062,6 +2077,7 @@ function handleBlockCountChange() {
   renderCustomWeightsBand();
   updateCapacitySummary();
   updateF4RankHighlights();
+  if (state.results) setStage1ResultsStale(true);
 }
 
 function renderSubjectsConfigTable() {
@@ -2141,7 +2157,10 @@ function renderSubjectsConfigTable() {
     const sc = state.subjectsConfig[idx];
     if (!sc) return;
     if (field === "block_rule") {
-      sc.block_rule = el.value;
+      if (sc.block_rule !== el.value) {
+        sc.block_rule = el.value;
+        if (state.results) setStage1ResultsStale(true);
+      }
       updateCapacitySummary();
       return;
     }
@@ -2149,6 +2168,9 @@ function renderSubjectsConfigTable() {
     if (isLiveInput && !/^\d+$/.test(rawStr)) {
       return;
     }
+    const prevMin = sc.min_classes;
+    const prevMax = sc.max_classes;
+    const prevCap = sc.max_class_size;
     const wasOff = sc.max_classes === 0;
     const val = Math.max(field === "max_class_size" ? 1 : 0, parseInt(rawStr, 10) || 0);
     sc[field] = val;
@@ -2164,6 +2186,12 @@ function renderSubjectsConfigTable() {
       sc.min_classes = val;
       const minInp = tbody.querySelector(`input[data-field="min_classes"][data-subj-idx="${idx}"]`);
       if (minInp) minInp.value = String(val);
+    }
+    if (
+      state.results &&
+      (sc.min_classes !== prevMin || sc.max_classes !== prevMax || sc.max_class_size !== prevCap)
+    ) {
+      setStage1ResultsStale(true);
     }
     const row = tbody.querySelector(`tr[data-subj-row="${idx}"]`);
     const badgeSlot = tbody.querySelector(`span[data-subj-badge="${idx}"]`);
@@ -2204,6 +2232,7 @@ function renderSubjectsConfigTable() {
       if (cb.checked) set.add(bIdx);
       else set.delete(bIdx);
       sc.allowed_blocks = Array.from(set).sort((a, b) => a - b);
+      if (state.results) setStage1ResultsStale(true);
       updateCapacitySummary();
     });
   });
@@ -2495,6 +2524,7 @@ function validateCustomWeightsForSolve() {
 function setScoringTarget(val) {
   const validTargets = new Set(["all", "tail_penalty", "flat_top3_linear", "linear", "custom_weights"]);
   const clean = validTargets.has(val) ? val : "all";
+  const changed = state.scoringTarget !== clean;
   state.scoringTarget = clean;
   const sel = $("scoringTargetSelect");
   if (sel && sel.value !== clean) sel.value = clean;
@@ -2506,6 +2536,7 @@ function setScoringTarget(val) {
   }
   renderCustomWeightsBand();
   updateModeDescription();
+  if (changed && state.results) setStage1ResultsStale(true);
 }
 
 function updateScoringTargetLabels() {
@@ -2529,10 +2560,12 @@ function updateModeDescription() {
 }
 
 function setAllocationMode(mode) {
+  const changed = state.allocationMode !== mode;
   state.allocationMode = mode;
   $("btnModeCohort").setAttribute("aria-pressed", String(mode === "cohort_satisfaction"));
   $("btnModeMerit").setAttribute("aria-pressed", String(mode === "strict_merit"));
   updateModeDescription();
+  if (changed && state.results) setStage1ResultsStale(true);
 }
 
 function setSetupCollapsed(collapsed) {
@@ -2635,6 +2668,7 @@ async function handleRunOptimize() {
     syncUrlState();
   } catch (err) {
     $("emptyState").hidden = Boolean(state.results || state.cohort);
+    $("resultsSection").hidden = !state.results;
     showAlert("Allocation failed", err.message);
   } finally {
     state.solving = false;
@@ -2666,6 +2700,7 @@ function renderResults() {
   renderScenarioStrip();
   renderActiveScenarioViews(sc);
   setActiveTab(state.activeTab, false);
+  refreshPortalBridgeUI();
 }
 
 function formatScoringLabel(raw) {
@@ -2790,6 +2825,7 @@ function renderScenarioStrip() {
       state.activeScenarioSlug = btn.dataset.slug;
       renderScenarioStrip();
       renderActiveScenarioViews(getActiveScenario());
+      refreshPortalBridgeUI();
       syncUrlState();
     });
   });
@@ -3073,7 +3109,7 @@ function renderStudentsTable(sc) {
     if (rankFilter === "tail" && maxMissDepth < 2 && missCount < 2) return false;
     if (rankFilter === "ext" && !st.external_elective && stK >= k) return false;
     if (query) {
-      const hay = `${st.id_str} ${st.name} ${st.chi_name} ${st.class} ${st.external_elective || ""}`.toLowerCase();
+      const hay = `${st.id_str} ${st.name} ${st.chi_name} ${st.class} ${st.external_elective || ""} ${st.math_module || ""}`.toLowerCase();
       if (!hay.includes(query)) return false;
     }
     return true;
@@ -3092,6 +3128,7 @@ function renderStudentsTable(sc) {
   $("studentsFilterCount").textContent = `Showing ${filtered.length} of ${sc.n_students} students`;
 
   const primaryColLabel = sc.reduced_load_students > 0 ? "Primary" : `Top-${k}`;
+  const hasMath = sc.students.some((s) => Boolean(String(s.math_module || "").trim()));
   $("studentsTableHead").innerHTML = `
     <tr>
       <th scope="col">Class</th>
@@ -3101,6 +3138,7 @@ function renderStudentsTable(sc) {
       <th scope="col">姓名</th>
       ${sc.block_names.map((bn) => `<th scope="col">${escapeHtml(bn)}</th>`).join("")}
       <th scope="col">External elective</th>
+      ${hasMath ? `<th scope="col">Math</th>` : ""}
       <th scope="col" class="num">${primaryColLabel}</th>
       <th scope="col" class="num">Rank sum</th>
     </tr>
@@ -3141,6 +3179,9 @@ function renderStudentsTable(sc) {
       const extCell = st.external_elective
         ? `<span class="tag">${escapeHtml(st.external_elective)}</span>`
         : "";
+      const mathCell = hasMath
+        ? `<td>${st.math_module ? `<span class="tag">${escapeHtml(st.math_module)}</span>` : ""}</td>`
+        : "";
       const f4Badge = st.is_f4_repeater ? ` <span class="tag tag--accent">F4</span>` : "";
 
       return `
@@ -3152,6 +3193,7 @@ function renderStudentsTable(sc) {
           <td>${escapeHtml(st.chi_name)}</td>
           ${blkCells}
           <td>${extCell}</td>
+          ${mathCell}
           <td class="num">${st.topk_hits}/${stK}</td>
           <td class="num">${st.rank_sum}</td>
         </tr>
@@ -3406,8 +3448,10 @@ function applyStage2Baseline(baseline, initialAppeals = null, { preserveFormulaO
   if (baseline.has_external_electives) {
     metaTags.push(`<span class="tag">${baseline.reduced_load_students} external 3rd</span>`);
   }
-  if (baseline.merit_active) {
+  if (baseline.order && baseline.order.active) {
     metaTags.push(`<span class="tag tag--accent">Merit order active</span>`);
+  } else if (baseline.merit_active) {
+    metaTags.push(`<span class="tag">R1 cut-offs loaded</span>`);
   }
   $("s2BaselineMeta").innerHTML = metaTags.join("");
 
@@ -3432,6 +3476,7 @@ function applyStage2Baseline(baseline, initialAppeals = null, { preserveFormulaO
   renderS2StudentPicker();
   renderS2QueueTable();
   updateHeaderStatus();
+  refreshPortalBridgeUI();
 }
 
 function renderStage2FormulaEditor({ preserveOpen = false } = {}) {
@@ -4150,6 +4195,7 @@ function renderStage2Results() {
 
   $("s2EmptyState").hidden = true;
   $("s2ResultsSection").hidden = false;
+  refreshPortalBridgeUI();
 
   const swapTxt = res.block_swap_mode === "allow_block_swaps" ? "Allow block swaps" : "Lock blocks";
   const prioTxt = res.appeal_priority_mode === "merit_priority" ? "Merit order" : "Most appeals";
@@ -4430,13 +4476,18 @@ function renderS2StudentsTable() {
     if (chgF === "changed" && st.change_status === "Unchanged") return false;
     else if (chgF !== "all" && chgF !== "changed" && st.change_status !== chgF) return false;
     if (q) {
-      const hay = `${st.id_str} ${st.name} ${st.chi_name} ${st.class} ${st.change_status}`.toLowerCase();
+      const hay = `${st.id_str} ${st.name} ${st.chi_name} ${st.class} ${st.change_status} ${st.math_module || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
 
   $("s2StudentsCount").textContent = `Showing ${filtered.length} of ${res.n_students} students`;
+
+  const s2Students = res.students || [];
+  const hasMath = s2Students.some((s) => Boolean(String(s.math_module || "").trim()));
+  const hasReduced = s2Students.some((s) => (s.required_electives || k) < k);
+  const primaryColLabel = hasReduced ? "Primary" : `Top-${k}`;
 
   $("s2StudentsHead").innerHTML = `
     <tr>
@@ -4448,7 +4499,8 @@ function renderS2StudentsTable() {
       <th scope="col">Status</th>
       ${res.block_names.map((bn) => `<th scope="col">${escapeHtml(bn)}</th>`).join("")}
       <th scope="col">External</th>
-      <th scope="col" class="num">Top-${k}</th>
+      ${hasMath ? `<th scope="col">Math</th>` : ""}
+      <th scope="col" class="num">${primaryColLabel}</th>
     </tr>
   `;
 
@@ -4490,6 +4542,7 @@ function renderS2StudentsTable() {
           <td>${statusBadge}</td>
           ${blkCells}
           <td>${st.external_elective ? `<span class="tag">${escapeHtml(st.external_elective)}</span>` : ""}</td>
+          ${hasMath ? `<td>${st.math_module ? `<span class="tag">${escapeHtml(st.math_module)}</span>` : ""}</td>` : ""}
           <td class="num">${st.topk_hits}/${stK}</td>
         </tr>
       `;
@@ -5350,8 +5403,17 @@ async function handlePortalPullStage1() {
       save_backup: true,
     });
     const hadOrder = Boolean(state.order && state.order.active);
-    applyCohort(res.cohort);
+    const pulledCohort = {
+      ...res.cohort,
+      portal_pull: {
+        submitted_count: Number(res.submitted_count || 0),
+        total_roster: Number(res.total_roster || 0),
+        missing_count: Number(res.missing_count || 0),
+      },
+    };
+    applyCohort(pulledCohort);
     refreshPortalBridgeUI();
+    await handlePortalRefreshStatus(true);
 
     const dlLink = res.backup_download_url
       ? `<a class="btn btn--sm" href="${escapeHtml(res.backup_download_url)}">Download backup CSV (${escapeHtml(res.backup_filename)})</a>`
@@ -5609,6 +5671,7 @@ function init() {
     state.subjectsConfig.forEach((sc) => {
       sc.max_class_size = cap;
     });
+    if (state.results) setStage1ResultsStale(true);
     renderSubjectsConfigTable();
     updateCapacitySummary();
   });
@@ -5616,6 +5679,7 @@ function init() {
     if (!state.cohort || isCohortRosterOnly(state.cohort)) return;
     const cap = Math.max(1, parseInt($("defaultCapInput").value, 10) || 32);
     state.subjectsConfig = buildSuggestedSubjectsConfig(state.cohort, state.blockNames.length, cap);
+    if (state.results) setStage1ResultsStale(true);
     renderSubjectsConfigTable();
     renderChoicesPreview();
     renderCustomWeightsBand();

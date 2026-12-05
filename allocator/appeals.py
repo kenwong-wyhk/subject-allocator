@@ -1690,7 +1690,10 @@ def solve_appeals(
         if fin_ext3 or ext_4th:
             any_external_final = True
 
-        ext_parts = [f"{s} (3rd)" for s in fin_ext3] + [f"{s} (4th)" for s in ext_4th]
+        ext_parts = [
+            ("External (3rd)" if s.strip().lower() in ("external", "external 3rd") else f"{s} (3rd)")
+            for s in fin_ext3
+        ] + [f"{s} (4th)" for s in ext_4th]
         ext_label = ", ".join(ext_parts)
 
         fin_assignments: list[dict[str, Any]] = []
@@ -1772,6 +1775,7 @@ def solve_appeals(
                 "external_3rd": fin_ext3,
                 "external_4th": ext_4th,
                 "external_elective": ext_label,
+                "math_module": str(st.get("math_module") or "").strip(),
                 "change_status": student_change_status[i],
                 "round1_slots_str": _format_slots_str(block_names, subjects, r1_blk, st.get("external_3rd")),
                 "assignments": fin_assignments,

@@ -194,14 +194,18 @@ def _student_table_rows(scenario: dict[str, Any], subjects: list[str]) -> tuple[
     merit_active = bool(scenario.get("merit_active"))
     val_type = scenario.get("merit_value_type")
     exp_subjects = scenario.get("offered_subjects") or subjects
+    has_math_module = any(str(st.get("math_module") or "").strip() for st in scenario["students"])
 
     header: list[str] = ["Class", "#", "ID", "Name", "姓名"]
     for bn in block_names:
         header.extend([f"{bn}_Subject", f"{bn}_Rank"])
         if merit_active:
             header.append(f"{bn}_Order")
+    header.append("External_Elective")
+    if has_math_module:
+        header.append("Math_Module")
     header.extend(
-        ["External_Elective", "Assigned_Ranks", f"Top{k}_Hits", "Miss_Count", "Max_Miss_Depth", "Rank_Sum", *exp_subjects]
+        ["Assigned_Ranks", f"Top{k}_Hits", "Miss_Count", "Max_Miss_Depth", "Rank_Sum", *exp_subjects]
     )
 
     rows: list[list[Any]] = []
@@ -211,9 +215,11 @@ def _student_table_rows(scenario: dict[str, Any], subjects: list[str]) -> tuple[
             r.extend([asgn["subject"], asgn["rank_ordinal"]])
             if merit_active:
                 r.append(_format_order_val(asgn.get("merit_rank"), asgn.get("merit_raw"), val_type))
+        r.append(st.get("external_elective", ""))
+        if has_math_module:
+            r.append(str(st.get("math_module") or "").strip())
         r.extend(
             [
-                st.get("external_elective", ""),
                 st["assigned_ranks_str"],
                 st["topk_hits"],
                 st.get("miss_count", max(0, st.get("required_electives", k) - st["topk_hits"])),
@@ -984,26 +990,33 @@ def _stage2_students_table_rows(result: dict[str, Any]) -> tuple[list[str], list
     val_type = result.get("merit_value_type")
     has_prefs = bool(result.get("has_preference_ranks"))
     subjects = result.get("subjects") or []
+    s2_students = result.get("students") or []
+    has_math_module = any(str(st.get("math_module") or "").strip() for st in s2_students)
 
     header: list[str] = ["Class", "#", "ID", "Name", "姓名"]
     for bn in block_names:
         header.extend([f"{bn}_Subject", f"{bn}_Rank"])
         if merit_active:
             header.append(f"{bn}_Order")
-    header.extend(["External_Elective", "Change_Status", "Assigned_Ranks", f"Top{k}_Hits", "Rank_Sum"])
+    header.append("External_Elective")
+    if has_math_module:
+        header.append("Math_Module")
+    header.extend(["Change_Status", "Assigned_Ranks", f"Top{k}_Hits", "Rank_Sum"])
     if has_prefs:
         header.extend(subjects)
 
     rows: list[list[Any]] = []
-    for st in result.get("students") or []:
+    for st in s2_students:
         r: list[Any] = [st["class"], st["num"], st["id"], st["name"], st["chi_name"]]
         for asgn in st["assignments"]:
             r.extend([asgn["subject"], asgn["rank_ordinal"]])
             if merit_active:
                 r.append(_format_order_val(asgn.get("merit_rank"), asgn.get("merit_raw"), val_type))
+        r.append(st.get("external_elective", ""))
+        if has_math_module:
+            r.append(str(st.get("math_module") or "").strip())
         r.extend(
             [
-                st.get("external_elective", ""),
                 st.get("change_status", "Unchanged"),
                 st.get("assigned_ranks_str", ""),
                 st.get("topk_hits", 0),

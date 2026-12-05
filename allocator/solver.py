@@ -1816,6 +1816,7 @@ def package_scenario_result(
             "external_3rd": ext_3rd,
             "external_4th": ext_4th,
             "external_elective": external_label,
+            "math_module": str(st.get("math_module") or "").strip(),
             "assignments": block_assignments,
             "assigned_ranks_str": " / ".join(rank_ordinal(r) for r in sorted_rs),
             "topk_hits": topk_hits,

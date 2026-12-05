@@ -656,6 +656,29 @@ async function refreshPortalMetadataSilently(trigger = "focus") {
       const prevAppealDraft = prevStage === "stage2_open" ? captureAppealFormDraft() : null;
 
       state.config = nextCfg;
+      const sid = state.student && state.student.studentId;
+      if (sid && nextCfg.stage !== prevStage) {
+        const { doc, getDoc } = fsMod;
+        if (["round1_published", "stage2_open", "final_published"].includes(nextCfg.stage)) {
+          const [resSnap, apSnap] = await Promise.all([
+            getDoc(doc(db, "results", sid)).catch(() => null),
+            nextCfg.stage === "stage2_open" ? getDoc(doc(db, "appeals", sid)).catch(() => null) : Promise.resolve(null),
+          ]);
+          if (resSnap) {
+            state.result = resSnap.exists() ? resSnap.data() : null;
+          }
+          if (apSnap) {
+            state.appeal = apSnap.exists() ? apSnap.data() : null;
+            state.appealRawSubmittedAt = state.appeal ? state.appeal.submittedAt : null;
+          }
+        } else if (nextCfg.stage === "stage1_open") {
+          const subSnap = await getDoc(doc(db, "submissions", sid)).catch(() => null);
+          if (subSnap && subSnap.exists()) {
+            state.submission = subSnap.data();
+            state.submissionRawSubmittedAt = state.submission.submittedAt;
+          }
+        }
+      }
       renderWorkspace({
         stage1Refresh: {
           preserveInProgress:
@@ -750,10 +773,21 @@ function startCountdown(deadlineVal) {
     window.clearInterval(state.countdownTimer);
     state.countdownTimer = null;
   }
+  const d = toDateObj(deadlineVal);
+  let wasExpired = d ? Date.now() > d.getTime() : false;
   updateDeadlineCountdown(deadlineVal);
-  if (toDateObj(deadlineVal)) {
+  if (d && !wasExpired) {
     state.countdownTimer = window.setInterval(() => {
       updateDeadlineCountdown(deadlineVal);
+      if (!wasExpired && Date.now() > d.getTime()) {
+        wasExpired = true;
+        window.clearInterval(state.countdownTimer);
+        state.countdownTimer = null;
+        const stg = state.config && state.config.stage;
+        if (stg === "stage1_open" || stg === "stage2_open") {
+          renderWorkspace();
+        }
+      }
     }, 1000);
   }
 }
@@ -1260,8 +1294,15 @@ function renderStage1Ranker({
     prevOptions && prevOptions.mathModule !== undefined
       ? prevOptions.mathModule
       : (state.submission && state.submission.mathModule) || "";
-  $("mathModuleSelect").value = nextMath;
-  $("mathModuleSelect").disabled = expired;
+  const mathSel = $("mathModuleSelect");
+  if (nextMath && !Array.from(mathSel.options).some((o) => o.value === nextMath)) {
+    const opt = document.createElement("option");
+    opt.value = nextMath;
+    opt.textContent = nextMath;
+    mathSel.appendChild(opt);
+  }
+  mathSel.value = nextMath;
+  mathSel.disabled = expired;
 
   const baseBlocks = getBaseInSchoolBlocks(cfg);
   const reducedBlocks = Math.max(1, baseBlocks - 1);
@@ -1619,13 +1660,20 @@ async function handleSubmitStage1() {
 // Results & Timetable Display (Round 1 & Final)
 // ---------------------------------------------------------------------------
 
+function isExternalSlot(slot) {
+  if (!slot) return false;
+  if (slot.isExternal) return true;
+  const low = String(slot.subject || "").trim().toLowerCase();
+  return low.startsWith("free") || low === "external" || low.includes("(external)");
+}
+
 function renderSlotTiles(containerEl, assignments, compareMap = null) {
   const list = Array.isArray(assignments) ? assignments : [];
   containerEl.innerHTML = list
     .map((slot) => {
       const blk = slot.block || "";
       const subj = slot.subject || "";
-      const isExt = Boolean(slot.isExternal || String(subj).toLowerCase().startsWith("free"));
+      const isExt = isExternalSlot(slot);
       let changedNote = "";
       let isChanged = false;
       if (compareMap && compareMap.has(blk)) {
@@ -1742,7 +1790,7 @@ function renderResultsPanel(stage) {
 function getRound1InSchoolSubjects() {
   const r1 = (state.result && state.result.round1Assignments) || [];
   return r1
-    .filter((a) => !a.isExternal && !String(a.subject || "").toLowerCase().startsWith("free"))
+    .filter((a) => !isExternalSlot(a))
     .map((a) => a.subject);
 }
 
@@ -1750,7 +1798,7 @@ function studentHasFreeBlock() {
   if (!state.result) return false;
   if (state.result.round1FreeBlock) return true;
   const r1 = state.result.round1Assignments || [];
-  return r1.some((a) => a.isExternal || String(a.subject || "").toLowerCase().startsWith("free"));
+  return r1.some((a) => isExternalSlot(a));
 }
 
 function formatAppealToken(tok) {

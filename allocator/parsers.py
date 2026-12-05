@@ -614,6 +614,13 @@ ELECTIVE_COUNT_HEADERS = {
     "electives_count", "electives count", "elective_count", "elective count",
     "required_electives", "required electives", "num_electives", "num electives",
 }
+MATH_MODULE_HEADERS = {
+    "math module", "math_module", "math-module", "mathmodule",
+    "mathematics module", "mathematics_module", "maths module", "maths_module",
+    "math ext", "math extended", "math extended module", "math extended part",
+    "mathematics extended", "mathematics extended module", "mathematics extended part",
+    "extended math", "extended mathematics", "m1/m2", "m1 / m2", "m1 or m2",
+}
 GENERIC_EXTERNAL_HEADERS = {
     "external", "external_elective", "external elective",
     "external_electives", "external electives",
@@ -696,6 +703,24 @@ F4_STATUS_TOKENS = {
 
 def _norm_header(val: Any) -> str:
     return re.sub(r"\s+", " ", _clean_str(val)).strip().lower()
+
+
+def _is_math_module_header(raw_header: str) -> bool:
+    """Return True when a column header represents Math Extended Part (M1/M2) choice, never marks."""
+    s = _clean_str(raw_header)
+    hn = _norm_header(s)
+    if not hn:
+        return False
+    if hn in MATH_MODULE_HEADERS:
+        return True
+    if _ROSTER_WEIGHT_TAG_RE.search(s) or _ROSTER_MARK_SUFFIX_RE.search(hn):
+        return False
+    return ("math" in hn) and (
+        "module" in hn
+        or "m1/m2" in hn
+        or "m1 / m2" in hn
+        or ("extended" in hn and ("m1" in hn or "m2" in hn))
+    )
 
 
 def extract_email_student_id(val: Any) -> str | None:
@@ -948,6 +973,8 @@ def _detect_columns(
             id_cols["chi_name"] = c_idx
         elif hn in ELECTIVE_COUNT_HEADERS and "in_school_count" not in id_cols:
             id_cols["in_school_count"] = c_idx
+        elif _is_math_module_header(h_str) and "math_module" not in id_cols:
+            id_cols["math_module"] = c_idx
         elif hn in IGNORED_HEADERS:
             continue
         else:
@@ -1258,6 +1285,11 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
 
             raw_status = row[id_cols["status"]] if "status" in id_cols and id_cols["status"] < len(row) else None
             raw_tier = row[id_cols["priority_tier"]] if "priority_tier" in id_cols and id_cols["priority_tier"] < len(row) else None
+            math_module_val = (
+                _clean_str(row[id_cols["math_module"]])[:120]
+                if "math_module" in id_cols and id_cols["math_module"] < len(row)
+                else ""
+            )
             is_excluded, excl_reason, priority_tier, priority_rank = _classify_student_status(
                 cls_val, status_hdr_name, raw_status, tier_hdr_name, raw_tier
             )
@@ -1273,6 +1305,7 @@ def parse_student_choices(data: bytes, filename: str) -> dict[str, Any]:
                 "external_3rd": external_3rd,
                 "external_4th": external_4th,
                 "in_school_electives": in_school_override,
+                "math_module": math_module_val,
                 "email": email_val,
                 "excluded": is_excluded,
                 "exclude_reason": excl_reason,
@@ -1518,7 +1551,7 @@ def _grid_looks_like_marksheet(grid: list[list[Any]], header_idx: int, id_cols: 
         if not h_str:
             continue
         hn = _norm_header(h_str)
-        if hn in TIMESTAMP_HEADERS or hn in ELECTIVE_COUNT_HEADERS or hn in IGNORED_HEADERS:
+        if hn in TIMESTAMP_HEADERS or hn in ELECTIVE_COUNT_HEADERS or hn in IGNORED_HEADERS or _is_math_module_header(h_str):
             continue
         non_id_indices.append(c_idx)
         if _ROSTER_WEIGHT_TAG_RE.search(h_str):
@@ -3215,7 +3248,7 @@ def parse_allocation_order(
                     matched_s = _match_subject_to_cohort(hs, subjects)
                     if matched_s is not None:
                         subj_cols.append((c_idx, matched_s))
-                    elif hn not in CHI_NAME_HEADERS and hn not in IGNORED_HEADERS:
+                    elif hn not in CHI_NAME_HEADERS and hn not in IGNORED_HEADERS and not _is_math_module_header(hs):
                         if hs not in seen_unmatched_subj:
                             seen_unmatched_subj.add(hs)
                             unmatched_subjects.append(hs)
@@ -3529,6 +3562,9 @@ def prepare_cohort_and_order(
             "external_3rd": list(raw_rep.get("external_3rd") or []),
             "external_4th": list(raw_rep.get("external_4th") or []),
             "in_school_electives": raw_rep.get("in_school_electives"),
+            "math_module": _clean_str(
+                raw_rep.get("math_module") if "math_module" in raw_rep else raw_rep.get("mathModule")
+            )[:120],
             "email": _clean_str(raw_rep.get("email")),
             "excluded": False,
             "exclude_reason": "",
@@ -3679,7 +3715,7 @@ ROUND1_SEAT_HEADERS = ELECTIVE_COUNT_HEADERS | {
     "in_school_seats", "in-school seats", "in school seats",
     "in_school", "in school", "seats",
 }
-ROUND1_SKIP_PREF_HEADERS = IGNORED_HEADERS | ROUND1_SEAT_HEADERS | GENERIC_EXTERNAL_HEADERS | {
+ROUND1_SKIP_PREF_HEADERS = IGNORED_HEADERS | ROUND1_SEAT_HEADERS | GENERIC_EXTERNAL_HEADERS | MATH_MODULE_HEADERS | {
     "assigned_ranks", "assigned ranks", "rank_sum", "rank sum",
     "top2_hits", "top3_hits", "top4_hits", "top5_hits",
     "top2 hits", "top3 hits", "top4 hits", "top5 hits",
@@ -3993,6 +4029,14 @@ def baseline_from_stage1_scenario(
     reduced_cnt = 0
     extra_cnt = 0
 
+    cohort_math_by_id: dict[str, str] = {}
+    if isinstance(cohort_data, dict):
+        for cst in cohort_data.get("students") or []:
+            csid = str(cst.get("id_str") or _clean_id(cst.get("id")))
+            cmm = _clean_str(cst.get("math_module") if "math_module" in cst else cst.get("mathModule"))[:120]
+            if csid and cmm:
+                cohort_math_by_id[csid] = cmm
+
     for st in scenario.get("students", []):
         cls_val = str(st["class"])
         if cls_val not in class_counts:
@@ -4034,18 +4078,23 @@ def baseline_from_stage1_scenario(
             extra_cnt += 1
 
         is_f4 = _student_is_f4_priority(st)
+        sid_str = str(st.get("id_str") or _clean_id(st["id"]))
+        math_mod = _clean_str(
+            st.get("math_module") if st.get("math_module") not in (None, "") else cohort_math_by_id.get(sid_str, "")
+        )[:120]
         students_out.append(
             {
                 "class": cls_val,
                 "num": int(st["num"]),
                 "id": st["id"],
-                "id_str": str(st.get("id_str") or _clean_id(st["id"])),
+                "id_str": sid_str,
                 "name": str(st.get("name") or ""),
                 "chi_name": str(st.get("chi_name") or ""),
                 "required_electives": req_k,
                 "external_3rd": ext_3rd,
                 "external_4th": ext_4th,
                 "external_elective": str(st.get("external_elective") or ""),
+                "math_module": math_mod,
                 "priority_tier": 1 if is_f4 else 2,
                 "is_f4_repeater": is_f4,
                 "priority_rank": st.get("priority_rank"),
@@ -4286,6 +4335,9 @@ def _detect_round1_columns(
         elif hn in GENERIC_EXTERNAL_HEADERS and "external" not in id_cols:
             id_cols["external"] = c_idx
             used_cols.add(c_idx)
+        elif _is_math_module_header(h_str) and "math_module" not in id_cols:
+            id_cols["math_module"] = c_idx
+            used_cols.add(c_idx)
         elif hn in ROUND1_SEAT_HEADERS and "in_school_count" not in id_cols:
             id_cols["in_school_count"] = c_idx
             used_cols.add(c_idx)
@@ -4467,6 +4519,11 @@ def parse_round1_result(
 
             ext_raw = row[id_cols["external"]] if "external" in id_cols and id_cols["external"] < len(row) else ""
             ext_3rd, ext_4th = _parse_external_elective_summary_cell(ext_raw)
+            math_module_val = (
+                _clean_str(row[id_cols["math_module"]])[:120]
+                if "math_module" in id_cols and id_cols["math_module"] < len(row)
+                else ""
+            )
 
             r1_asgns: list[dict[str, Any]] = []
             for bn, sc_idx, rk_idx, ord_idx in block_specs:
@@ -4540,6 +4597,12 @@ def parse_round1_result(
             is_f4 = _is_f4_class_name(cls_val) or any(
                 str(a.get("merit_raw") or "").lower().startswith("f4") for a in r1_asgns
             )
+            f4_merit_ranks = [
+                int(a["merit_rank"])
+                for a in r1_asgns
+                if not a["is_external"] and a.get("merit_rank") is not None
+            ]
+            priority_rank_val = min(f4_merit_ranks) if (is_f4 and f4_merit_ranks) else None
             students_out.append(
                 {
                     "class": cls_val,
@@ -4552,9 +4615,10 @@ def parse_round1_result(
                     "external_3rd": ext_3rd,
                     "external_4th": ext_4th,
                     "external_elective": ext_label,
+                    "math_module": math_module_val,
                     "priority_tier": 1 if is_f4 else 2,
                     "is_f4_repeater": is_f4,
-                    "priority_rank": None,
+                    "priority_rank": priority_rank_val,
                     "round1_assignments": r1_asgns,
                     "ranks": ranks_list,
                 }
@@ -4822,6 +4886,9 @@ def attach_choices_to_baseline(baseline: dict[str, Any], choices_data: dict[str,
             shift = sum(1 for u in unoffered_c_indices if orig_ranks[u] < rv)
             shifted.append(max(1, min(m_off, rv - shift)))
         st["ranks"] = shifted
+        c_math = _clean_str(c_students[c_i].get("math_module"))[:120]
+        if c_math and not _clean_str(st.get("math_module")):
+            st["math_module"] = c_math
         for a in st["round1_assignments"]:
             if not a["is_external"]:
                 s_pos = b_subjects.index(a["subject"]) if a["subject"] in b_subjects else -1

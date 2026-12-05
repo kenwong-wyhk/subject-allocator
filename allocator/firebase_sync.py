@@ -32,6 +32,8 @@ from .parsers import (
     DROP_NONE,
     parse_student_choices,
     rank_ordinal,
+    student_required_electives,
+    suggest_subject_config,
     validate_appeals,
 )
 
@@ -689,15 +691,19 @@ def _sanitize_assignment_list(
         is_ext = bool(item.get("isExternal") if "isExternal" in item else item.get("is_external"))
         subj = str(item.get("subject") or "").strip()[:64]
         ext_subj = str(item.get("external_subject") or "").strip()[:48]
-        if is_ext or subj.lower().startswith("free"):
+        subj_low = subj.lower()
+        if is_ext or subj_low.startswith("free") or subj_low == "external" or "(external)" in subj_low:
             is_ext = True
             if free_block is None and block:
                 free_block = block
             if ext_subj:
-                ext_labels.append(ext_subj)
-                display_subj = f"Free ({ext_subj} External)"
+                if "external" in ext_subj.lower():
+                    display_subj = f"Free ({ext_subj})"
+                else:
+                    ext_labels.append(ext_subj)
+                    display_subj = f"Free ({ext_subj} External)"
             elif subj:
-                display_subj = subj if ("free" in subj.lower() or "external" in subj.lower()) else f"Free ({subj})"
+                display_subj = subj if ("free" in subj_low or "external" in subj_low) else f"Free ({subj})"
             else:
                 display_subj = "Free (External 3rd)"
         else:
@@ -754,7 +760,8 @@ def sanitize_appeal_explanation(audit_items: list[dict[str, Any]] | None) -> tup
             )
         elif status_raw in ("declined", "rejected", "force_rejected", "unmet"):
             statuses.append("Declined")
-            if status_raw == "force_rejected":
+            override_raw = str(item.get("override") or "").strip().lower()
+            if status_raw == "force_rejected" or override_raw in ("force_reject", "force_rejected"):
                 notes.append(f"Request ({drop_disp} -> {add_disp}) was not approved.")
             else:
                 notes.append(
@@ -1440,6 +1447,8 @@ class LocalPortalStore:
             ext3 = ""
         if ext4.lower() == "none":
             ext4 = ""
+        if ext3 and ext4 and ext3.lower() == ext4.lower():
+            raise ValueError(f"Cannot select '{ext3}' as both External 3rd and External 4th elective.")
 
         now = utc_now_iso()
         existing = self.get_doc(f"submissions/{stu['studentId']}")
@@ -1491,7 +1500,7 @@ class LocalPortalStore:
         payload: dict[str, Any],
         email: str | None = None,
     ) -> dict[str, Any]:
-        if "override" in payload and payload.get("override") not in (None, ""):
+        if "override" in payload:
             raise PermissionError("PERMISSION_DENIED: Students cannot set override flags.")
         stu = self._require_student(student_id, email=email)
         pub = self._check_window("stage2_open", "stage2Deadline")
@@ -1508,6 +1517,8 @@ class LocalPortalStore:
             raise ValueError("Both Drop and Add subjects are required.")
         if drop_s == add_s:
             raise ValueError("Drop subject and Add subject must be different.")
+        if drop_s == DROP_NONE and add_s == ADD_EXTERNAL_3RD:
+            raise ValueError("Cannot drop a free block and add External 3rd (free block).")
         if offered_set:
             if add_s != ADD_EXTERNAL_3RD and add_s not in offered_set:
                 raise ValueError(f"Add subject '{add_s}' is not currently offered.")
@@ -2118,19 +2129,64 @@ def pull_stage1_submissions(
 
     cohort = parse_student_choices(csv_bytes, out_filename)
     # Attach exact math_module, email, and submission timestamps for teacher review
+    ext_patched = False
     for st in cohort["students"]:
         sub = valid_subs.get(st["id_str"])
         if sub:
             st["email"] = str(sub.get("email") or st.get("email") or "")
-            st["math_module"] = str(sub.get("mathModule") or "")
+            st["math_module"] = str(sub.get("mathModule") or st.get("math_module") or "")
             st["submitted_at"] = str(sub.get("updatedAt") or sub.get("submittedAt") or "")
-            # Also handle edge case where student chose an in-school subject (e.g. VA) as external 4th
+            # Also handle edge case where student chose an in-school subject (e.g. VA) as external 3rd/4th
             ext4 = str(sub.get("external4th") or "").strip()
-            if ext4 and ext4.lower() != "none" and ext4 not in st.get("external_4th", []):
+            existing_ext4_low = {str(x).strip().lower() for x in st.get("external_4th", [])}
+            if ext4 and ext4.lower() != "none" and ext4.lower() not in existing_ext4_low:
                 st["external_4th"] = [*st.get("external_4th", []), ext4]
+                ext_patched = True
             ext3 = str(sub.get("external3rd") or "").strip()
-            if ext3 and ext3.lower() != "none" and ext3 not in st.get("external_3rd", []):
+            existing_ext3_low = {str(x).strip().lower() for x in st.get("external_3rd", [])}
+            if ext3 and ext3.lower() != "none" and ext3.lower() not in existing_ext3_low:
                 st["external_3rd"] = [*st.get("external_3rd", []), ext3]
+                ext_patched = True
+
+    if ext_patched:
+        active_for_stats = [st for st in cohort["students"] if not st.get("excluded")] or cohort["students"]
+        c_subjs = cohort["subjects"]
+        n_subj_c = len(c_subjs)
+        for s_idx, subj in enumerate(c_subjs):
+            entry = cohort["demand"].get(subj)
+            if entry is not None:
+                for k_val in range(2, min(6, n_subj_c + 1)):
+                    entry[f"top_{k_val}"] = sum(
+                        1 for st in active_for_stats if st["ranks"][s_idx] <= student_required_electives(st, k_val)
+                    )
+        ext_3rd_counts: dict[str, int] = {}
+        ext_4th_counts: dict[str, int] = {}
+        reduced_cnt = 0
+        extra_cnt = 0
+        req_seats = 0
+        for st in active_for_stats:
+            k_def = student_required_electives(st, n_blocks=3)
+            req_seats += k_def
+            if k_def < 3 or st.get("external_3rd"):
+                reduced_cnt += 1
+            if st.get("external_4th"):
+                extra_cnt += 1
+            for lbl in st.get("external_3rd") or []:
+                ext_3rd_counts[lbl] = ext_3rd_counts.get(lbl, 0) + 1
+            for lbl in st.get("external_4th") or []:
+                ext_4th_counts[lbl] = ext_4th_counts.get(lbl, 0) + 1
+        cohort["required_in_school_seats"] = req_seats
+        cohort["reduced_load_students"] = reduced_cnt
+        cohort["extra_elective_students"] = extra_cnt
+        cohort["external_summary"]["required_in_school_seats"] = req_seats
+        cohort["external_summary"]["reduced_load_students"] = reduced_cnt
+        cohort["external_summary"]["extra_elective_students"] = extra_cnt
+        cohort["external_summary"]["external_3rd_counts"] = ext_3rd_counts
+        cohort["external_summary"]["external_4th_counts"] = ext_4th_counts
+        cohort["validation"]["required_in_school_seats"] = req_seats
+        cohort["validation"]["reduced_load_students"] = reduced_cnt
+        cohort["validation"]["extra_elective_students"] = extra_cnt
+        cohort["suggested_config"] = suggest_subject_config(c_subjs, cohort["demand"], n_blocks=3, default_cap=32)
 
     backup_path_str: str | None = None
     if backup_dir is not None:
