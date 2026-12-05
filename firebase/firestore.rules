@@ -178,12 +178,7 @@ service cloud.firestore {
 
     function isValidTeacherSubmission(studentId) {
       let d = request.resource.data;
-      let offered = publicConfig().offeredSubjects;
-      return publicConfigExists()
-        && offered is list
-        && offered.size() >= 1
-        && offered.size() <= 20
-        && d.keys().hasOnly([
+      return d.keys().hasOnly([
           'studentId',
           'email',
           'ranks',
@@ -203,7 +198,10 @@ service cloud.firestore {
         && d.email is string
         && d.email.size() > 0
         && d.email.size() <= 120
-        && isValidRankPermutation(d.ranks, offered.size())
+        && d.ranks is list
+        && d.ranks.size() >= 1
+        && d.ranks.size() <= 20
+        && isValidRankPermutation(d.ranks, d.ranks.size())
         && optionalShortString(d, 'mathModule', 120)
         && optionalShortString(d, 'external3rd', 120)
         && optionalShortString(d, 'external4th', 120)
@@ -359,37 +357,37 @@ service cloud.firestore {
 
     // Student identity roster (strictly NO marks, scores, or ranks)
     match /students/{studentId} {
-      allow get: if isOwnStudent(studentId) || isTeacher();
+      allow get: if isTeacher() || isOwnStudent(studentId);
       allow list: if isTeacher();
       allow write: if isTeacher();
     }
 
     // Stage 1 preference submissions
     match /submissions/{studentId} {
-      allow get: if isOwnStudent(studentId) || isTeacher();
+      allow get: if isTeacher() || isOwnStudent(studentId);
       allow list: if isTeacher();
-      allow create, update: if (isOwnStudent(studentId)
+      allow create, update: if (isTeacher() && isValidTeacherSubmission(studentId))
+        || (isOwnStudent(studentId)
           && stage1WindowOpen()
-          && isValidSubmission(studentId))
-        || (isTeacher() && isValidTeacherSubmission(studentId));
+          && isValidSubmission(studentId));
       allow delete: if isTeacher();
     }
 
     // Individual published allocation results (stripped {block, subject} only)
     match /results/{studentId} {
-      allow get: if isOwnStudent(studentId) || isTeacher();
+      allow get: if isTeacher() || isOwnStudent(studentId);
       allow list: if isTeacher();
       allow write: if isTeacher();
     }
 
     // Stage 2 Drop/Add appeals
     match /appeals/{studentId} {
-      allow get: if isOwnStudent(studentId) || isTeacher();
+      allow get: if isTeacher() || isOwnStudent(studentId);
       allow list: if isTeacher();
       allow create, update: if isOwnStudent(studentId)
         && stage2WindowOpen()
         && isValidAppeal(studentId);
-      allow delete: if (isOwnStudent(studentId) && stage2WindowOpen()) || isTeacher();
+      allow delete: if isTeacher() || (isOwnStudent(studentId) && stage2WindowOpen());
     }
 
     // Immutable append-only audit trail (tamper-proof)

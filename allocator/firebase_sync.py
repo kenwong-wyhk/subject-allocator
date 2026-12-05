@@ -1158,6 +1158,11 @@ class FirestoreRestClient:
                 break
         return doc_ids
 
+    # Cloud Firestore Security Rules cap cross-document exists()/get() reads at 20
+    # per :commit batch. Co-teachers in /config/admins trigger 2 lookups per doc
+    # inside isTeacher(), so 8 docs/sub-batch (16 <= 20) stays safely under the cap.
+    RULES_READ_SAFE_BATCH_SIZE = 8
+
     def batch_write_docs(
         self,
         items: list[tuple[str, dict[str, Any]]],
@@ -1170,10 +1175,13 @@ class FirestoreRestClient:
 
         if self.use_batch_commit:
             commit_url = f"{self.base_url}:commit"
+            safe_sub_size = self.RULES_READ_SAFE_BATCH_SIZE
+            active_chunk_size = max(1, int(chunk_size))
             written = 0
+            start = 0
             try:
-                for start in range(0, len(items), chunk_size):
-                    chunk = items[start : start + chunk_size]
+                while start < len(items):
+                    chunk = items[start : start + active_chunk_size]
                     writes = []
                     for doc_path, data in chunk:
                         clean_path = doc_path.strip("/")
@@ -1185,8 +1193,18 @@ class FirestoreRestClient:
                                 }
                             }
                         )
-                    self._request_json("POST", commit_url, {"writes": writes})
-                    written += len(chunk)
+                    try:
+                        self._request_json("POST", commit_url, {"writes": writes})
+                        written += len(chunk)
+                    except FirestoreError as chunk_exc:
+                        if chunk_exc.status_code != 403 or len(chunk) <= safe_sub_size:
+                            raise
+                        for sub_start in range(0, len(writes), safe_sub_size):
+                            sub_writes = writes[sub_start : sub_start + safe_sub_size]
+                            self._request_json("POST", commit_url, {"writes": sub_writes})
+                            written += len(sub_writes)
+                        active_chunk_size = safe_sub_size
+                    start += len(chunk)
                 return written
             except FirestoreError as exc:
                 if exc.status_code not in (404, 405, 501):

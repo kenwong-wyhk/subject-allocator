@@ -30,6 +30,7 @@ from allocator.firebase_sync import (
     ALLOWED_ROSTER_KEYS,
     ALLOWED_SUBMISSION_KEYS,
     FORBIDDEN_SENSITIVE_KEYS,
+    FirestoreError,
     FirestoreRestClient,
     FirestoreTimestamp,
     LocalPortalStore,
@@ -86,10 +87,18 @@ def _collect_all_keys(obj: Any) -> set[str]:
 class MockFirestoreServer:
     """In-process pure-stdlib HTTP mock of Cloud Firestore v1 REST API."""
 
-    def __init__(self, project_id: str = "demo-wyhk-portal", expected_token: str = "test-id-token", support_commit: bool = True) -> None:
+    def __init__(
+        self,
+        project_id: str = "demo-wyhk-portal",
+        expected_token: str = "test-id-token",
+        support_commit: bool = True,
+        max_commit_writes: int | None = None,
+    ) -> None:
         self.project_id = project_id
         self.expected_token = expected_token
         self.support_commit = support_commit
+        self.max_commit_writes = max_commit_writes
+        self.commit_batch_sizes: list[int] = []
         self.docs: dict[str, dict[str, Any]] = {}  # "collection/docId" -> raw REST fields dict
         self.lock = threading.Lock()
         self.prefix = f"/v1/projects/{project_id}/databases/(default)/documents"
@@ -199,6 +208,15 @@ class MockFirestoreServer:
                         return
                     body = self._read_body()
                     writes = body.get("writes") or []
+                    with parent.lock:
+                        parent.commit_batch_sizes.append(len(writes))
+                        limit = parent.max_commit_writes
+                    if limit is not None and len(writes) > limit:
+                        self._send(
+                            HTTPStatus.FORBIDDEN,
+                            {"error": {"message": "Missing or insufficient permissions."}},
+                        )
+                        return
                     with parent.lock:
                         for w in writes:
                             upd = w.get("update") or {}
@@ -654,6 +672,77 @@ class TestMockFirestoreEndToEnd(unittest.TestCase):
         finally:
             mock.stop()
 
+    def test_batch_write_docs_splits_on_403_read_limit_and_propagates_small_403(self) -> None:
+        def _make_items(count: int) -> list[tuple[str, dict[str, Any]]]:
+            return [
+                (
+                    f"submissions/{260000 + i}",
+                    {
+                        "studentId": str(260000 + i),
+                        "email": f"s{260000 + i}@wahyan.edu.hk",
+                        "ranks": [1, 2, 3],
+                        "submittedAt": FirestoreTimestamp("2026-12-05T02:00:00Z"),
+                    },
+                )
+                for i in range(1, count + 1)
+            ]
+
+        # 1. Bootstrap admin (0 reads/doc): single :commit succeeds with full batch
+        srv_ok = MockFirestoreServer(project_id="wyhk-admin", expected_token="tok", max_commit_writes=None)
+        srv_ok.start()
+        try:
+            client = FirestoreRestClient("wyhk-admin", id_token="tok", base_url=srv_ok.base_url)
+            written = client.batch_write_docs(_make_items(142), chunk_size=200)
+            self.assertEqual(written, 142)
+            self.assertEqual(srv_ok.commit_batch_sizes, [142])
+        finally:
+            srv_ok.stop()
+
+        # 2. Co-teacher hitting Firestore's 20-read batch cap (2 reads/doc -> <= 8 docs succeed)
+        srv_cap = MockFirestoreServer(project_id="wyhk-coteacher", expected_token="tok", max_commit_writes=8)
+        srv_cap.start()
+        try:
+            client = FirestoreRestClient("wyhk-coteacher", id_token="tok", base_url=srv_cap.base_url)
+            written = client.batch_write_docs(_make_items(142), chunk_size=200)
+            self.assertEqual(written, 142)
+            self.assertEqual(srv_cap.commit_batch_sizes[0], 142)
+            retries = srv_cap.commit_batch_sizes[1:]
+            self.assertEqual(retries, [8] * 17 + [6])
+            self.assertTrue(all(size <= 8 for size in retries))
+            self.assertEqual(len(srv_cap.all_py_docs()), 142)
+
+            # Multi-chunk call stays at <= 8 after the first 403 without extra failing large chunks
+            srv_cap.commit_batch_sizes.clear()
+            srv_cap.docs.clear()
+            written_multi = client.batch_write_docs(_make_items(25), chunk_size=12)
+            self.assertEqual(written_multi, 25)
+            self.assertEqual(srv_cap.commit_batch_sizes, [12, 8, 4, 8, 5])
+            self.assertEqual(len(srv_cap.all_py_docs()), 25)
+        finally:
+            srv_cap.stop()
+
+        # 3. Genuine 403 when <= 8-doc batch is also rejected propagates cleanly
+        srv_deny = MockFirestoreServer(project_id="wyhk-deny", expected_token="tok", max_commit_writes=0)
+        srv_deny.start()
+        try:
+            client = FirestoreRestClient("wyhk-deny", id_token="tok", base_url=srv_deny.base_url)
+            # Chunk > 8 retries once with 8 docs, then raises 403 immediately
+            with self.assertRaises(FirestoreError) as ctx_large:
+                client.batch_write_docs(_make_items(20), chunk_size=200)
+            self.assertEqual(ctx_large.exception.status_code, 403)
+            self.assertEqual(srv_deny.commit_batch_sizes, [20, 8])
+
+            # Chunk <= 8 does not retry and raises 403 directly
+            for n_items, c_size in ((8, 200), (5, 200), (10, 8)):
+                srv_deny.commit_batch_sizes.clear()
+                with self.subTest(n_items=n_items, chunk_size=c_size):
+                    with self.assertRaises(FirestoreError) as ctx_small:
+                        client.batch_write_docs(_make_items(n_items), chunk_size=c_size)
+                    self.assertEqual(ctx_small.exception.status_code, 403)
+                    self.assertEqual(srv_deny.commit_batch_sizes, [min(n_items, c_size)])
+        finally:
+            srv_deny.stop()
+
 
 class TestLocalStudentPortalAndTeacherApi(unittest.TestCase):
     """Tests for /student portal static routes, simulator API, and /api/portal/* endpoints."""
@@ -980,14 +1069,26 @@ class TestFirebaseProjectConfigAndRules(unittest.TestCase):
         self.assertIn("inSchoolBlocks", tch_keys)
         self.assertEqual({k.lower() for k in tch_keys} & FORBIDDEN_SENSITIVE_KEYS, set())
 
-        self.assertIn("publicConfigExists()", tch_body)
+        self.assertIn("let offered = publicConfig().offeredSubjects;", stu_body)
+        self.assertIn("isValidRankPermutation(d.ranks, offered.size())", stu_body)
+
+        # Teacher submission validator must execute zero cross-document reads
+        tch_code = re.sub(r"//.*", "", tch_body)
+        self.assertNotIn("publicConfig", tch_code)
+        self.assertIsNone(re.search(r"\bget\s*\(", tch_code))
+        self.assertIsNone(re.search(r"\bexists\s*\(", tch_code))
+        self.assertIn("d.keys().hasAll(['studentId', 'email', 'ranks', 'submittedAt'])", tch_body)
         self.assertIn("d.studentId == studentId", tch_body)
         self.assertIn("d.email is string", tch_body)
         self.assertIn("d.email.size() > 0", tch_body)
         self.assertIn("d.email.size() <= 120", tch_body)
-        self.assertIn("isValidRankPermutation(d.ranks, offered.size())", tch_body)
+        self.assertIn("d.ranks is list", tch_body)
+        self.assertIn("d.ranks.size() >= 1", tch_body)
+        self.assertIn("d.ranks.size() <= 20", tch_body)
+        self.assertIn("isValidRankPermutation(d.ranks, d.ranks.size())", tch_body)
         self.assertIn("d.inSchoolBlocks is int && d.inSchoolBlocks >= 1 && d.inSchoolBlocks <= 20", tch_body)
         self.assertIn("d.submittedAt is timestamp", tch_body)
+        self.assertIn("(!('updatedAt' in d) || d.updatedAt is timestamp)", tch_body)
 
         m_sub_match = re.search(r"match /submissions/\{studentId\}\s*\{([^}]+)\}", rules, re.DOTALL)
         self.assertIsNotNone(m_sub_match)
@@ -998,6 +1099,76 @@ class TestFirebaseProjectConfigAndRules(unittest.TestCase):
         self.assertIn("stage1WindowOpen()", sub_match_body)
         self.assertIn("isValidSubmission(studentId)", sub_match_body)
         self.assertIn("isTeacher() && isValidTeacherSubmission(studentId)", sub_match_body)
+
+    def test_firestore_rules_teacher_short_circuit_and_zero_reads(self) -> None:
+        rules = (REPO_ROOT / "firebase" / "firestore.rules").read_text(encoding="utf-8")
+
+        # Every collection block must short-circuit isTeacher() before isOwnStudent(studentId)
+        for col in ("students", "submissions", "results", "appeals"):
+            m_col = re.search(rf"match /{col}/\{{studentId\}}\s*\{{([^}}]+)\}}", rules, re.DOTALL)
+            self.assertIsNotNone(m_col, f"Missing match block for /{col}/{{studentId}}")
+            assert m_col is not None
+            body = m_col.group(1)
+
+            m_get = re.search(r"allow\s+get\s*:\s*if\s+([^;]+);", body, re.DOTALL)
+            self.assertIsNotNone(m_get, f"Missing allow get in /{col}")
+            assert m_get is not None
+            get_expr = m_get.group(1).strip()
+            self.assertIn("isTeacher()", get_expr)
+            self.assertIn("isOwnStudent(studentId)", get_expr)
+            self.assertLess(
+                get_expr.index("isTeacher()"),
+                get_expr.index("isOwnStudent(studentId)"),
+                f"isTeacher() must precede isOwnStudent(studentId) in /{col} allow get",
+            )
+
+            m_del = re.search(r"allow\s+delete\s*:\s*if\s+([^;]+);", body, re.DOTALL)
+            if m_del is not None:
+                del_expr = m_del.group(1).strip()
+                self.assertTrue(
+                    del_expr.startswith("isTeacher()"),
+                    f"isTeacher() must come first in /{col} allow delete: {del_expr}",
+                )
+                if "isOwnStudent(studentId)" in del_expr:
+                    self.assertLess(
+                        del_expr.index("isTeacher()"),
+                        del_expr.index("isOwnStudent(studentId)"),
+                    )
+
+            for m_rule in re.finditer(r"allow\s+([^:]+):\s*if\s+([^;]+);", body, re.DOTALL):
+                expr = m_rule.group(2)
+                if "isTeacher()" in expr and "isOwnStudent(" in expr:
+                    self.assertLess(
+                        expr.index("isTeacher()"),
+                        expr.index("isOwnStudent("),
+                        f"isTeacher() must precede isOwnStudent() in /{col} allow {m_rule.group(1).strip()}",
+                    )
+
+        # /submissions/{studentId} create, update puts (isTeacher() && isValidTeacherSubmission(studentId)) first
+        m_sub = re.search(r"match /submissions/\{studentId\}\s*\{([^}]+)\}", rules, re.DOTALL)
+        assert m_sub is not None
+        m_cu = re.search(r"allow\s+create\s*,\s*update\s*:\s*if\s+([^;]+);", m_sub.group(1), re.DOTALL)
+        self.assertIsNotNone(m_cu)
+        assert m_cu is not None
+        cu_expr = re.sub(r"\s+", " ", m_cu.group(1)).strip()
+        teacher_branch = "(isTeacher() && isValidTeacherSubmission(studentId))"
+        self.assertIn(teacher_branch, cu_expr)
+        self.assertIn("isOwnStudent(studentId)", cu_expr)
+        self.assertLess(cu_expr.index(teacher_branch), cu_expr.index("isOwnStudent(studentId)"))
+        self.assertTrue(cu_expr.startswith(teacher_branch))
+
+        # isValidTeacherSubmission executes ZERO exists()/get()/publicConfig reads
+        m_tch = re.search(
+            r"function\s+isValidTeacherSubmission\(studentId\)\s*\{(.*?)\n    \}",
+            rules,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_tch)
+        assert m_tch is not None
+        tch_code = re.sub(r"//.*", "", m_tch.group(1))
+        self.assertNotIn("publicConfig", tch_code)
+        self.assertNotIn("get(", tch_code)
+        self.assertNotIn("exists(", tch_code)
 
     def test_firebase_json_and_gitignore(self) -> None:
         fb_json = json.loads((REPO_ROOT / "firebase" / "firebase.json").read_text(encoding="utf-8"))
