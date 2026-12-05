@@ -21,5 +21,12 @@ if [[ -z "$PYTHON_BIN" ]]; then
   exit 1
 fi
 
+if [[ -z "${SSL_CERT_FILE:-}" && -f "/etc/ssl/cert.pem" && -r "/etc/ssl/cert.pem" ]]; then
+  PY_CAFILE="$("$PYTHON_BIN" -c 'import ssl; print(ssl.get_default_verify_paths().cafile or "")' 2>/dev/null || true)"
+  if [[ -z "$PY_CAFILE" || ! -f "$PY_CAFILE" ]]; then
+    export SSL_CERT_FILE="/etc/ssl/cert.pem"
+  fi
+fi
+
 echo "Starting Subject Allocator with $PYTHON_BIN..."
 exec "$PYTHON_BIN" "$SCRIPT_DIR/app.py" --port 8765

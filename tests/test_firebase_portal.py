@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import ssl
 import subprocess
+import sys
 import tempfile
 import threading
+import types
 import unittest
 import urllib.error
 import urllib.parse
@@ -16,6 +20,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from allocator.appeals import solve_appeals
 from allocator.firebase_sync import (
@@ -28,6 +33,8 @@ from allocator.firebase_sync import (
     FirestoreTimestamp,
     LocalPortalStore,
     PrivacyViolationError,
+    _SYSTEM_CA_BUNDLE_PATHS,
+    _build_verified_ssl_context,
     assert_outbound_safe,
     derive_offered_subjects,
     fetch_submission_status,
@@ -1530,6 +1537,144 @@ console.log("NODE_OFFERED_SYNC_OK");
         self.assertIn('addEventListener("focus"', stu_js)
         self.assertIn("portalSubjectDriftBadge", idx_html)
         self.assertIn("Unpublished subject change", idx_html)
+
+
+class TestFirestoreSslVerification(unittest.TestCase):
+    """Strict TLS verification and root CA bundle fallback tests."""
+
+    @staticmethod
+    def _first_existing_ca_bundle() -> Path | None:
+        for candidate in _SYSTEM_CA_BUNDLE_PATHS:
+            p = Path(candidate)
+            if p.is_file() and os.access(p, os.R_OK):
+                return p
+        return None
+
+    def test_build_verified_ssl_context_strict_defaults_and_empty_fallback(self) -> None:
+        direct_ctx = _build_verified_ssl_context()
+        self.assertEqual(direct_ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(direct_ctx.check_hostname)
+        self.assertGreater(len(direct_ctx.get_ca_certs()), 0)
+
+        empty_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.assertEqual(len(empty_ctx.get_ca_certs()), 0)
+        clean_env = {k: v for k, v in os.environ.items() if k != "SSL_CERT_FILE"}
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.dict(sys.modules, {"certifi": None}),
+            mock.patch("allocator.firebase_sync.ssl.create_default_context", return_value=empty_ctx),
+        ):
+            ctx = _build_verified_ssl_context()
+
+        self.assertIs(ctx, empty_ctx)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+        self.assertGreater(len(ctx.get_ca_certs()), 0)
+
+    def test_build_verified_ssl_context_ca_priority_order(self) -> None:
+        system_ca = self._first_existing_ca_bundle()
+        self.assertIsNotNone(system_ca, "Expected at least one readable OS CA bundle")
+        assert system_ca is not None
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_bundle = Path(tmpdir) / "env-cert.pem"
+            certifi_bundle = Path(tmpdir) / "certifi-cert.pem"
+            bad_bundle = Path(tmpdir) / "invalid-cert.pem"
+            shutil.copyfile(system_ca, env_bundle)
+            shutil.copyfile(system_ca, certifi_bundle)
+            bad_bundle.write_text("not a pem bundle\n", encoding="utf-8")
+
+            fake_certifi = types.SimpleNamespace(where=lambda: str(certifi_bundle))
+
+            # 1. SSL_CERT_FILE takes precedence over certifi and OS bundles
+            loaded_env: list[str] = []
+            ctx1 = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            orig_load1 = ctx1.load_verify_locations
+
+            def spy_load1(*args: Any, **kwargs: Any) -> Any:
+                if kwargs.get("cafile"):
+                    loaded_env.append(str(kwargs["cafile"]))
+                return orig_load1(*args, **kwargs)
+
+            with (
+                mock.patch.dict(os.environ, {"SSL_CERT_FILE": str(env_bundle)}, clear=False),
+                mock.patch.dict(sys.modules, {"certifi": fake_certifi}),
+                mock.patch("allocator.firebase_sync.ssl.create_default_context", return_value=ctx1),
+                mock.patch.object(ctx1, "load_verify_locations", side_effect=spy_load1),
+            ):
+                res1 = _build_verified_ssl_context()
+            self.assertEqual(loaded_env, [str(env_bundle)])
+            self.assertEqual(res1.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(res1.check_hostname)
+            self.assertGreater(len(res1.get_ca_certs()), 0)
+
+            # 2. Invalid SSL_CERT_FILE falls through to certifi.where() before OS bundles
+            loaded_certifi: list[str] = []
+            ctx2 = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            orig_load2 = ctx2.load_verify_locations
+
+            def spy_load2(*args: Any, **kwargs: Any) -> Any:
+                if kwargs.get("cafile"):
+                    loaded_certifi.append(str(kwargs["cafile"]))
+                return orig_load2(*args, **kwargs)
+
+            with (
+                mock.patch.dict(os.environ, {"SSL_CERT_FILE": str(bad_bundle)}, clear=False),
+                mock.patch.dict(sys.modules, {"certifi": fake_certifi}),
+                mock.patch("allocator.firebase_sync.ssl.create_default_context", return_value=ctx2),
+                mock.patch.object(ctx2, "load_verify_locations", side_effect=spy_load2),
+            ):
+                res2 = _build_verified_ssl_context()
+            self.assertEqual(loaded_certifi, [str(bad_bundle), str(certifi_bundle)])
+            self.assertEqual(res2.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(res2.check_hostname)
+            self.assertGreater(len(res2.get_ca_certs()), 0)
+
+    def test_rest_client_passes_ssl_context_to_urlopen(self) -> None:
+        class _FakeResponse:
+            def __init__(self, payload: dict[str, Any]) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> _FakeResponse:
+                return self
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+                return False
+
+        custom_ctx = _build_verified_ssl_context()
+        seen_contexts: list[Any] = []
+
+        def fake_urlopen(req: Any, *args: Any, **kwargs: Any) -> _FakeResponse:
+            seen_contexts.append(kwargs.get("context"))
+            return _FakeResponse({"fields": {"stage": {"stringValue": "stage1_open"}}})
+
+        client_custom = FirestoreRestClient("demo-proj", id_token="tok", ssl_context=custom_ctx)
+        with mock.patch("allocator.firebase_sync.urllib.request.urlopen", side_effect=fake_urlopen):
+            doc = client_custom.get_doc("config/public")
+            client_custom.patch_doc("config/public", {"stage": "stage1_open"})
+        self.assertEqual(doc, {"stage": "stage1_open"})
+        self.assertEqual(len(seen_contexts), 2)
+        for used_ctx in seen_contexts:
+            self.assertIs(used_ctx, custom_ctx)
+
+        seen_default: list[Any] = []
+
+        def fake_urlopen_default(req: Any, *args: Any, **kwargs: Any) -> _FakeResponse:
+            seen_default.append(kwargs.get("context"))
+            return _FakeResponse({"writeResults": [{}]})
+
+        client_default = FirestoreRestClient("demo-proj", id_token="tok")
+        with mock.patch("allocator.firebase_sync.urllib.request.urlopen", side_effect=fake_urlopen_default):
+            client_default.batch_write_docs([("config/public", {"stage": "closed"})])
+        self.assertEqual(len(seen_default), 1)
+        default_ctx = seen_default[0]
+        self.assertIsInstance(default_ctx, ssl.SSLContext)
+        self.assertEqual(default_ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(default_ctx.check_hostname)
+        self.assertGreater(len(default_ctx.get_ca_certs()), 0)
 
 
 if __name__ == "__main__":

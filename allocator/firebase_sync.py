@@ -15,7 +15,9 @@ import copy
 import csv
 import io
 import json
+import os
 import re
+import ssl
 import threading
 import urllib.error
 import urllib.parse
@@ -918,6 +920,61 @@ def sanitize_result_doc(
 # ---------------------------------------------------------------------------
 
 
+_SYSTEM_CA_BUNDLE_PATHS: tuple[str, ...] = (
+    "/etc/ssl/cert.pem",  # macOS
+    "/etc/ssl/certs/ca-certificates.crt",  # Debian/Ubuntu
+    "/etc/pki/tls/certs/ca-bundle.crt",  # RHEL/Fedora
+    "/etc/ssl/ca-bundle.pem",  # openSUSE
+)
+
+
+def _build_verified_ssl_context() -> ssl.SSLContext:
+    """Build a strictly verified TLS context with OS/certifi CA bundle fallback.
+
+    Python.org macOS installers lack a default OpenSSL cert.pem until
+    "Install Certificates.command" is run, leaving `ssl.create_default_context()`
+    with zero root CAs. When that occurs, probe `SSL_CERT_FILE`, `certifi`, and
+    standard OS CA bundle paths while preserving strict certificate and hostname
+    verification.
+    """
+    ctx = ssl.create_default_context()
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = True
+    if not ctx.get_ca_certs():
+        candidates: list[str] = []
+        env_ca = (os.environ.get("SSL_CERT_FILE") or "").strip()
+        if env_ca:
+            candidates.append(env_ca)
+        try:
+            import certifi  # type: ignore[import-not-found]
+        except ImportError:
+            pass
+        else:
+            try:
+                certifi_ca = str(certifi.where() or "").strip()
+            except Exception:
+                certifi_ca = ""
+            if certifi_ca:
+                candidates.append(certifi_ca)
+        candidates.extend(_SYSTEM_CA_BUNDLE_PATHS)
+
+        seen: set[str] = set()
+        for raw_path in candidates:
+            if not raw_path or raw_path in seen:
+                continue
+            seen.add(raw_path)
+            try:
+                ca_path = Path(raw_path)
+                if not ca_path.is_file() or not os.access(ca_path, os.R_OK):
+                    continue
+                ctx.load_verify_locations(cafile=str(ca_path))
+            except (OSError, ValueError, ssl.SSLError):
+                continue
+            if ctx.get_ca_certs():
+                break
+    return ctx
+
+
 class FirestoreRestClient:
     """Minimal Cloud Firestore v1 REST client using Python stdlib `urllib.request`."""
 
@@ -928,6 +985,7 @@ class FirestoreRestClient:
         base_url: str | None = None,
         timeout: float = 20.0,
         use_batch_commit: bool = True,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self.project_id = str(project_id or "").strip()
         if not self.project_id:
@@ -941,6 +999,7 @@ class FirestoreRestClient:
         self.doc_name_prefix = f"projects/{self.project_id}/databases/(default)/documents"
         self.timeout = float(timeout)
         self.use_batch_commit = bool(use_batch_commit)
+        self._ssl_context = ssl_context if ssl_context is not None else _build_verified_ssl_context()
 
     def _headers(self, has_body: bool = False) -> dict[str, str]:
         hdrs: dict[str, str] = {"Accept": "application/json"}
@@ -964,7 +1023,7 @@ class FirestoreRestClient:
             method=method,
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=self._ssl_context) as resp:
                 body = resp.read().decode("utf-8")
                 return json.loads(body) if body.strip() else {}
         except urllib.error.HTTPError as exc:
