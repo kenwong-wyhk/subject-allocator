@@ -18,15 +18,15 @@
         <span class="brand__title">Subject Allocator</span>
       </a>
       <nav class="stage-switcher" aria-label="Annual workflow stages">
-        <button id="btnStage1" type="button" class="stage-switcher__btn" data-stage="stage-1" aria-pressed="true">1. Choices</button>
-        <button id="btnStage2" type="button" class="stage-switcher__btn" data-stage="stage-2" aria-pressed="false">2. Round 1</button>
-        <button id="btnStage3" type="button" class="stage-switcher__btn" data-stage="stage-3" aria-pressed="false">3. Appeals</button>
-        <button id="btnStage4" type="button" class="stage-switcher__btn" data-stage="stage-4" aria-pressed="false">4. Final</button>
-        <button id="btnStage5" type="button" class="stage-switcher__btn" data-stage="stage-5" aria-pressed="false">5. Rosters</button>
+        <button id="btnStage1" type="button" class="stage-switcher__btn" data-stage="stage-1" aria-label="1. Choices" aria-pressed="true"><span class="stage-number">1.&nbsp;</span>Choices</button>
+        <button id="btnStage2" type="button" class="stage-switcher__btn" data-stage="stage-2" aria-label="2. Round 1" aria-pressed="false"><span class="stage-number">2.&nbsp;</span>Round 1</button>
+        <button id="btnStage3" type="button" class="stage-switcher__btn" data-stage="stage-3" aria-label="3. Appeals" aria-pressed="false"><span class="stage-number">3.&nbsp;</span>Appeals</button>
+        <button id="btnStage4" type="button" class="stage-switcher__btn" data-stage="stage-4" aria-label="4. Final" aria-pressed="false"><span class="stage-number">4.&nbsp;</span>Final</button>
+        <button id="btnStage5" type="button" class="stage-switcher__btn" data-stage="stage-5" aria-label="5. Rosters" aria-pressed="false"><span class="stage-number">5.&nbsp;</span>Rosters</button>
       </nav>
       <div class="header-actions">
         <span id="cohortStatusBadge" class="cohort-status" role="status" aria-live="polite">No cohort</span>
-        <button id="btnStagePortal" type="button" class="btn btn--sm" aria-haspopup="dialog" aria-controls="portalWorkspace">Portal settings</button>
+        <button id="btnStagePortal" aria-expanded="false" type="button" class="btn btn--sm" aria-haspopup="dialog" aria-controls="portalWorkspace">Portal settings</button>
         <button id="btnLoadSampleTop" type="button" class="btn btn--sm">Load sample</button>
       </div>
     </div>
@@ -63,110 +63,14 @@
           <h2 id="setupHeading" class="stage-head__title">1. Collecting choices</h2>
           <p id="setupSummaryLine" class="setup-panel__sub" hidden></p>
         </div>
-        <div id="s1OfferingsSummaryMeta" class="file-meta" aria-live="polite"></div>
+        <button id="btnReviewDemand" type="button" class="btn btn--sm" hidden>Review demand</button>
       </div>
 
-      <!-- Panel 1A: Full Class Offerings & Caps (inherited by Student Portal and Stage 2) -->
-      <section class="setup-panel" aria-labelledby="s1OfferingsHeading">
+      <!-- Panel 1A: Source Mode Switch (Import file vs Student portal) -->
+      <section class="setup-panel choices-source" aria-labelledby="s1SourceHeading">
         <div class="setup-panel__bar">
           <div class="setup-panel__heading portal-head-row">
-            <h2 id="s1OfferingsHeading">Class offerings</h2>
-            <span id="portalSubjectDriftBadge" class="tag tag--backup" hidden>Unpublished subject change</span>
-          </div>
-          <div class="run-footer__actions">
-            <button id="btnResetSuggested" type="button" class="btn btn--sm">Reset defaults</button>
-          </div>
-        </div>
-
-        <div id="configBand" class="config-band config-band--top">
-          <div class="config-toolbar">
-            <div class="config-toolbar__group">
-              <div class="field">
-                <label class="field__label" for="blockCountSelect">Blocks</label>
-                <select id="blockCountSelect" class="select" name="block_count">
-                  <option value="2">2 blocks</option>
-                  <option value="3" selected>3 blocks</option>
-                  <option value="4">4 blocks</option>
-                  <option value="5">5 blocks</option>
-                </select>
-              </div>
-
-              <div class="field">
-                <span class="field__label">Names</span>
-                <div id="blockNamesRow" class="block-names-row"></div>
-              </div>
-
-              <div class="field">
-                <label class="field__label" for="defaultCapInput">Max class size</label>
-                <div class="block-names-row">
-                  <input id="defaultCapInput" class="input input--num" type="number" min="1" max="200" value="32" inputmode="numeric">
-                  <button id="btnApplyDefaultCap" type="button" class="btn">Apply all</button>
-                </div>
-              </div>
-
-              <div class="field">
-                <label class="field__label" for="m1CapInput" title="Max capacity for Mathematics M1 outside X1-X3 blocks (0 closes module)">M1 cap</label>
-                <input id="m1CapInput" class="input input--num" type="number" min="0" max="500" value="36" inputmode="numeric">
-              </div>
-
-              <div class="field">
-                <label class="field__label" for="m2CapInput" title="Max capacity for Mathematics M2 outside X1-X3 blocks (0 closes module)">M2 cap</label>
-                <input id="m2CapInput" class="input input--num" type="number" min="0" max="500" value="36" inputmode="numeric">
-              </div>
-            </div>
-
-            <div class="config-toolbar__group">
-              <div class="field">
-                <span class="field__label">Block layout</span>
-                <div id="globalBlockRuleToggle" class="mode-toggle" role="group" aria-label="Block layout">
-                  <button id="btnLayoutSpread" type="button" class="mode-toggle__btn" aria-pressed="true">Spread multi-class (X1 to X3)</button>
-                  <button id="btnLayoutFlexible" type="button" class="mode-toggle__btn" aria-pressed="false">Flexible</button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div class="inline-controls inline-controls--wide">
-            <div class="field field--flex">
-              <label class="field__label" for="portalExt3Input">External 3rd</label>
-              <input id="portalExt3Input" class="input" type="text" value="Music, ERS, PE">
-            </div>
-            <div class="field field--flex">
-              <label class="field__label" for="portalExt4Input">External 4th</label>
-              <input id="portalExt4Input" class="input" type="text" value="VA, Music, ERS, PE">
-            </div>
-          </div>
-
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th scope="col">Subject</th>
-                  <th scope="col" class="num">1st</th>
-                  <th scope="col" class="num">2nd</th>
-                  <th scope="col" class="num">3rd</th>
-                  <th scope="col" class="num" id="thTopK">Primary</th>
-                  <th scope="col" class="num">4th</th>
-                  <th scope="col" class="num">5th</th>
-                  <th scope="col" title="Set Min and Max to 0 to mark subject unoffered">Min</th>
-                  <th scope="col" title="Set Min and Max to 0 to mark subject unoffered">Max</th>
-                  <th scope="col" title="Maximum students per class">Cap</th>
-                  <th scope="col" class="num">Seats</th>
-                  <th scope="col">Placement</th>
-                  <th scope="col">Blocks</th>
-                </tr>
-              </thead>
-              <tbody id="subjectsConfigBody"></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- Panel 1B: Source Mode Switch (Import file vs Student portal) -->
-      <section class="setup-panel" aria-labelledby="s1SourceHeading">
-        <div class="setup-panel__bar">
-          <div class="setup-panel__heading portal-head-row">
-            <h2 id="s1SourceHeading">Student choices</h2>
+            <h2 id="s1SourceHeading" tabindex="-1">Student choices</h2>
             <div class="mode-toggle" role="group" aria-label="Choice source">
               <button id="btnSourceFile" type="button" class="mode-toggle__btn" aria-pressed="true">Import file</button>
               <button id="btnSourcePortal" type="button" class="mode-toggle__btn" aria-pressed="false">Student portal</button>
@@ -182,14 +86,15 @@
         <div id="s1SourceFilePane" class="source-pane">
           <label id="choicesDropzone" class="dropzone" for="choicesFileInput">
             <span class="dropzone__copy">
-              <span class="dropzone__title">Drop preferences file</span>
+              <span class="dropzone__title">Drop a preferences file here</span>
               <span class="format-chips">
                 <span class="format-chip">.numbers</span>
                 <span class="format-chip">.xlsx</span>
                 <span class="format-chip">.csv</span>
+                <span class="format-chip">.tsv</span>
               </span>
             </span>
-            <span class="btn btn--sm" aria-hidden="true">Browse</span>
+            <span class="btn btn--primary" aria-hidden="true">Browse files</span>
             <input id="choicesFileInput" class="visually-hidden" type="file" accept=".numbers,.xlsx,.csv,.tsv">
           </label>
           <div id="choicesMeta" class="file-meta" aria-live="polite"></div>
@@ -254,7 +159,7 @@
             <div class="setup-column">
               <div class="s2-builder-head">
                 <h3>By class</h3>
-                <span class="tag" title="Exam scores, merit ranks, cut-offs, and repeater notes never leave this Mac">Marks stay local</span>
+                <span class="tag" title="Exam scores, merit ranks, cut-offs, and repeater notes stay on this computer">Marks stay local</span>
               </div>
               <div class="table-wrap">
                 <table class="data-table">
@@ -455,11 +360,114 @@
         </details>
       </section>
 
+      <!-- Panel 1B: Full Class Offerings & Caps (inherited by Student Portal and Stage 2) -->
+      <section class="setup-panel offerings-panel" aria-labelledby="s1OfferingsHeading">
+        <div class="setup-panel__bar">
+          <div class="setup-panel__heading portal-head-row">
+            <h2 id="s1OfferingsHeading" tabindex="-1">Class offerings</h2>
+            <div id="s1OfferingsSummaryMeta" class="file-meta" aria-live="polite"></div>
+            <span id="portalSubjectDriftBadge" class="tag tag--backup" hidden>Unpublished subject change</span>
+          </div>
+          <div class="run-footer__actions">
+            <button id="btnResetSuggested" type="button" class="btn btn--sm btn--ghost">Reset defaults</button>
+            <button id="btnToggleOfferings" type="button" class="btn btn--sm" aria-controls="configBand" aria-expanded="true">Collapse</button>
+          </div>
+        </div>
+
+        <div id="configBand" class="config-band config-band--top">
+          <div class="config-toolbar">
+            <div class="config-toolbar__group">
+              <div class="field">
+                <label class="field__label" for="blockCountSelect">Blocks</label>
+                <select id="blockCountSelect" class="select" name="block_count">
+                  <option value="2">2 blocks</option>
+                  <option value="3" selected>3 blocks</option>
+                  <option value="4">4 blocks</option>
+                  <option value="5">5 blocks</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <span class="field__label">Block names</span>
+                <div id="blockNamesRow" class="block-names-row"></div>
+              </div>
+
+              <div class="field">
+                <label class="field__label" for="defaultCapInput">Max class size</label>
+                <div class="block-names-row">
+                  <input id="defaultCapInput" class="input input--num" type="number" min="1" max="200" value="32" inputmode="numeric">
+                  <button id="btnApplyDefaultCap" type="button" class="btn">Apply to all</button>
+                </div>
+              </div>
+
+              <div class="field">
+                <label class="field__label" for="m1CapInput" title="Max capacity for Mathematics M1 outside X1-X3 blocks (0 closes module)">M1 cap</label>
+                <input id="m1CapInput" class="input input--num" type="number" min="0" max="500" value="36" inputmode="numeric">
+              </div>
+
+              <div class="field">
+                <label class="field__label" for="m2CapInput" title="Max capacity for Mathematics M2 outside X1-X3 blocks (0 closes module)">M2 cap</label>
+                <input id="m2CapInput" class="input input--num" type="number" min="0" max="500" value="36" inputmode="numeric">
+              </div>
+            </div>
+
+            <div class="config-toolbar__group">
+              <div class="field">
+                <span class="field__label">Block layout</span>
+                <div id="globalBlockRuleToggle" class="mode-toggle" role="group" aria-label="Block layout">
+                  <button id="btnLayoutSpread" type="button" class="mode-toggle__btn" aria-pressed="true">Spread multi-class (X1 to X3)</button>
+                  <button id="btnLayoutFlexible" type="button" class="mode-toggle__btn" aria-pressed="false">Flexible</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="inline-controls inline-controls--wide">
+            <div class="field field--flex">
+              <label class="field__label" for="portalExt3Input">External 3rd</label>
+              <input id="portalExt3Input" class="input" type="text" value="Music, ERS, PE">
+            </div>
+            <div class="field field--flex">
+              <label class="field__label" for="portalExt4Input">External 4th</label>
+              <input id="portalExt4Input" class="input" type="text" value="VA, Music, ERS, PE">
+            </div>
+          </div>
+
+          <div id="offeringColumns" class="mode-toggle mode-toggle--three" role="group" aria-label="Show table columns">
+            <button class="mode-toggle__btn" type="button" data-columns="demand" aria-pressed="false" hidden>Demand</button>
+            <button class="mode-toggle__btn" type="button" data-columns="classes" aria-pressed="true">Classes</button>
+            <button class="mode-toggle__btn" type="button" data-columns="blocks" aria-pressed="false">Blocks</button>
+          </div>
+          <div class="table-wrap offerings-wrap" tabindex="0" role="region" aria-label="Class offerings by subject">
+            <table class="data-table offerings-table" data-columns="classes" aria-labelledby="s1OfferingsHeading">
+              <thead>
+                <tr>
+                  <th scope="col">Subject</th>
+                  <th scope="col" class="num">1st</th>
+                  <th scope="col" class="num">2nd</th>
+                  <th scope="col" class="num">3rd</th>
+                  <th scope="col" class="num" id="thTopK">Primary</th>
+                  <th scope="col" class="num">4th</th>
+                  <th scope="col" class="num">5th</th>
+                  <th scope="col" title="Set Min and Max to 0 to mark subject unoffered">Min classes</th>
+                  <th scope="col" title="Set Min and Max to 0 to mark subject unoffered">Max classes</th>
+                  <th scope="col" title="Maximum students per class">Class cap</th>
+                  <th scope="col" class="num">Seats</th>
+                  <th scope="col">Placement</th>
+                  <th scope="col">Blocks</th>
+                </tr>
+              </thead>
+              <tbody id="subjectsConfigBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
       <!-- Panel 1C: Shared Choice & Demand Preview -->
       <section id="s1PreviewSection" class="setup-panel" aria-labelledby="s1PreviewHeading">
         <div class="setup-panel__bar">
           <div class="setup-panel__heading">
-            <h2 id="s1PreviewHeading">Choice &amp; demand summary</h2>
+            <h2 id="s1PreviewHeading" tabindex="-1">Choice &amp; demand summary</h2>
           </div>
           <div id="capacityCheckMeta" class="file-meta" aria-live="polite"></div>
         </div>
@@ -551,7 +559,7 @@
         <div class="run-footer">
           <span id="s1ForwardMeta" class="run-footer__meta">Load ranked choices to continue</span>
           <div class="run-footer__actions">
-            <button id="btnContinueStage2" type="button" class="btn btn--primary" disabled>Continue to Stage 2: Generate 1st round</button>
+            <button id="btnContinueStage2" type="button" class="btn btn--primary" disabled>Continue to Round 1</button>
           </div>
         </div>
       </section>
@@ -566,7 +574,7 @@
           <h2 id="r1StageHeading" class="stage-head__title">2. Generate 1st round result</h2>
           <p id="r1CohortSummaryLine" class="setup-panel__sub" hidden></p>
         </div>
-        <button id="btnToggleSetup" type="button" class="btn btn--sm" aria-expanded="true" hidden>Collapse setup</button>
+        <button id="btnToggleSetup" aria-controls="setupContent" type="button" class="btn btn--sm" aria-expanded="true" hidden>Collapse setup</button>
       </div>
 
       <section class="setup-panel" aria-labelledby="r1SetupHeading">
@@ -607,7 +615,7 @@
               <div id="r1QuickSubjectsGrid" class="quick-offerings__grid"></div>
               <div class="inline-controls">
                 <div class="field">
-                  <label class="field__label" for="r1QuickCapInput">Max size</label>
+                <label class="field__label" for="r1QuickCapInput">Max size for all classes</label>
                   <input id="r1QuickCapInput" class="input input--num" type="number" min="1" max="200" value="32" inputmode="numeric">
                 </div>
                 <div class="field">
@@ -720,6 +728,8 @@
                 </div>
               </div>
 
+              <p id="modeDescription" class="setup-panel__sub" aria-live="polite"></p>
+
               <!-- Editable Per-Rank Point Weights (visible when Custom is selected) -->
               <div id="customWeightsBand" class="custom-weights-band" hidden>
                 <div class="custom-weights-band__head">
@@ -778,7 +788,7 @@
           <div>
             <div class="results-heading-row">
               <h2 id="resultsHeading">Round 1 results</h2>
-              <span id="resultsStaleTag" class="tag tag--backup" title="Inputs changed; generate again" hidden>Outdated</span>
+              <span id="resultsStaleTag" class="tag tag--backup" hidden>Inputs changed. Generate Round 1 again.</span>
             </div>
             <p id="optimalityNote" class="optimality-note"></p>
           </div>
@@ -788,7 +798,7 @@
             <button id="btnDownloadStudentsCsv" type="button" class="btn btn--ghost">Students</button>
             <button id="btnDownloadRostersCsv" type="button" class="btn btn--ghost">Rosters</button>
             <button id="btnDownloadComparisonCsv" type="button" class="btn btn--ghost">Comparison</button>
-            <button id="btnProceedStage2" type="button" class="btn btn--primary">Proceed to Stage 3: Publish &amp; appeals</button>
+            <button id="btnProceedStage2" type="button" class="btn btn--primary">Continue to appeals</button>
           </div>
         </div>
 
@@ -1014,6 +1024,11 @@
         </div>
       </div>
 
+      <div id="s3Outdated" class="alert" role="status" hidden>
+        Round 1 inputs changed. Generate Round 1 again before publishing.
+        <button type="button" class="btn btn--sm" data-return-round1>Go to Round 1</button>
+      </div>
+
       <!-- Baseline & Portal Release -->
       <section class="setup-panel" aria-labelledby="s3ReleaseHeading">
         <div class="setup-panel__bar">
@@ -1031,7 +1046,7 @@
           <div class="setup-column">
             <h3>Round 1 baseline</h3>
             <div id="s3ScenarioPickerWrap" class="field" hidden>
-              <label class="field__label" for="portalScenarioSelect">Stage 2 scenario</label>
+              <label class="field__label" for="portalScenarioSelect">Round 1 source</label>
               <select id="portalScenarioSelect" class="select"></select>
             </div>
             <label id="s2Round1Dropzone" class="dropzone" for="s2Round1FileInput" title="Upload a saved Round 1 workbook or students.csv">
@@ -1092,10 +1107,10 @@
             </div>
             <label class="portal-check">
               <input id="portalFlipRound1Check" type="checkbox" checked>
-              <span>Open Stage 2 appeals on publish</span>
+              <span>Open appeals when publishing</span>
             </label>
             <div class="inline-controls">
-              <button id="btnPortalPublishRound1" type="button" class="btn" disabled>Publish Round 1 &amp; open appeals</button>
+              <button id="btnPortalPublishRound1" type="button" class="btn" disabled>Publish Round 1</button>
               <button id="btnS3RefreshPortal" type="button" class="btn btn--ghost btn--sm">Refresh</button>
             </div>
             <div id="s3PortalAppealStats" class="file-meta" aria-live="polite">
@@ -1249,7 +1264,7 @@
           <span id="s2QueueMeta" class="run-footer__meta" aria-live="polite">0 appeals collected</span>
           <div class="run-footer__actions">
             <button id="btnS2ClearQueue" type="button" class="btn" disabled>Clear</button>
-            <button id="btnProceedStage4" type="button" class="btn btn--primary">Proceed to Stage 4: Generate final result</button>
+            <button id="btnProceedStage4" type="button" class="btn btn--primary">Continue to final allocation</button>
           </div>
         </div>
       </section>
@@ -1266,8 +1281,13 @@
         </div>
         <div class="run-footer__actions">
           <button id="btnS4BackToStage3" type="button" class="btn btn--sm">Edit appeals in Stage 3</button>
-          <button id="btnS2ToggleSetup" type="button" class="btn btn--sm" aria-expanded="true" hidden>Collapse setup</button>
+          <button id="btnS2ToggleSetup" aria-controls="s2SetupContent" type="button" class="btn btn--sm" aria-expanded="true" hidden>Collapse setup</button>
         </div>
+      </div>
+
+      <div id="s4Outdated" class="alert" role="status" hidden>
+        <span id="s4OutdatedText"></span>
+        <button type="button" class="btn btn--sm" data-return-round1>Go to Round 1</button>
       </div>
 
       <!-- Stage 4 Empty State -->
@@ -1452,7 +1472,7 @@
             <button id="btnS2DownloadAuditCsv" type="button" class="btn btn--ghost">Audit</button>
             <button id="btnS2DownloadChangesCsv" type="button" class="btn btn--ghost">Changes</button>
             <button id="btnS2DownloadStudentsCsv" type="button" class="btn btn--ghost">Final students</button>
-            <button id="btnProceedStage5" type="button" class="btn btn--primary">Proceed to Stage 5: Publish &amp; next-year rosters</button>
+            <button id="btnProceedStage5" type="button" class="btn btn--primary">Continue to rosters</button>
           </div>
         </div>
 
@@ -1639,13 +1659,18 @@
         </div>
       </div>
 
+      <div id="s5Outdated" class="alert" role="status" hidden>
+        The allocation is out of date. Generate a new result before publishing or downloading rosters.
+        <button type="button" class="btn btn--sm" id="btnRegenerate">Go to Final</button>
+      </div>
+
       <!-- Result Source & Publish Panel -->
       <section class="setup-panel" aria-labelledby="s5PublishHeading">
         <div class="setup-panel__bar">
           <div class="setup-panel__heading">
             <h2 id="s5PublishHeading">Source &amp; student publish</h2>
           </div>
-          <span id="s5PublishStatusTag" class="tag">Not published</span>
+          <span id="s5PublishStatusTag" class="tag" role="status">Status unknown</span>
         </div>
 
         <div class="setup-grid">
@@ -1679,10 +1704,10 @@
             </div>
             <label class="portal-check">
               <input id="portalFlipFinalCheck" type="checkbox" checked>
-              <span>Close appeals &amp; set stage to Final</span>
+              <span>Close appeals and show final results to students</span>
             </label>
             <div class="inline-controls">
-              <button id="btnPortalPublishFinal" type="button" class="btn" disabled>Publish final &amp; close portal</button>
+              <button id="btnPortalPublishFinal" type="button" class="btn" disabled>Publish final result</button>
               <span id="bridgeS2PubMeta" class="field__helper">Needs Round 1 or Final result</span>
             </div>
           </div>
@@ -1806,7 +1831,7 @@
       <div class="portal-dialog__head">
         <div class="portal-dialog__title-row">
           <h2 id="portalModalHeading">Portal settings</h2>
-          <span class="tag" title="Exam scores, merit ranks, cut-offs, and repeater notes never leave this Mac">Marks stay on this Mac</span>
+          <span class="tag" title="Exam scores, merit ranks, cut-offs, and repeater notes stay on this computer">Marks stay local</span>
           <p id="portalTargetSummary" class="setup-panel__sub" hidden></p>
         </div>
         <button id="btnClosePortalModal" type="button" class="btn btn--sm">Close</button>

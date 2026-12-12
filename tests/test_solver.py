@@ -30,6 +30,11 @@ FORM_A_PATH = Path(
 
 
 class TestSolver(unittest.TestCase):
+    def test_block_names_identify_distinct_timetable_columns(self) -> None:
+        for names in (["X1", "X1"], ["X1", " x1 "], ["X1", "  "], ["X1", None]):
+            with self.subTest(names=names), self.assertRaisesRegex(ValueError, "Block names"):
+                solve_scenarios([], [], {"block_names": names})
+
     def test_mode1_tie_break_respects_allocation_order(self) -> None:
         # 4 students all want Phy (1st) and Chem (2nd), Bio (3rd), Econ (4th).
         # 2 blocks (X1, X2), Phy cap=2 (1 class in X1), Chem cap=4, Bio cap=4, Econ cap=4.

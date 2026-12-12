@@ -117,6 +117,7 @@ const state = {
   m2Cap: 36,
   results: null,          // Response from /api/solve
   resultsStale: false,
+  solvedInputs: null,
   activeScenarioSlug: null,
   activeTab: "summary",
   setupCollapsed: false,
@@ -133,6 +134,8 @@ const state = {
     appeals: [],
     editingIdx: null,
     results: null,
+    solvedInputs: null,
+    baselineScenario: null,
     activeTab: "audit",                 // "audit" | "changes" | "enrollment" | "students"
     auditFilter: "all",                 // "all" | "granted" | "declined"
     changesFilter: "all",               // "all" | "appeal_subject_change" | "silent_block_reslot"
@@ -146,10 +149,11 @@ const state = {
     selectedBlock: "all",
     selectedGroup: "all",
     savedUpload: null,
-    publishedFinalAt: null,
+    publishedSource: null,
   },
   portal: {
     target: "simulator", // "simulator" | "firebase"
+    publishing: false,
     localConfig: null,   // Loaded from /api/portal/config
     firebaseAuth: null,  // { app, auth, authMod }
     teacherUser: null,   // Firebase User object when signed in
@@ -395,8 +399,8 @@ function readFileAsBase64(file) {
 
 async function apiJson(url, options = {}) {
   const resp = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
@@ -409,13 +413,24 @@ async function apiJson(url, options = {}) {
 }
 
 function showAlert(title, message) {
+  if ($("portalWorkspace").open) {
+    const box = $("portalModalFeedback");
+    box.classList.remove("alert--info");
+    box.setAttribute("role", "alert");
+    $("portalModalFeedbackTitle").textContent = title;
+    $("portalModalFeedbackMessage").textContent = message;
+    box.hidden = false;
+    return;
+  }
   $("globalAlertTitle").textContent = title;
   $("globalAlertMessage").textContent = message;
   $("globalAlert").hidden = false;
+  $("globalAlert").scrollIntoView({ block: "nearest" });
 }
 
 function clearAlert() {
   $("globalAlert").hidden = true;
+  if ($("portalModalFeedback").getAttribute("role") === "alert") $("portalModalFeedback").hidden = true;
 }
 
 const VALID_STAGES = ["stage-1", "stage-2", "stage-3", "stage-4", "stage-5"];
@@ -488,13 +503,10 @@ function readInitialUrlState() {
 
 function updateStepperCompletion() {
   const hasRanked = Boolean(state.cohort && !isCohortRosterOnly(state.cohort) && countRankedStudents(state.cohort) > 0);
-  const hasR1 = Boolean(state.results && (state.results.scenarios || []).length > 0);
+  const hasR1 = Boolean(!state.resultsStale && state.results?.scenarios?.length);
   const hasBaseline = Boolean(state.stage2.baseline);
-  const hasFinal = Boolean(state.stage2.results);
-  const hasPublishedFinal = Boolean(
-    state.stage5.publishedFinalAt ||
-    (state.portal.status && state.portal.status.stage === "final_published")
-  );
+  const hasFinal = Boolean(state.stage2.results && !isFinalOutdated());
+  const hasPublishedFinal = isCurrentSourcePublished();
   const map = {
     btnStage1: hasRanked,
     btnStage2: hasR1,
@@ -595,43 +607,78 @@ function setS1SourceMode(mode) {
   }
 }
 
+// A baseline belongs to one scenario. Reopening it must not erase saved appeals.
+function confirmBaselineReplacement({ sample = false } = {}) {
+  const s = state.stage2;
+  if (sample && (state.cohort || s.baseline || state.stage5.savedUpload)) {
+    return window.confirm("Load sample data? This replaces the current allocation, appeals and final result in this workbench.");
+  }
+  const changedMath = s.baseline && (s.m1Cap !== baselineMathCap("m1") || s.m2Cap !== baselineMathCap("m2"));
+  return !(s.appeals.length || s.results || s.editingIdx !== null || Object.keys(s.capsOverride).length || changedMath)
+    || window.confirm("Replace the Round 1 baseline? This clears the current appeals, class overrides and final result in this workbench.");
+}
+
+function resetBaseline() {
+  const s = state.stage2;
+  s.baseline = null;
+  s.baselineScenario = null;
+  s.orderRawFile = null;
+  s.orderFormulaDraft = createEmptyFormulaDraft();
+  s.capsOverride = {};
+  s.appeals = [];
+  s.editingIdx = null;
+  s.results = null;
+  s.solvedInputs = null;
+  s.autoCarryPromise = null;
+  state.stage5.savedUpload = null;
+  state.stage5.sourcePref = "auto";
+  state.stage5.publishedSource = null;
+  state.stage5._lastData = null;
+  for (const id of ["s2SetupSummaryLine", "s4SummaryLine", "s2BaselineWarnings", "s2AppealsBand",
+    "btnS2ToggleSetup", "s2ResultsSection", "s2AppealValidationBox", "s4Outdated"]) {
+    $(id).hidden = true;
+  }
+  $("s2BaselineMeta").innerHTML = '<span class="tag">No baseline loaded</span>';
+  $("s2EmptyState").hidden = false;
+  renderStage4Setup();
+}
+
 async function ensureAutoBaselineFromStage2() {
   if (state.stage2.baseline) return true;
   const sc = getActiveScenario();
-  if (!sc) return false;
-  if (state.stage2.autoCarryPromise) {
-    return state.stage2.autoCarryPromise;
-  }
-  state.stage2.autoCarryPromise = (async () => {
+  if (!sc || state.resultsStale) return false;
+  if (state.stage2.autoCarryPromise) return state.stage2.autoCarryPromise;
+
+  const request = (async () => {
     try {
-      const effectiveOrder =
-        state.results && state.results.effective_order && state.results.effective_order.active
-          ? state.results.effective_order
-          : state.order && state.order.active
-            ? state.order
-            : null;
+      const effectiveOrder = state.results.effective_order?.active
+        ? state.results.effective_order
+        : state.order?.active ? state.order : null;
       const data = await apiJson("/api/stage2/baseline-from-scenario", {
         method: "POST",
-        body: JSON.stringify({
-          scenario: sc,
-          order: effectiveOrder,
-          cohort: state.cohort,
-        }),
+        body: JSON.stringify({ scenario: sc, order: effectiveOrder, cohort: state.cohort }),
       });
+      if (state.stage2.baseline || sc !== getActiveScenario() || state.resultsStale) return false;
       state.stage2.orderRawFile =
-        effectiveOrder && effectiveOrder.detected_format === "master_marksheet" && state.orderRawFile
+        effectiveOrder?.detected_format === "master_marksheet" && state.orderRawFile
           ? { ...state.orderRawFile }
           : null;
       state.stage2.orderFormulaDraft = createEmptyFormulaDraft();
-      applyStage2Baseline(data.baseline, []);
+      applyStage2Baseline(data.baseline, [], { scenario: sc });
       return true;
-    } catch (_) {
+    } catch (err) {
+      if (sc === getActiveScenario() && !state.stage2.baseline) {
+        showAlert("Could not load the Round 1 baseline", err.message);
+      }
       return false;
-    } finally {
-      state.stage2.autoCarryPromise = null;
     }
   })();
-  return state.stage2.autoCarryPromise;
+  state.stage2.autoCarryPromise = request;
+  try {
+    return await request;
+  } finally {
+    if (state.stage2.autoCarryPromise === request) state.stage2.autoCarryPromise = null;
+  }
 }
 
 function setActiveStage(stageName, shouldSync = true) {
@@ -640,7 +687,8 @@ function setActiveStage(stageName, shouldSync = true) {
     return;
   }
   const next = normalizeStageId(stageName);
-  if (next !== state.activeStage) clearPortalFeedback();
+  const changed = next !== state.activeStage;
+  if (changed) clearPortalFeedback();
   state.activeStage = next;
 
   const panels = [
@@ -688,6 +736,12 @@ function setActiveStage(stageName, shouldSync = true) {
 
   updateHeaderStatus();
   if (shouldSync) syncUrlState();
+  if (changed) {
+    window.scrollTo(0, 0);
+    const title = document.querySelector(".stage-workspace:not([hidden]) .stage-head__title");
+    title.tabIndex = -1;
+    title.focus({ preventScroll: true });
+  }
 }
 
 function formatOrderValue(rank, raw, valueType) {
@@ -776,18 +830,18 @@ function computeLiveDemand(studentsList, subjects) {
 // Cohort & Order loading
 // ---------------------------------------------------------------------------
 
-function applyCohort(cohortData) {
+function applyCohort(cohortData, { sample = false } = {}) {
+  if (!confirmBaselineReplacement({ sample })) return false;
+  resetBaseline();
   const rosterOnly = isCohortRosterOnly(cohortData);
   state.cohort = cohortData;
   state.portal.roster = null;
   state.results = null;
-  state.resultsStale = false;
+  state.solvedInputs = null;
   state.activeScenarioSlug = null;
   state.order = null;
   state.orderRawFile = null;
   state.orderFormulaDraft = createEmptyFormulaDraft();
-  const staleTag = $("resultsStaleTag");
-  if (staleTag) staleTag.hidden = true;
   const s1Disc = $("orderFormulaDisclosure");
   if (s1Disc) {
     s1Disc.hidden = true;
@@ -802,6 +856,7 @@ function applyCohort(cohortData) {
   state.customWeightsCustomized = false;
   state.customWeightsShiftExt3 = true;
   state.portal.lastSyncedLocalOfferedKey = null;
+  setStage1ResultsStale(false);
 
   // Populate pre-marked excluded F3 repeaters and F4 priority repeaters from choices/roster file
   const rawExcluded = cohortData.excluded_candidates || cohortData.excluded_students || [];
@@ -826,7 +881,8 @@ function applyCohort(cohortData) {
   });
 
   const nBlocks = state.blockNames.length;
-  const defCap = Number($("defaultCapInput").value) || 32;
+  const defCap = Math.min(200, Math.max(1, Math.trunc(Number($("defaultCapInput").value)) || 32));
+  $("defaultCapInput").value = String(defCap);
   if (rosterOnly) {
     if (!state.subjectsConfig.length) {
       state.subjectsConfig = buildDefaultOfferingsConfig(nBlocks, defCap);
@@ -918,7 +974,7 @@ function applyCohort(cohortData) {
     $("validationBox").hidden = true;
   }
 
-  $("configBand").hidden = false;
+  setOfferingsExpanded(true);
   $("emptyState").hidden = !rosterOnly;
   $("resultsSection").hidden = true;
   $("btnToggleSetup").hidden = true;
@@ -956,6 +1012,7 @@ function applyCohort(cohortData) {
   if (!rosterOnly) {
     scheduleLocalOfferedSubjectsSync({ immediate: true, force: true });
   }
+  return true;
 }
 
 function resetChoicesPreviewFilters() {
@@ -1321,9 +1378,15 @@ function getStage1OffSubjectsSet() {
 }
 
 function setStage1ResultsStale(isStale) {
-  state.resultsStale = Boolean(isStale && state.results);
+  // Undoing all edits makes both the original solution and its linked appeals usable again.
+  state.resultsStale = Boolean(isStale && state.results && !matchesRound1Inputs(state.solvedInputs));
   const tag = $("resultsStaleTag");
   if (tag) tag.hidden = !state.resultsStale;
+  document.querySelectorAll("#resultsSection .export-bar button, #scenarioStrip button").forEach((btn) => {
+    btn.disabled = state.resultsStale;
+  });
+  if (state.resultsStale) setSetupCollapsed(false);
+  refreshResultValidity();
 }
 
 function syncFormulaDraftFromOrder(draft, order) {
@@ -2425,12 +2488,13 @@ async function handleLoadSample() {
   clearAlert();
   try {
     const data = await apiJson("/api/sample");
-    applyCohort(data.cohort);
+    if (!applyCohort(data.cohort, { sample: true })) return false;
     if (data.order && data.order.active) {
       $("orderFormatSelect").value = "matrix";
       $("orderValueTypeSelect").value = "mark";
       applyOrder(data.order);
     }
+    return true;
   } catch (err) {
     showAlert("Could not load sample cohort", err.message);
   }
@@ -2439,6 +2503,28 @@ async function handleLoadSample() {
 // ---------------------------------------------------------------------------
 // Configuration table & block controls
 // ---------------------------------------------------------------------------
+
+function setOfferingColumns(columns) {
+  const table = $("subjectsConfigBody").closest("table");
+  table.dataset.columns = columns;
+  table.parentElement.scrollLeft = 0;
+  $("offeringColumns").querySelectorAll("button").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String(btn.dataset.columns === columns));
+  });
+}
+
+function setOfferingsExpanded(expanded) {
+  $("configBand").hidden = !expanded;
+  $("btnResetSuggested").hidden = !expanded;
+  $("btnToggleOfferings").setAttribute("aria-expanded", String(expanded));
+  $("btnToggleOfferings").textContent = expanded ? "Collapse" : "Edit offerings";
+}
+
+function focusSection(id) {
+  const heading = $(id);
+  heading.focus({ preventScroll: true });
+  heading.scrollIntoView({ block: "start" });
+}
 
 function renderBlockNameInputs() {
   const row = $("blockNamesRow");
@@ -2449,7 +2535,9 @@ function renderBlockNameInputs() {
     )
     .join("");
   row.querySelectorAll("input").forEach((inp) => {
+    inp.addEventListener("change", () => { inp.value = state.blockNames[Number(inp.dataset.blockIdx)]; });
     inp.addEventListener("input", () => {
+      inp.setCustomValidity("");
       const i = Number(inp.dataset.blockIdx);
       const nextName = inp.value.trim() || `X${i + 1}`;
       if (state.blockNames[i] !== nextName) {
@@ -2463,6 +2551,7 @@ function renderBlockNameInputs() {
 
 function handleBlockCountChange() {
   const n = Number($("blockCountSelect").value);
+  const previousCount = state.blockNames.length;
   const nextNames = [];
   for (let i = 0; i < n; i++) {
     nextNames.push(state.blockNames[i] || `X${i + 1}`);
@@ -2470,7 +2559,8 @@ function handleBlockCountChange() {
   state.blockNames = nextNames;
   state.subjectsConfig = state.subjectsConfig.map((sc) => ({
     ...sc,
-    allowed_blocks: Array.from({ length: n }, (_, i) => i),
+    allowed_blocks: Array.from({ length: n }, (_, i) => i)
+      .filter((i) => i >= previousCount || sc.allowed_blocks.includes(i)),
   }));
   state.offeringsCustomized = true;
   renderBlockNameInputs();
@@ -2483,29 +2573,36 @@ function handleBlockCountChange() {
   if (state.results) setStage1ResultsStale(true);
 }
 
-function setMathCapSynced(which, rawVal, { markStale = true } = {}) {
-  const v = parseMathCapInput(rawVal, DEFAULT_MATH_CAP);
-  if (which === "m1") {
-    const changed = state.m1Cap !== v;
-    state.m1Cap = v;
-    state.stage2.m1Cap = v;
-    ["m1CapInput", "r1QuickM1CapInput", "portalM1CapInput", "s2M1CapInput"].forEach((id) => {
-      if ($(id)) $(id).value = String(v);
-    });
-    if (changed && markStale && state.results) setStage1ResultsStale(true);
-  } else {
-    const changed = state.m2Cap !== v;
-    state.m2Cap = v;
-    state.stage2.m2Cap = v;
-    ["m2CapInput", "r1QuickM2CapInput", "portalM2CapInput", "s2M2CapInput"].forEach((id) => {
-      if ($(id)) $(id).value = String(v);
-    });
-    if (changed && markStale && state.results) setStage1ResultsStale(true);
+function baselineMathCap(which) {
+  const b = state.stage2.baseline;
+  const key = which + "_cap";
+  return parseMathCapInput(b?.[key] ?? b?.math_summary?.[key], state[which + "Cap"]);
+}
+
+// Appeal overrides belong to the loaded baseline, including when it came from a workbook.
+function setFinalMathCap(which, rawVal) {
+  const value = parseMathCapInput(rawVal, baselineMathCap(which));
+  state.stage2[which + "Cap"] = value;
+  $("s2" + which.toUpperCase() + "CapInput").value = String(value);
+  if (state.stage2.baseline) {
+    renderS2SelectedStudentDetails();
+    refreshResultValidity();
   }
+}
+
+function setMathCapSynced(which, rawVal) {
+  const value = parseMathCapInput(rawVal);
+  const key = which + "Cap";
+  const id = which.toUpperCase() + "CapInput";
+  state[key] = value;
+  $(which + "CapInput").value = String(value);
+  $("r1Quick" + id).value = String(value);
+  $("portal" + id).value = String(value);
+  if (!state.stage2.baseline) setFinalMathCap(which, value);
+  if (state.results) setStage1ResultsStale(true);
   renderS1OfferingsSummaryMeta();
   renderS1DemandSummary();
   renderR1OfferingsBar();
-  if (state.stage2.baseline) renderS2SelectedStudentDetails();
 }
 
 function syncAnnouncementInputs(val, sourceId = null) {
@@ -2564,8 +2661,14 @@ function renderS1DemandSummary() {
   if (emptyEl) emptyEl.hidden = hasRanked;
   if (contentEl) contentEl.hidden = !hasRanked;
   if (btnCont) btnCont.disabled = !hasRanked;
+  $("btnReviewDemand").hidden = !hasRanked;
 
   if (!hasRanked) {
+    const rosterOnly = isCohortRosterOnly(state.cohort);
+    $("emptyHeading").textContent = rosterOnly ? "Roster loaded" : "No choices loaded yet";
+    $("emptyDesc").textContent = rosterOnly
+      ? "Open the student portal to collect ranked choices, or import a preferences file."
+      : "Import a preferences file, pull submissions from the Student portal, or load the sample cohort.";
     if (fwdMeta) {
       fwdMeta.textContent = state.cohort && isCohortRosterOnly(state.cohort)
         ? "Roster loaded; push to portal and pull submissions to continue"
@@ -2725,9 +2828,8 @@ function renderR1OfferingsBar() {
     totalsEl.textContent = `${cStr} classes, ${sStr} seats`;
   }
 
-  const defCap = Number($("defaultCapInput") && $("defaultCapInput").value) || 32;
   const allSameCap = cfgs.length > 0 && cfgs.every((sc) => sc.max_class_size === cfgs[0].max_class_size);
-  const capText = allSameCap && cfgs[0] ? `Cap ${cfgs[0].max_class_size}` : `Cap ${defCap}`;
+  const capText = allSameCap && cfgs[0] ? `Cap ${cfgs[0].max_class_size}` : "Mixed caps";
 
   const subjChips = cfgs.map((sc) => {
     if (sc.max_classes === 0) {
@@ -2741,18 +2843,26 @@ function renderR1OfferingsBar() {
   subjChips.push(`<span class="offering-chip offering-chip--meta">M2 ${state.m2Cap}</span>`);
   chipsEl.innerHTML = subjChips.join("");
 
-  if ($("r1QuickCapInput")) $("r1QuickCapInput").value = String(allSameCap && cfgs[0] ? cfgs[0].max_class_size : defCap);
+  $("r1QuickCapInput").value = allSameCap ? String(cfgs[0].max_class_size) : "";
+  $("r1QuickCapInput").placeholder = allSameCap ? "" : "Mixed";
   if ($("r1QuickM1CapInput")) $("r1QuickM1CapInput").value = String(state.m1Cap);
   if ($("r1QuickM2CapInput")) $("r1QuickM2CapInput").value = String(state.m2Cap);
 
-  if (gridEl) {
+  // Keep controls mounted when one quantity changes so keyboard focus can advance.
+  const inputs = gridEl.querySelectorAll("input[data-quick-subj-idx]");
+  if (inputs.length === cfgs.length && cfgs.every((sc, i) => inputs[i].dataset.subject === sc.subject)) {
+    inputs.forEach((input, i) => {
+      if (input !== document.activeElement) input.value = String(cfgs[i].max_classes);
+      input.closest("label").classList.toggle("is-off", cfgs[i].max_classes === 0);
+    });
+  } else {
     gridEl.innerHTML = cfgs
       .map(
         (sc, idx) => `
           <label class="quick-subj-cell${sc.max_classes === 0 ? " is-off" : ""}">
             <span>${escapeHtml(sc.subject)}</span>
             <input type="number" class="input input--num" min="0" max="15" value="${sc.max_classes}"
-              data-quick-subj-idx="${idx}" aria-label="${escapeHtml(sc.subject)} classes" inputmode="numeric">
+              data-quick-subj-idx="${idx}" data-subject="${escapeHtml(sc.subject)}" aria-label="${escapeHtml(sc.subject)} classes" inputmode="numeric">
           </label>
         `
       )
@@ -2798,6 +2908,9 @@ function renderSubjectsConfigTable() {
   }
   const hasRanked = Boolean(state.cohort && !isCohortRosterOnly(state.cohort) && countRankedStudents(state.cohort) > 0);
   const part = hasRanked ? getActiveParticipants() : { activeAll: [] };
+  tbody.closest("table").classList.toggle("has-demand", hasRanked);
+  $("offeringColumns").querySelector('[data-columns="demand"]').hidden = !hasRanked;
+  if (!hasRanked && tbody.closest("table").dataset.columns === "demand") setOfferingColumns("classes");
   const hasReduced = hasRanked && part.activeAll.some((st) => studentRequiredElectives(st, k) < k);
   const thTopK = $("thTopK");
   if (thTopK) {
@@ -2815,7 +2928,7 @@ function renderSubjectsConfigTable() {
       const blkChecks = state.blockNames
         .map((bn, bIdx) => {
           const checked = sc.allowed_blocks.includes(bIdx) ? "checked" : "";
-          return `<label class="blk-check"><input type="checkbox" data-subj-idx="${idx}" data-blk-idx="${bIdx}" ${checked}>${escapeHtml(bn)}</label>`;
+          return `<label class="blk-check"><input type="checkbox" aria-label="${escapeHtml(sc.subject)} in ${escapeHtml(bn)}" data-subj-idx="${idx}" data-blk-idx="${bIdx}" ${checked}>${escapeHtml(bn)}</label>`;
         })
         .join("");
 
@@ -2888,7 +3001,7 @@ function renderSubjectsConfigTable() {
     const prevMax = sc.max_classes;
     const prevCap = sc.max_class_size;
     const wasOff = sc.max_classes === 0;
-    const val = Math.max(field === "max_class_size" ? 1 : 0, parseInt(rawStr, 10) || 0);
+    const val = Math.min(Number(el.max), Math.max(Number(el.min), Math.trunc(Number(rawStr)) || 0));
     sc[field] = val;
     if (!isLiveInput && String(val) !== rawStr) {
       el.value = String(val);
@@ -2969,6 +3082,7 @@ function renderSubjectsConfigTable() {
 
 function updateCapacitySummary() {
   renderS1OfferingsSummaryMeta();
+  updateHeaderStatus();
   const capEl = $("capacityCheckMeta");
   const r1CapEl = $("r1CapacityMeta");
   const runBtn = $("btnRunOptimize");
@@ -3239,7 +3353,6 @@ function validateCustomWeightsForSolve() {
     return { ok: false, error: "Enable at least one offered subject before solving." };
   }
   syncCustomWeightsLength();
-  const weights = [];
   let firstBadIdx = -1;
   let firstErr = "";
   const grid = $("customWeightsGrid");
@@ -3252,8 +3365,6 @@ function validateCustomWeightsForSolve() {
         firstBadIdx = i;
         firstErr = `${rankOrdinal(i + 1)} choice weight ${res.reason}.`;
       }
-    } else {
-      weights.push(res.value);
     }
   }
   if (firstBadIdx !== -1) {
@@ -3261,7 +3372,7 @@ function validateCustomWeightsForSolve() {
     return { ok: false, error: firstErr, firstBadIdx };
   }
   showCustomWeightsError("");
-  return { ok: true, weights };
+  return { ok: true };
 }
 
 function setScoringTarget(val) {
@@ -3297,9 +3408,11 @@ function updateScoringTargetLabels() {
 }
 
 function updateModeDescription() {
-  const desc = $("modeDescription");
-  if (!desc) return;
-  desc.hidden = true;
+  const scoring = $("scoringTargetToggle").querySelector('[aria-pressed="true"]');
+  const priority = state.allocationMode === "strict_merit"
+    ? "Strict merit follows the priority order for each subject."
+    : "Cohort satisfaction uses subject priority to break ties.";
+  $("modeDescription").textContent = `${scoring.title}. ${priority}`;
 }
 
 function setAllocationMode(mode) {
@@ -3322,15 +3435,59 @@ function setSetupCollapsed(collapsed) {
 // Optimization runner
 // ---------------------------------------------------------------------------
 
+function usesCustomWeights() {
+  return state.scoringTarget === "custom_weights" ||
+    (state.scoringTarget === "all" && state.customWeightsCustomized);
+}
+
+function round1Config() {
+  const part = getActiveParticipants();
+  const config = {
+    block_names: state.blockNames,
+    allocation_mode: state.allocationMode,
+    scoring_target: state.scoringTarget,
+    subjects_config: state.subjectsConfig,
+    m1_cap: state.m1Cap,
+    m2_cap: state.m2Cap,
+    exhaustive: $("exhaustiveProofCheck").checked,
+    excluded_ids: part.excludedIds,
+    excluded_reasons: part.excludedReasons,
+    f4_repeaters: state.f4Repeaters,
+  };
+  if (usesCustomWeights()) {
+    config.rank_weights = state.customWeightsRaw.slice(0, getOfferedSubjectCount())
+      .map(token => parseCustomWeightToken(token).value);
+    config.custom_weights_shift_ext3 = state.customWeightsShiftExt3;
+  }
+  return config;
+}
+
+// A newly parsed order replaces the entire object. Avoid serializing marks on each edit.
+function matchesRound1Inputs(snapshot) {
+  return snapshot && snapshot.order === state.order && snapshot.config === JSON.stringify(round1Config());
+}
+
 async function handleRunOptimize() {
   if (!state.cohort || isCohortRosterOnly(state.cohort) || state.solving) return;
   clearAlert();
 
-  const includeCustomWeights =
-    state.scoringTarget === "custom_weights" ||
-    (state.scoringTarget === "all" && state.customWeightsCustomized);
-  let solvedRankWeights = null;
-  if (includeCustomWeights) {
+  const names = state.blockNames.map((name) => name.toLowerCase());
+  const duplicate = names.findIndex((name, i) => names.indexOf(name) !== i);
+  const missing = state.subjectsConfig.findIndex((sc) => sc.max_classes > 0 && !sc.allowed_blocks.length);
+  if (duplicate !== -1 || missing !== -1) {
+    setActiveStage("stage-1");
+    setOfferingsExpanded(true);
+    if (missing !== -1) setOfferingColumns("blocks");
+    const field = duplicate !== -1
+      ? document.querySelector(`[data-block-idx="${duplicate}"]`)
+      : document.querySelector(`[data-subj-row="${missing}"] input[data-blk-idx]`);
+    field.focus();
+    field.setCustomValidity(duplicate !== -1 ? "Use a different name for each block." : "Select at least one block for this subject.");
+    field.reportValidity();
+    field.addEventListener("blur", () => field.setCustomValidity(""), { once: true });
+    return;
+  }
+  if (usesCustomWeights()) {
     const cwCheck = validateCustomWeightsForSolve();
     if (!cwCheck.ok) {
       const band = $("customWeightsBand");
@@ -3344,50 +3501,32 @@ async function handleRunOptimize() {
       }
       return;
     }
-    solvedRankWeights = cwCheck.weights;
   }
 
+  const cohort = state.cohort;
+  const config = round1Config();
+  const submittedInputs = { order: state.order, config: JSON.stringify(config) };
   state.solving = true;
 
   const btn = $("btnRunOptimize");
   btn.disabled = true;
   btn.innerHTML = `<span class="btn__spinner" aria-hidden="true"></span>Solving…`;
 
-  const exhaustive = Boolean($("exhaustiveProofCheck") && $("exhaustiveProofCheck").checked);
-
   $("emptyState").hidden = true;
   $("resultsSection").hidden = true;
   $("loadingState").hidden = false;
   $("loadingMessage").textContent =
     state.allocationMode === "cohort_satisfaction"
-      ? exhaustive
+      ? config.exhaustive
         ? "Checking all candidate block layouts…"
         : "Finding best block timetable…"
       : "Solving strict merit allocation…";
 
   try {
-    const part = getActiveParticipants();
     const payload = {
-      students: state.cohort.students,
-      subjects: state.cohort.subjects,
-      config: {
-        block_names: state.blockNames,
-        allocation_mode: state.allocationMode,
-        scoring_target: state.scoringTarget,
-        ...(solvedRankWeights !== null
-          ? {
-              rank_weights: solvedRankWeights,
-              custom_weights_shift_ext3: Boolean(state.customWeightsShiftExt3),
-            }
-          : {}),
-        subjects_config: state.subjectsConfig,
-        m1_cap: parseMathCapInput($("m1CapInput") ? $("m1CapInput").value : state.m1Cap, DEFAULT_MATH_CAP),
-        m2_cap: parseMathCapInput($("m2CapInput") ? $("m2CapInput").value : state.m2Cap, DEFAULT_MATH_CAP),
-        exhaustive,
-        excluded_ids: part.excludedIds,
-        excluded_reasons: part.excludedReasons,
-        f4_repeaters: state.f4Repeaters,
-      },
+      students: cohort.students,
+      subjects: cohort.subjects,
+      config,
       order: state.order && state.order.active ? state.order : null,
     };
 
@@ -3396,7 +3535,17 @@ async function handleRunOptimize() {
       body: JSON.stringify(payload),
     });
 
+    if (cohort !== state.cohort) return;
+    if (!matchesRound1Inputs(submittedInputs)) {
+      throw new Error("Inputs changed while solving. Generate Round 1 again to use the new settings.");
+    }
+    if (!confirmBaselineReplacement()) {
+      $("resultsSection").hidden = !state.results;
+      return;
+    }
+    resetBaseline();
     state.results = result;
+    state.solvedInputs = submittedInputs;
     state.stage5.savedUpload = null;
     setStage1ResultsStale(false);
     const validSlugs = result.scenarios.map((s) => s.slug);
@@ -3411,14 +3560,19 @@ async function handleRunOptimize() {
     $("btnToggleSetup").hidden = false;
     setSetupCollapsed(true);
     renderResults();
+    if (state.activeStage === "stage-2" && $("globalAlert").hidden) {
+      $("resultsSection").scrollIntoView({ block: "start" });
+    }
+    if (state.activeStage === "stage-5") renderStage5();
     updateHeaderStatus();
     syncUrlState();
   } catch (err) {
+    if (cohort !== state.cohort) return;
     $("resultsSection").hidden = !state.results;
     showAlert("Allocation failed", err.message);
   } finally {
     state.solving = false;
-    btn.disabled = Boolean(!state.cohort || isCohortRosterOnly(state.cohort));
+    updateR1CohortBanner();
     btn.textContent = "Generate 1st round result";
     $("loadingState").hidden = true;
   }
@@ -3568,24 +3722,12 @@ function renderScenarioStrip() {
     })
     .join("");
 
-  strip.querySelectorAll("button[data-slug]").forEach((btn) => {
+  strip.querySelectorAll("button[data-slug], button[data-select-stage3-slug]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.activeScenarioSlug = btn.dataset.slug;
-      renderScenarioStrip();
-      renderActiveScenarioViews(getActiveScenario());
-      refreshPortalBridgeUI();
-      if (state.activeStage === "stage-5") renderStage5();
-      syncUrlState();
-    });
-  });
-
-  strip.querySelectorAll("button[data-select-stage3-slug]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.activeScenarioSlug = btn.dataset.selectStage3Slug;
-      renderScenarioStrip();
-      renderActiveScenarioViews(getActiveScenario());
-      refreshPortalBridgeUI();
-      syncUrlState();
+      const slug = btn.dataset.slug || btn.dataset.selectStage3Slug;
+      if (selectRound1Scenario(slug)) {
+        strip.querySelector('button[aria-pressed="true"]').focus({ preventScroll: true });
+      }
     });
   });
 }
@@ -4131,6 +4273,7 @@ function setActiveTab(tabName, shouldSync = true) {
   Object.entries(map).forEach(([key, ids]) => {
     const active = key === tabName;
     $(ids.btn).setAttribute("aria-selected", String(active));
+    $(ids.btn).tabIndex = active ? 0 : -1;
     $(ids.panel).hidden = !active;
   });
   if (shouldSync) syncUrlState();
@@ -4229,47 +4372,41 @@ function setS2SetupCollapsed(collapsed) {
 
 function setS2BlockSwapMode(mode) {
   state.stage2.blockSwapMode = mode === "strict_lock" ? "strict_lock" : "allow_block_swaps";
+  refreshResultValidity();
   $("btnS2SwapAllow").setAttribute("aria-pressed", String(state.stage2.blockSwapMode === "allow_block_swaps"));
   $("btnS2SwapStrict").setAttribute("aria-pressed", String(state.stage2.blockSwapMode === "strict_lock"));
 }
 
 function setS2AppealPriorityMode(mode) {
   state.stage2.appealPriorityMode = mode === "merit_priority" ? "merit_priority" : "max_appeals";
+  refreshResultValidity();
   $("btnS2PrioMax").setAttribute("aria-pressed", String(state.stage2.appealPriorityMode === "max_appeals"));
   $("btnS2PrioMerit").setAttribute("aria-pressed", String(state.stage2.appealPriorityMode === "merit_priority"));
 }
 
-async function proceedToStage2FromScenario(slug) {
-  if (!state.results || !state.results.scenarios.length) return;
-  const sc = state.results.scenarios.find((s) => s.slug === slug) || getActiveScenario();
-  if (!sc) return;
-  clearAlert();
-  try {
-    const effectiveOrder =
-      (state.results && state.results.effective_order && state.results.effective_order.active)
-        ? state.results.effective_order
-        : state.order && state.order.active
-          ? state.order
-          : null;
-    const data = await apiJson("/api/stage2/baseline-from-scenario", {
-      method: "POST",
-      body: JSON.stringify({
-        scenario: sc,
-        order: effectiveOrder,
-        cohort: state.cohort,
-      }),
-    });
-    state.stage2.orderRawFile =
-      effectiveOrder && effectiveOrder.detected_format === "master_marksheet" && state.orderRawFile
-        ? { ...state.orderRawFile }
-        : null;
-    state.stage2.orderFormulaDraft = createEmptyFormulaDraft();
-    applyStage2Baseline(data.baseline, []);
-    setActiveStage("stage-3", true);
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  } catch (err) {
-    showAlert("Could not carry scenario to Stage 3", err.message);
+function selectRound1Scenario(slug) {
+  const sc = state.results?.scenarios.find((s) => s.slug === slug);
+  if (!sc || state.resultsStale) return false;
+  if (state.stage2.baseline && state.stage2.baselineScenario !== sc) {
+    if (!confirmBaselineReplacement()) {
+      refreshPortalBridgeUI();
+      return false;
+    }
+    resetBaseline();
   }
+  state.activeScenarioSlug = sc.slug;
+  renderScenarioStrip();
+  renderActiveScenarioViews(sc);
+  refreshPortalBridgeUI();
+  updateHeaderStatus();
+  syncUrlState();
+  return true;
+}
+
+async function proceedToStage2FromScenario(slug) {
+  if (!selectRound1Scenario(slug)) return;
+  clearAlert();
+  if (await ensureAutoBaselineFromStage2()) setActiveStage("stage-3");
 }
 
 function normalizeAppealSource(raw, fallback = "manual") {
@@ -4345,21 +4482,26 @@ function mergeAppealsWithSource(existing, incoming, source, { replace = false, r
   return { merged: base, added, updated, skippedDup };
 }
 
-function applyStage2Baseline(baseline, initialAppeals = null, { preserveFormulaOpen = false } = {}) {
+function applyStage2Baseline(baseline, initialAppeals = null, { preserveFormulaOpen = false, scenario = null } = {}) {
+  // Attaching an order or original choices updates the same baseline. Keep the
+  // staff overrides and invalidate the previous solve instead of falling back to Round 1.
+  const replacing = initialAppeals !== null;
+  if (replacing) {
+    state.stage2.baselineScenario = scenario;
+    state.stage2.results = null;
+    state.stage2.capsOverride = {};
+    $("s2AppealValidationBox").hidden = true;
+    $("s2AppealsPasteInput").value = "";
+  }
+  state.stage2.solvedInputs = null;
+  state.stage5.sourcePref = "auto";
+  state.stage5.publishedSource = null;
   state.stage2.baseline = baseline;
-  state.stage2.capsOverride = {};
   const bMs = (baseline && baseline.math_summary) || {};
-  const m1Init = parseMathCapInput(
-    baseline && baseline.m1_cap !== undefined && baseline.m1_cap !== null ? baseline.m1_cap : bMs.m1_cap,
-    state.m1Cap ?? DEFAULT_MATH_CAP
-  );
-  const m2Init = parseMathCapInput(
-    baseline && baseline.m2_cap !== undefined && baseline.m2_cap !== null ? baseline.m2_cap : bMs.m2_cap,
-    state.m2Cap ?? DEFAULT_MATH_CAP
-  );
-  setMathCapSynced("m1", m1Init, { markStale: false });
-  setMathCapSynced("m2", m2Init, { markStale: false });
-  state.stage2.results = null;
+  if (replacing) {
+    setFinalMathCap("m1", baselineMathCap("m1"));
+    setFinalMathCap("m2", baselineMathCap("m2"));
+  }
   state.stage2.editingIdx = null;
   state.stage5.savedUpload = null;
   syncFormulaDraftFromOrder(state.stage2.orderFormulaDraft, baseline ? baseline.order : null);
@@ -4597,13 +4739,14 @@ function renderS2CapsTable() {
     inp.addEventListener("change", () => {
       const key = inp.dataset.capKey;
       const defCap = Number(inp.dataset.defaultCap);
-      const val = Math.max(1, parseInt(inp.value, 10) || defCap);
+      const val = Math.min(Number(inp.max), Math.max(1, Math.trunc(Number(inp.value)) || defCap));
       inp.value = String(val);
       if (val === defCap) {
         delete state.stage2.capsOverride[key];
       } else {
         state.stage2.capsOverride[key] = val;
       }
+      refreshResultValidity();
     });
   });
 }
@@ -4902,6 +5045,7 @@ function buildAppealRequestCells(ap, b) {
 }
 
 function renderS2QueueTable() {
+  refreshResultValidity();
   const b = state.stage2.baseline;
   const tbody = $("s2QueueBody");
   const appeals = state.stage2.appeals;
@@ -5099,7 +5243,9 @@ function renderS4OverridesTable() {
       const idx = Number(sel.dataset.overrideIdx);
       state.stage2.appeals[idx].override = sel.value;
       state.stage2.appeals[idx].math_override = sel.value;
+      refreshResultValidity();
       renderS4OverridesTable();
+      tbody.querySelector(`[data-override-idx="${idx}"]`).focus({ preventScroll: true });
     });
   });
 }
@@ -5112,6 +5258,7 @@ async function handleS2Round1Upload(file) {
       method: "POST",
       body: JSON.stringify({ filename: file.name, content_base64: b64 }),
     });
+    if (!confirmBaselineReplacement()) return;
     state.stage2.orderRawFile = null;
     state.stage2.orderFormulaDraft = createEmptyFormulaDraft();
     applyStage2Baseline(data.baseline, []);
@@ -5251,6 +5398,7 @@ async function handleS2LoadSample() {
   }
   try {
     const data = await apiJson("/api/stage2/sample");
+    if (!confirmBaselineReplacement({ sample: true })) return;
     state.stage2.orderRawFile = null;
     state.stage2.orderFormulaDraft = createEmptyFormulaDraft();
     const stayStage4 = state.activeStage === "stage-4";
@@ -5266,9 +5414,48 @@ async function handleS2LoadSample() {
   }
 }
 
+// Only the editable inputs need a snapshot. A baseline replacement always resets the solve.
+function appealInputs() {
+  const s = state.stage2;
+  return {
+    appeals: s.appeals,
+    block_swap_mode: s.blockSwapMode,
+    appeal_priority_mode: s.appealPriorityMode,
+    class_caps_override: s.capsOverride,
+    m1_cap: s.m1Cap,
+    m2_cap: s.m2Cap,
+  };
+}
+
+function isRound1Outdated() {
+  return state.resultsStale && (!state.stage2.baseline || Boolean(state.stage2.baselineScenario));
+}
+
+function isFinalOutdated() {
+  return Boolean(state.stage2.results && (isRound1Outdated()
+    || state.stage2.solvedInputs !== JSON.stringify(appealInputs())));
+}
+
+function refreshResultValidity() {
+  const staleRound1 = isRound1Outdated();
+  const staleFinal = isFinalOutdated();
+  $("s3Outdated").hidden = !staleRound1;
+  $("s4Outdated").hidden = !(staleRound1 || staleFinal);
+  $("s4Outdated").querySelector("button").hidden = !staleRound1;
+  $("s4OutdatedText").textContent = staleRound1
+    ? "Round 1 inputs changed. Generate Round 1 again before solving appeals."
+    : "Appeals or rules changed. Generate the final result again to update the rosters.";
+  $("btnS2RunOptimize").disabled = state.stage2.solving || staleRound1;
+  if (staleFinal) setS2SetupCollapsed(false);
+  $("s2ResultsSection").hidden = !state.stage2.results || staleFinal || state.stage2.solving;
+  updateHeaderStatus();
+  refreshPortalBridgeUI();
+  if (state.activeStage === "stage-5") renderStage5();
+}
+
 async function handleS2RunOptimize() {
   const b = state.stage2.baseline;
-  if (!b || state.stage2.solving) return;
+  if (!b || state.stage2.solving || isRound1Outdated()) return;
   clearAlert();
   state.stage2.solving = true;
 
@@ -5281,32 +5468,34 @@ async function handleS2RunOptimize() {
   $("s2LoadingMessage").textContent = "Solving appeals…";
 
   try {
+    const inputs = appealInputs();
+    const snapshot = JSON.stringify(inputs);
     const res = await apiJson("/api/stage2/solve", {
       method: "POST",
-      body: JSON.stringify({
-        baseline: b,
-        appeals: state.stage2.appeals,
-        block_swap_mode: state.stage2.blockSwapMode,
-        appeal_priority_mode: state.stage2.appealPriorityMode,
-        class_caps_override: state.stage2.capsOverride,
-        m1_cap: parseMathCapInput($("s2M1CapInput") ? $("s2M1CapInput").value : state.stage2.m1Cap, DEFAULT_MATH_CAP),
-        m2_cap: parseMathCapInput($("s2M2CapInput") ? $("s2M2CapInput").value : state.stage2.m2Cap, DEFAULT_MATH_CAP),
-      }),
+      body: JSON.stringify({ baseline: b, ...inputs }),
     });
+    if (b !== state.stage2.baseline) return;
+    if (isRound1Outdated() || snapshot !== JSON.stringify(appealInputs())) {
+      throw new Error("Appeals or rules changed while solving. Generate the final result again.");
+    }
+    state.stage2.solvedInputs = snapshot;
     state.stage2.results = res;
+    state.stage5.publishedSource = null;
     state.stage5.savedUpload = null;
     state.stage5.sourcePref = "auto";
     $("btnS2ToggleSetup").hidden = false;
     setS2SetupCollapsed(true);
     renderStage2Results();
+    if (state.activeStage === "stage-4") $("s2ResultsSection").scrollIntoView({ block: "start" });
     updateHeaderStatus();
     syncUrlState();
   } catch (err) {
+    if (b !== state.stage2.baseline) return;
     const title = err.status === 409 ? "Conflicting Force Approve overrides or class capacity" : "Final appeal optimization failed";
     showAlert(title, err.message);
   } finally {
     state.stage2.solving = false;
-    btn.disabled = false;
+    refreshResultValidity();
     btn.textContent = "Generate final result";
     $("s2LoadingState").hidden = true;
   }
@@ -5788,6 +5977,7 @@ function setActiveS2Tab(tabName, shouldSync = true) {
   Object.entries(map).forEach(([key, ids]) => {
     const active = key === tabName;
     $(ids.btn).setAttribute("aria-selected", String(active));
+    $(ids.btn).tabIndex = active ? 0 : -1;
     $(ids.panel).hidden = !active;
   });
   if (shouldSync) syncUrlState();
@@ -5813,9 +6003,13 @@ function showPortalFeedback(title, message, linksHtml = "") {
   if ($("portalFeedbackBox")) $("portalFeedbackBox").hidden = false;
   const dlg = $("portalWorkspace");
   if (dlg && dlg.open && $("portalModalFeedback")) {
+    $("portalModalFeedback").classList.add("alert--info");
+    $("portalModalFeedback").setAttribute("role", "status");
     $("portalModalFeedbackTitle").textContent = title;
     $("portalModalFeedbackMessage").textContent = message;
     $("portalModalFeedback").hidden = false;
+  } else {
+    $("portalFeedbackBox").scrollIntoView({ block: "nearest" });
   }
 }
 
@@ -5825,7 +6019,20 @@ function clearPortalFeedback() {
 }
 
 function setPortalTarget(target) {
-  state.portal.target = target === "firebase" ? "firebase" : "simulator";
+  const next = target === "firebase" ? "firebase" : "simulator";
+  if (state.portal.target !== next) {
+    state.portal.status = null;
+    state.stage5.publishedSource = null;
+    clearPortalFeedback();
+    $("portalKpiRow").replaceChildren();
+    $("portalMissingBody").replaceChildren();
+    $("portalMissingCountTag").hidden = true;
+    $("btnPortalCopyMissingEmails").disabled = true;
+    $("portalClassProgressBody").innerHTML = '<tr><td colspan="4" class="muted-cell">Refresh to load portal progress.</td></tr>';
+    $("s3PortalAppealStats").textContent = "Refresh to load appeal counts.";
+    updatePublishStatus();
+  }
+  state.portal.target = next;
   const isFb = state.portal.target === "firebase";
   $("btnPortalTargetSim").setAttribute("aria-pressed", String(!isFb));
   $("btnPortalTargetFirebase").setAttribute("aria-pressed", String(isFb));
@@ -5964,14 +6171,14 @@ function isoToDatetimeLocal(iso) {
   if (!iso) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  // Both deadline fields are labelled HKT, even when the browser is elsewhere.
+  return new Date(d.getTime() + 8 * 60 * 60 * 1000).toISOString().slice(0, 16);
 }
 
 function datetimeLocalToIso(val) {
   const txt = String(val || "").trim();
   if (!txt) return null;
-  const d = new Date(txt);
+  const d = new Date(`${txt}+08:00`);
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
@@ -6222,6 +6429,7 @@ async function portalApiPost(endpoint, body = {}) {
 }
 
 function renderPortalStatus(data, statusTarget = state.portal.target) {
+  if (statusTarget !== state.portal.target) return;
   state.portal.status = data;
   if (
     statusTarget === "firebase" &&
@@ -6259,12 +6467,7 @@ function renderPortalStatus(data, statusTarget = state.portal.target) {
       rCnt > 0 ? `<span class="tag">${rCnt} on roster</span>` : "",
     ].join("");
   }
-  const s5PubTag = $("s5PublishStatusTag");
-  if (s5PubTag) {
-    const isFinalPub = data.stage === "final_published" || Boolean(state.stage5.publishedFinalAt);
-    s5PubTag.textContent = isFinalPub ? "Published" : "Not published";
-    s5PubTag.className = isFinalPub ? "tag tag--success" : "tag";
-  }
+  updatePublishStatus();
 
   $("portalKpiRow").innerHTML = `
     <div class="kpi-item">
@@ -6436,8 +6639,7 @@ async function handlePortalRosterUpload(file) {
       body: JSON.stringify({ filename: file.name, content_base64: b64 }),
     });
     if (data.has_choices) {
-      state.portal.roster = null;
-      applyCohort(data);
+      if (!applyCohort(data)) return;
       const exclNote =
         data.excluded_candidates && data.excluded_candidates.length > 0
           ? ` (${data.excluded_candidates.length} excluded)`
@@ -6448,7 +6650,7 @@ async function handlePortalRosterUpload(file) {
       );
     } else {
       if (!state.cohort || isCohortRosterOnly(state.cohort)) {
-        applyCohort(data);
+        if (!applyCohort(data)) return;
       } else {
         state.portal.roster = data;
         renderPortalRosterControls();
@@ -6486,6 +6688,7 @@ async function handlePortalClear() {
       clear_results: true,
       close_stage: false,
     });
+    if (reqTarget === state.portal.target) state.stage5.publishedSource = null;
     if (res.status) {
       renderPortalStatus(res.status, reqTarget);
     } else {
@@ -6524,7 +6727,7 @@ function refreshPortalBridgeUI() {
 
   const sel = $("portalScenarioSelect");
   const wrap = $("s3ScenarioPickerWrap");
-  const scenarios = (state.results && state.results.scenarios) || [];
+  const scenarios = state.resultsStale ? [] : (state.results?.scenarios || []);
   const hasBaseline = Boolean(state.stage2.baseline);
   if (sel) {
     if (scenarios.length === 0) {
@@ -6536,12 +6739,17 @@ function refreshPortalBridgeUI() {
         .map((s) => `<option value="${escapeHtml(s.slug)}">${escapeHtml(formatScoringLabel(s.label, s.n_blocks))}</option>`)
         .join("");
       sel.disabled = false;
-      sel.value = state.activeScenarioSlug || scenarios[0].slug;
+      if (hasBaseline && !state.stage2.baselineScenario) {
+        sel.prepend(new Option(state.stage2.baseline.scenario_label || "Loaded baseline", ""));
+        sel.value = "";
+      } else {
+        sel.value = state.activeScenarioSlug || scenarios[0].slug;
+      }
       if (wrap) wrap.hidden = false;
     }
   }
   if ($("btnPortalPublishRound1")) {
-    $("btnPortalPublishRound1").disabled = scenarios.length === 0 && !hasBaseline;
+    $("btnPortalPublishRound1").disabled = state.portal.publishing || isRound1Outdated() || (!scenarios.length && !hasBaseline);
   }
 
   if ($("btnPortalPullStage2")) $("btnPortalPullStage2").disabled = !hasBaseline;
@@ -6552,7 +6760,7 @@ function refreshPortalBridgeUI() {
   }
 
   const s5Src = getStage5ActiveSource();
-  if ($("btnPortalPublishFinal")) $("btnPortalPublishFinal").disabled = !s5Src;
+  if ($("btnPortalPublishFinal")) $("btnPortalPublishFinal").disabled = state.portal.publishing || !s5Src;
   if ($("bridgeS2PubMeta")) {
     if (s5Src && s5Src.kind === "final") {
       const sm = s5Src.payload.summary || {};
@@ -6700,7 +6908,7 @@ async function handlePortalPullStage1() {
         missing_count: Number(res.missing_count || 0),
       },
     };
-    applyCohort(pulledCohort);
+    if (!applyCohort(pulledCohort)) return;
     refreshPortalBridgeUI();
     await handlePortalRefreshStatus(true);
 
@@ -6726,13 +6934,12 @@ async function handlePortalPullStage1() {
 }
 
 async function handlePortalPublishRound1() {
+  if (state.portal.publishing) return;
   clearAlert();
   clearPortalFeedback();
-  const scenarios = (state.results && state.results.scenarios) || [];
-  const slug = $("portalScenarioSelect") ? $("portalScenarioSelect").value : "";
-  const sc = scenarios.find((s) => s.slug === slug) || getActiveScenario();
   const bl = state.stage2.baseline;
-  if (!sc && !bl) {
+  const sc = bl ? state.stage2.baselineScenario : getActiveScenario();
+  if (isRound1Outdated() || (!sc && !bl)) {
     showAlert("No Round 1 result", "Solve Stage 2 or upload a Round 1 workbook before publishing.");
     return;
   }
@@ -6744,7 +6951,8 @@ async function handlePortalPublishRound1() {
   const announce = ($("s3AnnouncementInput") ? $("s3AnnouncementInput").value : $("portalAnnouncementInput").value).trim();
   syncAnnouncementInputs(announce);
   const btn = $("btnPortalPublishRound1");
-  const prevTxt = btn ? btn.textContent : "Publish Round 1 & open appeals";
+  state.portal.publishing = true;
+  const prevTxt = btn.textContent;
   if (btn) {
     btn.disabled = true;
     btn.textContent = "Publishing…";
@@ -6764,6 +6972,7 @@ async function handlePortalPublishRound1() {
       external_4th_options: splitCsvList($("portalExt4Input") ? $("portalExt4Input").value : ""),
     };
     const res = await portalApiPost("/api/portal/publish-round1", payload);
+    if (reqTarget === state.portal.target) state.stage5.publishedSource = null;
     const pubOffered = (sc && Array.isArray(sc.offered_subjects) && sc.offered_subjects) || (bl && Array.isArray(bl.subjects) && bl.subjects) || [];
     if (reqTarget === "firebase" && pubOffered.length > 0) {
       state.portal.remoteOfferedSubjects = [...pubOffered];
@@ -6787,10 +6996,9 @@ async function handlePortalPublishRound1() {
   } catch (err) {
     showAlert("Could not publish Round 1 results", err.message);
   } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = prevTxt;
-    }
+    state.portal.publishing = false;
+    if (btn) btn.textContent = prevTxt;
+    refreshPortalBridgeUI();
   }
 }
 
@@ -6829,6 +7037,7 @@ async function handlePortalPullStage2() {
 }
 
 async function handlePortalPublishFinal() {
+  if (state.portal.publishing) return;
   clearAlert();
   clearPortalFeedback();
   const s5Src = getStage5ActiveSource();
@@ -6842,7 +7051,8 @@ async function handlePortalPublishFinal() {
   const announce = ($("s5AnnouncementInput") ? $("s5AnnouncementInput").value : $("portalAnnouncementInput").value).trim();
   syncAnnouncementInputs(announce);
   const btn = $("btnPortalPublishFinal");
-  const prevTxt = btn ? btn.textContent : "Publish final & close portal";
+  state.portal.publishing = true;
+  const prevTxt = btn.textContent;
   if (btn) {
     btn.disabled = true;
     btn.textContent = "Publishing…";
@@ -6868,7 +7078,7 @@ async function handlePortalPublishFinal() {
       body.baseline = s5Src.payload;
     }
     const res = await portalApiPost("/api/portal/publish-final", body);
-    state.stage5.publishedFinalAt = res.published_at || new Date().toISOString();
+    if (reqTarget === state.portal.target) state.stage5.publishedSource = s5Src.payload;
     if (reqTarget === "simulator") {
       broadcastPortalChange("final_published", { stage: flip });
     }
@@ -6886,10 +7096,9 @@ async function handlePortalPublishFinal() {
   } catch (err) {
     showAlert("Could not publish final results", err.message);
   } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = prevTxt;
-    }
+    state.portal.publishing = false;
+    if (btn) btn.textContent = prevTxt;
+    refreshPortalBridgeUI();
   }
 }
 
@@ -6926,7 +7135,7 @@ async function handlePortalTestConnection() {
 
 function getStage5ActiveSource() {
   const hasFinal = Boolean(state.stage2.results && (state.stage2.results.students || []).length > 0);
-  const r1Sc = getActiveScenario();
+  const r1Sc = state.stage2.baseline ? state.stage2.baselineScenario : getActiveScenario();
   const hasR1Sc = Boolean(r1Sc && (r1Sc.students || []).length > 0);
   const hasBaseline = Boolean(state.stage2.baseline && (state.stage2.baseline.students || []).length > 0);
   const hasUpload = Boolean(state.stage5.savedUpload && (state.stage5.savedUpload.students || []).length > 0);
@@ -6939,11 +7148,13 @@ function getStage5ActiveSource() {
       payload: state.stage5.savedUpload,
     };
   }
+  if (isRound1Outdated()) return null;
   if (state.stage5.sourcePref === "round1" && (hasR1Sc || hasBaseline)) {
     return hasR1Sc
       ? { kind: "round1", label: "Round 1 result (no appeals)", shortPill: "Round 1 result (no appeals)", payload: r1Sc }
       : { kind: "baseline", label: "Round 1 result (no appeals)", shortPill: "Round 1 result (no appeals)", payload: state.stage2.baseline };
   }
+  if (isFinalOutdated()) return null;
   if (hasFinal) {
     return { kind: "final", label: "Final result", shortPill: "Final result", payload: state.stage2.results };
   }
@@ -7186,10 +7397,27 @@ function buildCleanRosterDataClient(payload) {
 function setActiveS5Tab(tabName) {
   state.stage5.activeTab = tabName === "master" ? "master" : "groups";
   const isMaster = state.stage5.activeTab === "master";
+  $("s5TabGroups").tabIndex = isMaster ? -1 : 0;
+  $("s5TabMaster").tabIndex = isMaster ? 0 : -1;
   if ($("s5TabGroups")) $("s5TabGroups").setAttribute("aria-selected", String(!isMaster));
   if ($("s5TabMaster")) $("s5TabMaster").setAttribute("aria-selected", String(isMaster));
   if ($("s5PanelGroups")) $("s5PanelGroups").hidden = isMaster;
   if ($("s5PanelMaster")) $("s5PanelMaster").hidden = !isMaster;
+}
+
+// Portal stage alone cannot establish which local result was published.
+function isCurrentSourcePublished() {
+  return Boolean(state.stage5.publishedSource && state.stage5.publishedSource === getStage5ActiveSource()?.payload);
+}
+
+function updatePublishStatus() {
+  const tag = $("s5PublishStatusTag");
+  const current = isCurrentSourcePublished();
+  tag.className = current ? "tag tag--success" : "tag";
+  if (current) tag.textContent = "Published";
+  else if (state.stage5.publishedSource) tag.textContent = "Different result published";
+  else if (state.portal.status?.stage === "final_published") tag.textContent = "Portal in final stage";
+  else tag.textContent = state.portal.status ? "Not published" : "Status unknown";
 }
 
 function renderStage5() {
@@ -7199,33 +7427,29 @@ function renderStage5() {
   const emptyEl = $("s5EmptyState");
   const panelEl = $("s5RosterPanel");
   const toggleWrap = $("s5SourceToggleWrap");
-  const pubTag = $("s5PublishStatusTag");
   const auditBtn = $("btnS5DownloadFullAudit");
 
   const hasFinal = Boolean(state.stage2.results && (state.stage2.results.students || []).length > 0);
   const hasRound1 = Boolean(getActiveScenario() || state.stage2.baseline);
   if (toggleWrap) {
-    toggleWrap.hidden = !(hasFinal && hasRound1);
+    toggleWrap.hidden = !(hasFinal && hasRound1) || isFinalOutdated();
     if ($("btnS5SourceFinal")) $("btnS5SourceFinal").setAttribute("aria-pressed", String(Boolean(src && src.kind === "final")));
     if ($("btnS5SourceRound1")) $("btnS5SourceRound1").setAttribute("aria-pressed", String(Boolean(src && (src.kind === "round1" || src.kind === "baseline"))));
   }
 
-  const isPublished = Boolean(
-    state.stage5.publishedFinalAt ||
-    (state.portal.status && state.portal.status.stage === "final_published")
-  );
-  if (pubTag) {
-    pubTag.textContent = isPublished ? "Published" : "Not published";
-    pubTag.className = isPublished ? "tag tag--success" : "tag";
-  }
+  updatePublishStatus();
 
+  const outdated = !src && (isRound1Outdated() || isFinalOutdated());
+  $("s5Outdated").hidden = !outdated;
+  $("btnRegenerate").textContent = isRound1Outdated() ? "Go to Round 1" : "Go to Final";
   if (!src) {
+    state.stage5._lastData = null;
     if (pill) {
       pill.textContent = "No result loaded";
       pill.className = "tag";
     }
     if (meta) meta.innerHTML = `<span class="tag">No result loaded</span>`;
-    if (emptyEl) emptyEl.hidden = false;
+    if (emptyEl) emptyEl.hidden = outdated;
     if (panelEl) panelEl.hidden = true;
     refreshPortalBridgeUI();
     return;
@@ -7366,6 +7590,7 @@ function renderStage5GroupView(dataArg = null) {
       btn.addEventListener("click", () => {
         state.stage5.selectedGroup = btn.dataset.s5Group;
         renderStage5GroupView(data);
+        chipBar.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
       });
     });
   }
@@ -7596,6 +7821,7 @@ async function handleSimSeedDemo(kind) {
       method: "POST",
       body: JSON.stringify(body),
     });
+    if (state.portal.target === "simulator") state.stage5.publishedSource = null;
     if (kind === "stage1") {
       renderPortalStatus(res, "simulator");
       if (res.config && Array.isArray(res.config.offeredSubjects)) {
@@ -7661,42 +7887,49 @@ function init() {
   }
 
   // --- Stage forward & back navigation CTAs ---
+  $("btnToggleOfferings").addEventListener("click", () => setOfferingsExpanded($("configBand").hidden));
+  $("offeringColumns").querySelectorAll("button").forEach((btn) => {
+    btn.addEventListener("click", () => setOfferingColumns(btn.dataset.columns));
+  });
+  $("btnReviewDemand").addEventListener("click", () => focusSection("s1PreviewHeading"));
+  document.querySelectorAll("[data-return-round1]").forEach((btn) => {
+    btn.addEventListener("click", () => setActiveStage("stage-2"));
+  });
   $("btnContinueStage2").addEventListener("click", () => {
     setActiveStage("stage-2", true);
-    window.scrollTo({ top: 0, behavior: "smooth" });
   });
   $("btnR1BackToStage1").addEventListener("click", () => setActiveStage("stage-1", true));
   $("btnR1LoadSample").addEventListener("click", handleLoadSample);
   $("btnEditOfferingsStage1").addEventListener("click", () => {
     setActiveStage("stage-1", true);
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    setOfferingsExpanded(true);
+    focusSection("s1OfferingsHeading");
   });
   $("btnS2BackToStage1").addEventListener("click", () => setActiveStage("stage-2", true));
   $("btnProceedStage4").addEventListener("click", () => {
     setActiveStage("stage-4", true);
-    window.scrollTo({ top: 0, behavior: "smooth" });
   });
   $("btnS4BackToStage3").addEventListener("click", () => setActiveStage("stage-3", true));
   $("btnS4GoStage3").addEventListener("click", () => setActiveStage("stage-3", true));
   $("btnS4LoadSample").addEventListener("click", handleS2LoadSample);
   $("btnS4SkipToRosters").addEventListener("click", () => {
+    state.stage5.sourcePref = "round1";
     setActiveStage("stage-5", true);
-    window.scrollTo({ top: 0, behavior: "smooth" });
   });
   $("btnProceedStage5").addEventListener("click", () => {
     state.stage5.sourcePref = "final";
     setActiveStage("stage-5", true);
-    window.scrollTo({ top: 0, behavior: "smooth" });
   });
   $("btnS5GoStage2").addEventListener("click", () => setActiveStage("stage-2", true));
-  $("btnS5LoadSample").addEventListener("click", async () => {
-    await handleLoadSample();
-    setActiveStage("stage-2", true);
-  });
+  const loadSampleForRosters = async () => {
+    if (await handleLoadSample()) setActiveStage("stage-2");
+  };
+  $("btnS5LoadSample").addEventListener("click", loadSampleForRosters);
 
   $("btnDismissAlert").addEventListener("click", clearAlert);
   $("btnLoadSampleTop").addEventListener("click", () => {
     if (state.activeStage === "stage-3" || state.activeStage === "stage-4") handleS2LoadSample();
+    else if (state.activeStage === "stage-5") loadSampleForRosters();
     else handleLoadSample();
   });
   $("btnLoadSampleEmpty").addEventListener("click", handleLoadSample);
@@ -7735,6 +7968,7 @@ function init() {
     $("btnToggleQuickOfferings").textContent = state.quickOfferingsOpen ? "Hide edit" : "Quick edit";
   });
   $("r1QuickCapInput").addEventListener("change", () => {
+    if (!$("r1QuickCapInput").value) return renderR1OfferingsBar();
     const cap = Math.max(1, Math.min(200, parseInt($("r1QuickCapInput").value, 10) || 32));
     $("r1QuickCapInput").value = String(cap);
     $("defaultCapInput").value = String(cap);
@@ -7805,7 +8039,8 @@ function init() {
   });
   $("btnResetSuggested").addEventListener("click", () => {
     state.offeringsCustomized = false;
-    const cap = Math.max(1, parseInt($("defaultCapInput").value, 10) || 32);
+    const cap = Math.min(200, Math.max(1, parseInt($("defaultCapInput").value, 10) || 32));
+    $("defaultCapInput").value = String(cap);
     if (state.cohort && !isCohortRosterOnly(state.cohort)) {
       state.subjectsConfig = buildSuggestedSubjectsConfig(state.cohort, state.blockNames.length, cap);
     } else {
@@ -7813,8 +8048,8 @@ function init() {
       $("blockCountSelect").value = "3";
       $("defaultCapInput").value = "32";
       state.subjectsConfig = buildDefaultOfferingsConfig(3, 32);
-      setMathCapSynced("m1", DEFAULT_MATH_CAP, { markStale: false });
-      setMathCapSynced("m2", DEFAULT_MATH_CAP, { markStale: false });
+      setMathCapSynced("m1", DEFAULT_MATH_CAP);
+      setMathCapSynced("m2", DEFAULT_MATH_CAP);
       $("portalExt3Input").value = "Music, ERS, PE";
       $("portalExt4Input").value = "VA, Music, ERS, PE";
       renderBlockNameInputs();
@@ -7830,16 +8065,12 @@ function init() {
     scheduleLocalOfferedSubjectsSync({ immediate: true });
   });
 
-  // Two-way sync M1 & M2 caps across Stage 1, Stage 2 quick-edit, Portal modal, and Stage 4
-  ["m1CapInput", "r1QuickM1CapInput", "portalM1CapInput", "s2M1CapInput"].forEach((id) => {
-    const el = $(id);
-    if (!el) return;
-    el.addEventListener("change", () => setMathCapSynced("m1", el.value, { markStale: id !== "s2M1CapInput" }));
-  });
-  ["m2CapInput", "r1QuickM2CapInput", "portalM2CapInput", "s2M2CapInput"].forEach((id) => {
-    const el = $(id);
-    if (!el) return;
-    el.addEventListener("change", () => setMathCapSynced("m2", el.value, { markStale: id !== "s2M2CapInput" }));
+  ["m1", "m2"].forEach((which) => {
+    const id = which.toUpperCase() + "CapInput";
+    [which + "CapInput", "r1Quick" + id, "portal" + id].forEach((inputId) => {
+      $(inputId).addEventListener("change", e => setMathCapSynced(which, e.target.value));
+    });
+    $("s2" + id).addEventListener("change", e => setFinalMathCap(which, e.target.value));
   });
 
   // Two-way sync banner notice inputs across Stage 1, Stage 3, and Stage 5
@@ -7868,6 +8099,9 @@ function init() {
   });
   $("btnResetCustomWeights").addEventListener("click", resetCustomWeights);
   $("btnClearCustomWeights").addEventListener("click", resetCustomWeights);
+  $("exhaustiveProofCheck").addEventListener("change", () => {
+    if (state.results) setStage1ResultsStale(true);
+  });
   $("btnRunOptimize").addEventListener("click", handleRunOptimize);
 
   document.querySelectorAll(".tab-btn[data-tab]").forEach((btn) => {
@@ -7890,16 +8124,8 @@ function init() {
   $("btnS2LoadSample").addEventListener("click", handleS2LoadSample);
   $("btnS2LoadSampleEmpty").addEventListener("click", handleS2LoadSample);
   $("btnS2ToggleSetup").addEventListener("click", () => setS2SetupCollapsed(!state.stage2.setupCollapsed));
-  $("portalScenarioSelect").addEventListener("change", async (e) => {
-    const slug = e.target.value;
-    if (!slug || !state.results) return;
-    state.activeScenarioSlug = slug;
-    renderScenarioStrip();
-    const sc = getActiveScenario();
-    if (sc) {
-      renderActiveScenarioViews(sc);
-      await proceedToStage2FromScenario(sc.slug);
-    }
+  $("portalScenarioSelect").addEventListener("change", (e) => {
+    if (selectRound1Scenario(e.target.value)) ensureAutoBaselineFromStage2();
   });
   $("btnS3RefreshPortal").addEventListener("click", () => handlePortalRefreshStatus(false));
 
@@ -7943,12 +8169,8 @@ function init() {
 
   $("btnS2ResetCaps").addEventListener("click", () => {
     state.stage2.capsOverride = {};
-    const b = state.stage2.baseline;
-    const bMs = (b && b.math_summary) || {};
-    const m1 = parseMathCapInput(b && b.m1_cap !== undefined ? b.m1_cap : bMs.m1_cap, DEFAULT_MATH_CAP);
-    const m2 = parseMathCapInput(b && b.m2_cap !== undefined ? b.m2_cap : bMs.m2_cap, DEFAULT_MATH_CAP);
-    setMathCapSynced("m1", m1, { markStale: false });
-    setMathCapSynced("m2", m2, { markStale: false });
+    setFinalMathCap("m1", baselineMathCap("m1"));
+    setFinalMathCap("m2", baselineMathCap("m2"));
     renderS2CapsTable();
   });
 
@@ -7972,6 +8194,7 @@ function init() {
     $("s2AppealValidationBox").hidden = true;
   });
   $("btnS2ClearQueue").addEventListener("click", () => {
+    if (state.stage2.appeals.length && !window.confirm("Clear all appeals and their overrides from this workbench?")) return;
     state.stage2.appeals = [];
     cancelS2Edit();
     renderS2QueueTable();
@@ -8015,6 +8238,7 @@ function init() {
   $("btnS2DownloadStudentsCsv").addEventListener("click", () => triggerStage2ExportDownload("/api/stage2/export/csv", { kind: "students" }));
 
   // --- Stage 5 (Publish & Next-Year Rosters) event wiring ---
+  $("btnRegenerate").addEventListener("click", () => setActiveStage(isRound1Outdated() ? "stage-2" : "stage-4"));
   $("btnS5SourceFinal").addEventListener("click", () => {
     state.stage5.sourcePref = "final";
     renderStage5();
@@ -8077,7 +8301,6 @@ function init() {
     handlePortalPushRosterAndConfig();
   });
   $("btnPortalClear").addEventListener("click", async () => {
-    state.stage5.publishedFinalAt = null;
     await handlePortalClear();
     if (state.activeStage === "stage-5") renderStage5();
     updateHeaderStatus();
@@ -8101,6 +8324,21 @@ function init() {
   $("btnSimSeedStage1").addEventListener("click", () => handleSimSeedDemo("stage1"));
   $("btnSimSeedStage2").addEventListener("click", () => handleSimSeedDemo("stage2"));
 
+  // One Tab stop per results tablist. Arrows, Home and End activate the destination.
+  document.querySelectorAll('[role="tablist"]').forEach((list) => {
+    const tabs = Array.from(list.querySelectorAll('[role="tab"]'));
+    list.addEventListener("keydown", (event) => {
+      const i = tabs.indexOf(event.target);
+      if (i < 0 || event.altKey || event.ctrlKey || event.metaKey) return;
+      const index = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: tabs.length - 1 }[event.key];
+      if (index === undefined) return;
+      event.preventDefault();
+      const tab = tabs[(index + tabs.length) % tabs.length];
+      tab.focus();
+      tab.click();
+    });
+  });
+
   // Initial empty-cohort render (default Class offerings table visible with VA = 0, zero sample students)
   renderBlockNameInputs();
   renderSubjectsConfigTable();
@@ -8108,6 +8346,7 @@ function init() {
   renderR1OfferingsBar();
   updateR1CohortBanner();
   renderRepeatersUI();
+  updateModeDescription();
   syncPortalSubjectsField();
   setS1SourceMode("file");
 

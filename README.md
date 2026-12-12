@@ -77,3 +77,7 @@ python3 cli.py --stage appeals \
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+For the optional browser regression test, use Node.js with the `playwright` package and its Chromium browser installed. Run `node tests/browser_workflow.cjs` from the project directory. Set `PYTHON` to the Python executable if needed.
+
+The check starts a fresh local simulator on a temporary port and uses sample data. It covers the five workbench stages, Excel export and reimport, Hong Kong deadlines, outdated results, and student ranking and submission. It does not require a Firebase account.

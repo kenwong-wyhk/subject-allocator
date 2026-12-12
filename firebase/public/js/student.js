@@ -843,13 +843,14 @@ function updateDeadlineCountdown(deadlineVal) {
     return;
   }
   box.hidden = false;
-  $("deadlineDateText").textContent = `Due ${d.toLocaleString(undefined, {
+  $("deadlineDateText").textContent = `Due ${d.toLocaleString("en-GB", {
+    timeZone: "Asia/Hong_Kong",
     month: "short",
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
-    hour12: false,
-  })}`;
+    hourCycle: "h23",
+  })} HKT`;
   const diffMs = d.getTime() - Date.now();
   if (diffMs <= 0) {
     box.classList.add("deadline-box--expired");
@@ -1148,7 +1149,7 @@ function getDraftStorageKey(studentId) {
 }
 
 function readLocalDraft(studentId) {
-  if (typeof window === "undefined" || !window.localStorage) return null;
+  if (typeof window === "undefined") return null;
   const key = getDraftStorageKey(studentId);
   if (!key) return null;
   try {
@@ -1168,7 +1169,7 @@ function readLocalDraft(studentId) {
 }
 
 function writeLocalDraft(studentId, draft) {
-  if (typeof window === "undefined" || !window.localStorage) return;
+  if (typeof window === "undefined") return;
   const key = getDraftStorageKey(studentId);
   if (!key) return;
   try {
@@ -1409,12 +1410,6 @@ function renderStage1Ranker({
   mathSel.value = mathOpts.some((o) => o.value === nextMath) ? nextMath : "";
   mathSel.disabled = expired;
 
-  const baseBlocks = getBaseInSchoolBlocks(cfg);
-  const reducedBlocks = Math.max(1, baseBlocks - 1);
-  const ext3Helper = $("ext3Select").parentElement.querySelector(".field__helper");
-  if (ext3Helper) {
-    ext3Helper.textContent = `${reducedBlocks} in-school + 1 free block`;
-  }
   const ext3Opts = Array.isArray(cfg.external3rdOptions) ? [...cfg.external3rdOptions] : ["Music", "ERS", "PE"];
   const savedExt3 = normalizeExternalChoice(state.submission && state.submission.external3rd);
   const activeExt3 =
@@ -1443,7 +1438,6 @@ function renderStage1Ranker({
 
   // Compact saved receipt strip
   if (state.submission) {
-    const stale = isSubmissionStaleForOffered(state.submission, offered);
     const ts = state.submission.updatedAt || state.submission.submittedAt;
     const recInfo = describePrimaryHighlight(savedExt3, cfg, m, savedExt4);
     const draft = state.student ? readLocalDraft(state.student.studentId) : null;
@@ -1455,11 +1449,6 @@ function renderStage1Ranker({
     const savedTopList = savedOrdered.slice(0, recInfo.primaryCount).map((x) => x.subj).join(", ");
     const timeStr = formatTimeShort(ts);
     const extPart = savedExt3 ? ` + ${savedExt3}` : "";
-    const pillEl = $("s1ReceiptPill");
-    if (pillEl) {
-      pillEl.textContent = stale ? "Update needed" : "Saved";
-      pillEl.className = stale ? "pill pill--warn" : "pill pill--success";
-    }
     const metaEl = $("s1ReceiptMeta");
     metaEl.textContent = [timeStr, savedTopList ? `${savedTopList}${extPart}` : ""].filter(Boolean).join(": ");
     metaEl.title = `Saved ${formatDateTime(ts)} (ID: ${state.student.studentId})`;
@@ -1505,6 +1494,47 @@ function setConsentError(stageKey, message) {
   }
 }
 
+function updateChoiceStatus() {
+  const cfg = state.config || {};
+  const offered = normalizeOfferedSubjects(cfg.offeredSubjects);
+  const saved = state.submission;
+  const stale = saved && isSubmissionStaleForOffered(saved, offered);
+  const expired = isDeadlinePassed(cfg.stage1Deadline);
+  const helper = $("s1SubmitHelper");
+  const edited = state.stage1Dirty || state.stage1OptionsDirty;
+  const pill = $("s1ReceiptPill");
+  if (saved) {
+    pill.textContent = stale ? "Update needed" : edited ? "Last saved" : "Saved";
+    pill.className = stale || edited ? "pill pill--warn" : "pill pill--success";
+  }
+  if (expired) {
+    helper.textContent = "Deadline passed. Read-only.";
+  } else if (stale) {
+    helper.textContent = "Subjects updated. Save to confirm.";
+  } else if (edited) {
+    helper.textContent = "Unsaved changes";
+  } else if (saved) {
+    const ts = saved.updatedAt || saved.submittedAt;
+    helper.textContent = ts ? `Saved ${formatTimeShort(ts)}` : "Saved";
+  } else {
+    helper.textContent = "";
+  }
+}
+
+function commitRankChange(order, index, control) {
+  state.orderedSubjects = order;
+  const offered = normalizeOfferedSubjects(state.config.offeredSubjects);
+  const savedOrder = decodeSubmissionOrder(state.submission, offered) || offered;
+  state.stage1Dirty = order.some((subject, i) => savedOrder[i] !== subject);
+  persistCurrentDraft(state.stage1Dirty);
+  renderRankRows();
+  const row = $("rankList").querySelector(`[data-index="${index}"]`);
+  const target = row.querySelector(`[data-${control}]:enabled`) || row.querySelector("select");
+  if (target) target.focus({ preventScroll: true });
+  row.scrollIntoView({ block: "nearest" });
+  $("rankAnnouncement").textContent = `${order[index]} is now ${rankOrdinal(index + 1)}.`;
+}
+
 function renderRankRows() {
   const listEl = $("rankList");
   const cfg = state.config || {};
@@ -1516,6 +1546,10 @@ function renderRankRows() {
   const currentExt3 = getCurrentExternal3rd();
   const currentExt4 = getCurrentExternal4th();
   const info = describePrimaryHighlight(currentExt3, cfg, m, currentExt4);
+  const baseBlocks = getBaseInSchoolBlocks(cfg);
+  $("ext3Helper").textContent = currentExt3
+    ? `${Math.max(1, baseBlocks - 1)} in-school + 1 free block`
+    : `${baseBlocks} in-school electives`;
 
   const tierBanner = $("rankTierBanner");
   if (tierBanner) {
@@ -1598,39 +1632,20 @@ function renderRankRows() {
       const targetIdx = Math.max(0, Math.min(m - 1, Number(sel.value) - 1));
       if (targetIdx === idx) return;
       const copy = [...state.orderedSubjects];
-      const temp = copy[idx];
-      copy[idx] = copy[targetIdx];
-      copy[targetIdx] = temp;
-      state.orderedSubjects = copy;
-      state.stage1Dirty = true;
-      persistCurrentDraft(true);
-      renderRankRows();
+      [copy[idx], copy[targetIdx]] = [copy[targetIdx], copy[idx]];
+      commitRankChange(copy, targetIdx, "rank-idx");
     });
   });
 
-  listEl.querySelectorAll("button[data-move-up]").forEach((btn) => {
+  listEl.querySelectorAll("button[data-move-up], button[data-move-down]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const idx = Number(btn.dataset.moveUp);
-      if (idx <= 0) return;
+      const up = btn.hasAttribute("data-move-up");
+      const idx = Number(up ? btn.dataset.moveUp : btn.dataset.moveDown);
+      const next = idx + (up ? -1 : 1);
+      if (next < 0 || next >= m) return;
       const copy = [...state.orderedSubjects];
-      [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
-      state.orderedSubjects = copy;
-      state.stage1Dirty = true;
-      persistCurrentDraft(true);
-      renderRankRows();
-    });
-  });
-
-  listEl.querySelectorAll("button[data-move-down]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const idx = Number(btn.dataset.moveDown);
-      if (idx >= m - 1) return;
-      const copy = [...state.orderedSubjects];
-      [copy[idx], copy[idx + 1]] = [copy[idx + 1], copy[idx]];
-      state.orderedSubjects = copy;
-      state.stage1Dirty = true;
-      persistCurrentDraft(true);
-      renderRankRows();
+      [copy[idx], copy[next]] = [copy[next], copy[idx]];
+      commitRankChange(copy, next, up ? "move-up" : "move-down");
     });
   });
 
@@ -1669,10 +1684,7 @@ function renderRankRows() {
         const [moved] = copy.splice(dragSourceIdx, 1);
         copy.splice(targetIdx, 0, moved);
         dragSourceIdx = null;
-        state.orderedSubjects = copy;
-        state.stage1Dirty = true;
-        persistCurrentDraft(true);
-        renderRankRows();
+        commitRankChange(copy, targetIdx, "rank-idx");
       });
       row.addEventListener("dragend", () => {
         dragSourceIdx = null;
@@ -1690,20 +1702,11 @@ function renderRankRows() {
   }
   $("btnSubmitStage1").disabled = !check.valid || expired || state.busy;
 
-  const helperEl = $("s1SubmitHelper");
-  if (expired) {
-    helperEl.textContent = "Deadline passed. Read-only.";
-  } else if (state.submission && isSubmissionStaleForOffered(state.submission, offered)) {
-    helperEl.textContent = "Subjects updated. Save to confirm.";
-  } else if (state.submission) {
-    const ts = state.submission.updatedAt || state.submission.submittedAt;
-    helperEl.textContent = ts ? `Saved ${formatTimeShort(ts)}` : "Saved";
-  } else {
-    helperEl.textContent = "";
-  }
+  updateChoiceStatus();
 }
 
 async function handleSubmitStage1() {
+  if (state.busy) return;
   clearAlert();
   const check = validateRankOrder();
   if (!check.valid) {
@@ -1732,6 +1735,7 @@ async function handleSubmitStage1() {
       : normalizeMathChoice($("mathModuleSelect").value.trim());
 
   state.busy = true;
+  $("stage1Panel").inert = true;
   const btn = $("btnSubmitStage1");
   const prevText = btn.textContent;
   btn.disabled = true;
@@ -1803,6 +1807,7 @@ async function handleSubmitStage1() {
     btn.textContent = prevText;
   } finally {
     state.busy = false;
+    $("stage1Panel").inert = false;
     renderRankRows();
   }
 }
@@ -2608,36 +2613,44 @@ function wireEvents() {
     loadFirebaseStudent(state.authUser, sid);
   });
 
-  $("mathModuleSelect").addEventListener("change", () => {
-    state.stage1OptionsDirty = true;
-  });
+  function updateOptionsDirty() {
+    const saved = state.submission;
+    state.stage1OptionsDirty =
+      normalizeMathChoice($("mathModuleSelect").value) !== normalizeMathChoice(saved?.mathModule) ||
+      getCurrentExternal3rd() !== normalizeExternalChoice(saved?.external3rd) ||
+      getCurrentExternal4th() !== normalizeExternalChoice(saved?.external4th) ||
+      $("s1ParentDiscussedCheck").checked !== Boolean(saved?.parentDiscussed);
+    updateChoiceStatus();
+  }
+  $("mathModuleSelect").addEventListener("change", updateOptionsDirty);
 
   $("ext3Select").addEventListener("change", () => {
-    state.stage1OptionsDirty = true;
     const v = normalizeExternalChoice($("ext3Select").value);
     if (v && normalizeExternalChoice($("ext4Select").value).toLowerCase() === v.toLowerCase()) {
       $("ext4Select").value = "";
     }
+    updateOptionsDirty();
     renderRankRows();
   });
   $("ext4Select").addEventListener("change", () => {
-    state.stage1OptionsDirty = true;
     const v = normalizeExternalChoice($("ext4Select").value);
     if (v && normalizeExternalChoice($("ext3Select").value).toLowerCase() === v.toLowerCase()) {
       $("ext3Select").value = "";
     }
+    updateOptionsDirty();
     renderRankRows();
   });
 
   $("btnResetDefaultOrder").addEventListener("click", () => {
     state.orderedSubjects = normalizeOfferedSubjects(state.config && state.config.offeredSubjects);
-    state.stage1Dirty = false;
-    persistCurrentDraft(false);
+    const savedOrder = decodeSubmissionOrder(state.submission, state.orderedSubjects) || state.orderedSubjects;
+    state.stage1Dirty = state.orderedSubjects.some((subject, i) => savedOrder[i] !== subject);
+    persistCurrentDraft(state.stage1Dirty);
     renderRankRows();
   });
   $("btnSubmitStage1").addEventListener("click", handleSubmitStage1);
   $("s1ParentDiscussedCheck").addEventListener("change", () => {
-    state.stage1OptionsDirty = true;
+    updateOptionsDirty();
     setConsentError("s1", "");
   });
 

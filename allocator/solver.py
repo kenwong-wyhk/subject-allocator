@@ -2516,6 +2516,14 @@ def solve_scenarios(
     """
     t_start = time.time()
     block_names = config.get("block_names") or ["X1", "X2", "X3"]
+    if not isinstance(block_names, (list, tuple)) or any(
+        not isinstance(name, str) or not name.strip() for name in block_names
+    ):
+        raise ValueError("Block names must be non-empty text.")
+    # Timetables and capacity overrides use block names as dictionary keys.
+    block_names = [name.strip() for name in block_names]
+    if len({name.casefold() for name in block_names}) != len(block_names):
+        raise ValueError("Block names must be unique. Give each block a different name.")
     n_blocks = len(block_names)
     if not (2 <= n_blocks <= 5):
         raise ValueError(f"Number of time blocks must be between 2 and 5 (got {n_blocks}).")

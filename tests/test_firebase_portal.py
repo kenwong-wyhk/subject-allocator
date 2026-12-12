@@ -37,7 +37,6 @@ from allocator.firebase_sync import (
     FirestoreTimestamp,
     LocalPortalStore,
     PrivacyViolationError,
-    _SYSTEM_CA_BUNDLE_PATHS,
     _build_verified_ssl_context,
     assert_outbound_safe,
     clear_portal_data,
@@ -2046,13 +2045,11 @@ console.log("NODE_OFFERED_SYNC_OK");
 class TestFirestoreSslVerification(unittest.TestCase):
     """Strict TLS verification and root CA bundle fallback tests."""
 
-    @staticmethod
-    def _first_existing_ca_bundle() -> Path | None:
-        for candidate in _SYSTEM_CA_BUNDLE_PATHS:
-            p = Path(candidate)
-            if p.is_file() and os.access(p, os.R_OK):
-                return p
-        return None
+    def _trusted_ca_pem(self) -> str:
+        # Windows loads roots from its certificate store, without a Unix PEM file.
+        roots = _build_verified_ssl_context().get_ca_certs(binary_form=True)
+        self.assertTrue(roots, "Expected at least one trusted CA")
+        return ssl.DER_cert_to_PEM_cert(roots[0])
 
     def test_build_verified_ssl_context_strict_defaults_and_empty_fallback(self) -> None:
         direct_ctx = _build_verified_ssl_context()
@@ -2062,10 +2059,15 @@ class TestFirestoreSslVerification(unittest.TestCase):
 
         empty_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self.assertEqual(len(empty_ctx.get_ca_certs()), 0)
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        bundle = Path(tmpdir.name) / "system.pem"
+        bundle.write_text(self._trusted_ca_pem(), encoding="ascii")
         clean_env = {k: v for k, v in os.environ.items() if k != "SSL_CERT_FILE"}
         with (
             mock.patch.dict(os.environ, clean_env, clear=True),
             mock.patch.dict(sys.modules, {"certifi": None}),
+            mock.patch("allocator.firebase_sync._SYSTEM_CA_BUNDLE_PATHS", (str(bundle),)),
             mock.patch("allocator.firebase_sync.ssl.create_default_context", return_value=empty_ctx),
         ):
             ctx = _build_verified_ssl_context()
@@ -2076,16 +2078,14 @@ class TestFirestoreSslVerification(unittest.TestCase):
         self.assertGreater(len(ctx.get_ca_certs()), 0)
 
     def test_build_verified_ssl_context_ca_priority_order(self) -> None:
-        system_ca = self._first_existing_ca_bundle()
-        self.assertIsNotNone(system_ca, "Expected at least one readable OS CA bundle")
-        assert system_ca is not None
+        system_ca = self._trusted_ca_pem()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             env_bundle = Path(tmpdir) / "env-cert.pem"
             certifi_bundle = Path(tmpdir) / "certifi-cert.pem"
             bad_bundle = Path(tmpdir) / "invalid-cert.pem"
-            shutil.copyfile(system_ca, env_bundle)
-            shutil.copyfile(system_ca, certifi_bundle)
+            env_bundle.write_text(system_ca, encoding="ascii")
+            certifi_bundle.write_text(system_ca, encoding="ascii")
             bad_bundle.write_text("not a pem bundle\n", encoding="utf-8")
 
             fake_certifi = types.SimpleNamespace(where=lambda: str(certifi_bundle))

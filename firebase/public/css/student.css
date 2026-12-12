@@ -569,7 +569,7 @@ a {
 }
 
 .btn--icon::before {
-  inset: -6px -5px;
+  inset: -5px -2px;
 }
 
 /* Inputs (constant 1px border, instant inset focus ring, matching heights) */
@@ -839,6 +839,8 @@ a {
 /* Deadline badge (calm tinted paper when >= 24h left; crimson only when urgent < 24h or expired) */
 .deadline-box {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   align-items: center;
   gap: var(--space-xs);
   padding: var(--space-2xs) var(--space-sm);
@@ -1108,6 +1110,7 @@ a {
 }
 
 .rank-row__subject {
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   gap: var(--space-xs);
@@ -1412,8 +1415,10 @@ a {
   .btn--sm,
   .btn--icon,
   .rank-row__select {
-    min-height: 40px;
+    min-height: 44px;
   }
+  .btn--icon { width: 44px; }
+  .btn--icon::before { inset: 0; }
   .input,
   .select,
   .textarea {
@@ -1472,7 +1477,7 @@ a {
     display: none;
   }
   .rank-row__select {
-    width: 86px;
+    width: 74px;
   }
   .auth-panel {
     margin-block: var(--space-lg);
@@ -1506,6 +1511,17 @@ a {
   .consent-box__input {
     margin-top: var(--space-3xs);
   }
+}
+
+@media (max-width: 23rem) {
+  .rank-row {
+    gap: var(--space-2xs);
+    padding-inline: var(--space-2xs);
+  }
+  .rank-row__subject { gap: var(--space-3xs); }
+  .rank-row__tier { padding-inline: var(--space-2xs); }
+  .sim-bar__inner { flex-wrap: wrap; }
+  .sim-bar__inner .sim-bar__student { order: 3; flex-basis: 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {

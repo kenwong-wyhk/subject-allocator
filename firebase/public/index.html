@@ -170,6 +170,7 @@
 
         <!-- Subject Ranking List -->
         <ol id="rankList" class="rank-list" aria-label="Elective subject preference order"></ol>
+        <span id="rankAnnouncement" class="visually-hidden" role="status"></span>
 
         <!-- Optional Selections: Math Module & External Electives -->
         <div class="options-grid">
@@ -186,10 +187,10 @@
 
           <div class="option-block">
             <label class="field__label" for="ext3Select">External 3rd elective</label>
-            <select id="ext3Select" class="select">
+            <select id="ext3Select" class="select" aria-describedby="ext3Helper">
               <option value="">None</option>
             </select>
-            <span class="field__helper">2 in-school + 1 free block</span>
+            <span id="ext3Helper" class="field__helper"></span>
           </div>
 
           <div class="option-block">
