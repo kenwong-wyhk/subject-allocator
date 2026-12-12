@@ -1532,7 +1532,9 @@ function commitRankChange(order, index, control) {
   const target = row.querySelector(`[data-${control}]:enabled`) || row.querySelector("select");
   if (target) target.focus({ preventScroll: true });
   row.scrollIntoView({ block: "nearest" });
-  $("rankAnnouncement").textContent = `${order[index]} is now ${rankOrdinal(index + 1)}.`;
+  // A browser may still have the previous page cached during a Hosting rollout.
+  const announcement = $("rankAnnouncement");
+  if (announcement) announcement.textContent = `${order[index]} is now ${rankOrdinal(index + 1)}.`;
 }
 
 function renderRankRows() {
@@ -1547,9 +1549,12 @@ function renderRankRows() {
   const currentExt4 = getCurrentExternal4th();
   const info = describePrimaryHighlight(currentExt3, cfg, m, currentExt4);
   const baseBlocks = getBaseInSchoolBlocks(cfg);
-  $("ext3Helper").textContent = currentExt3
-    ? `${Math.max(1, baseBlocks - 1)} in-school + 1 free block`
-    : `${baseBlocks} in-school electives`;
+  const helper = $("ext3Helper") || $("ext3Select").parentElement.querySelector(".field__helper");
+  if (helper) {
+    helper.textContent = currentExt3
+      ? `${Math.max(1, baseBlocks - 1)} in-school + 1 free block`
+      : `${baseBlocks} in-school electives`;
+  }
 
   const tierBanner = $("rankTierBanner");
   if (tierBanner) {

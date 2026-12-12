@@ -238,6 +238,19 @@ async function exerciseStudent(page) {
   await page.reload();
   await down.waitFor();
   assert.equal(await page.locator('[data-index="1"] .rank-row__subject span').first().innerText(), subject);
+
+  // A returning student can receive a fresh script with the previous cached HTML.
+  await page.route("**/student", async route => {
+    const response = await route.fetch();
+    const body = (await response.text()).replace('id="ext3Helper"', "").replace('id="rankAnnouncement"', "");
+    await route.fulfill({ response, body });
+  }, { times: 1 });
+  await page.goto("/student");
+  await down.waitFor();
+  assert.equal(await page.locator("#ext3Helper, #rankAnnouncement").count(), 0);
+  await down.press("Enter");
+  assert.equal(await page.innerText("#s1SubmitHelper"), "Unsaved changes");
+  assert.match(await page.innerText("#ext3Select + .field__helper"), /1 free block/);
 }
 
 async function main() {
