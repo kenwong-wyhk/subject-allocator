@@ -1079,11 +1079,11 @@ a {
 
 .rank-row--primary {
   background: var(--color-accent-wash);
-  box-shadow: inset 2px 0 0 var(--color-accent);
 }
 
-.rank-row--primary[data-rank="1"] {
-  box-shadow: inset 3px 0 0 var(--color-seal);
+.rank-row--primary[data-rank="1"] .rank-row__number {
+  color: var(--color-seal-deep);
+  font-weight: 700;
 }
 
 .rank-row--reserve {
