@@ -211,6 +211,7 @@ a {
 
 /* Local Preview Bar (single-line compact strip) */
 .sim-bar {
+  padding: var(--space-xs) 0;
   background: var(--color-accent-soft);
   border-bottom: var(--rule-hair) solid var(--color-rule);
   font-size: var(--text-xs);
@@ -221,7 +222,6 @@ a {
   display: flex;
   align-items: center;
   gap: var(--space-xs);
-  padding-block: var(--space-2xs);
   overflow-x: auto;
   flex-wrap: nowrap;
 }
