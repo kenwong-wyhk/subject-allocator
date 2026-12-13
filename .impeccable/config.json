@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "flat-type-hierarchy",
+        "value": "*",
+        "files": [
+          "static/index.html"
+        ],
+        "createdAt": "2026-12-13T04:08:32.617Z",
+        "reason": "Intentional desktop scale in design.md. Chromium measured 23.04px bold Spectral stage titles across all five stages, 19.2px bold section headings, 16px regular Source Sans 3 body and 14px summaries. Stage titles are 1.44 times body size. The HTML scan misses the imported CSS sizes."
+      }
+    ]
+  }
+}
