@@ -32,18 +32,28 @@ def instant(value):
 
 
 def calendar_dates(config):
-    """Derive opening dates from the academic year, at midnight in Hong Kong."""
+    """Validate the saved schedule, defaulting missing opening times for older clients."""
     collection(config, "submissions")  # validates the academic year
     start, end = config["schoolYear"].split("-")
-    opens = {"mockOpens": f"{start}-10-01T00:00:00+08:00",
-             "officialOpens": f"{end}-05-01T00:00:00+08:00"}
+    opens = {
+        "mockOpens": config.get("mockOpens", f"{start}-10-01T00:00:00+08:00"),
+        "officialOpens": config.get("officialOpens", f"{end}-05-01T00:00:00+08:00"),
+    }
     keys = ("mockOpens", "stage1Deadline", "officialOpens", "officialDeadline", "stage2Deadline")
     values = {**config, **opens}
     if not all(values.get(k) for k in keys):
-        raise ValueError("Set the mock, official and appeal deadlines in Hong Kong time.")
+        raise ValueError("Set both opening times and all three deadlines in Hong Kong time.")
     times = [instant(values[k]) for k in keys]
-    if any(a >= b for a, b in zip(times, times[1:])) or times[-1] >= instant(f"{end}-10-01T00:00:00+08:00"):
-        raise ValueError("Check the school year. Mock choices open 1 October, official choices open 1 May and appeals close last, before the next October.")
+    if times[0] < instant(f"{start}-01-01T00:00:00+08:00") or times[-1] >= instant(f"{end}-10-01T00:00:00+08:00"):
+        raise ValueError(f"Check the school year. Use dates in {start}–{end} and close appeals before October {end}.")
+    if times[0] >= times[1]:
+        raise ValueError("Mock choices must open before the mock deadline.")
+    if times[1] >= times[2]:
+        raise ValueError("Official choices must open after the mock deadline.")
+    if times[2] >= times[3]:
+        raise ValueError("Official choices must open before the official deadline.")
+    if times[3] >= times[4]:
+        raise ValueError("The appeal deadline must follow the official deadline.")
     return opens
 
 
@@ -73,7 +83,7 @@ def check_date(config, *, publishing=False, final=False):
             raise ValueError("Wait until the submission deadline has passed before publishing.")
         if not final and phase == "form_b" and when >= instant(config["stage2Deadline"]):
             raise ValueError("Set a future appeal deadline before publishing the July allocation.")
-    elif when < instant(config["mockOpens"]) or when > deadline:
+    elif when < instant(config["officialOpens" if phase == "form_b" else "mockOpens"]) or when > deadline:
         raise PermissionError("Submissions are closed for this date.")
 
 

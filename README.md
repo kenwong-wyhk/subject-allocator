@@ -12,12 +12,12 @@ Double-click `Start Subject Allocator.bat` to start the local server on port `87
 
 ## Annual subject selection
 
-In **1. Choices → Student portal**, check the school year and subjects, enter the three Hong Kong deadlines, and use **Save roster & dates**. If the roster is already on the portal, use **Save deadlines**. The school year determines both opening dates. The portal follows the calendar with the desktop app closed. Deploying the software alone leaves existing collections unchanged.
+In **1. Choices → Student portal**, check the school year and subjects, set when mock and official choices open and close in Hong Kong time, enter the appeal deadline, and use **Save roster & dates**. If the roster is already on the portal, use **Save schedule**. Opening times default to midnight on 1 October and 1 May for the chosen school year. You can edit both dates and times. Official choices must open after the mock deadline. The portal follows the calendar with the desktop app closed. Deploying the software alone leaves existing collections unchanged.
 
-1. **October and November** — Mock choices open on 1 October. Students can revise their ranking until the mock deadline.
+1. **October and November** — Mock choices open at the saved time. Students can revise their ranking until the mock deadline.
 2. **November** — Use **Pull choices**, then **Estimate staffing** without a marksheet. The staffing workbook lists group numbers by block, enrolment and capacity without student names. Use it to discuss staffing with management. The preference trial stays local.
 3. **January** — With the mock choices loaded, import mid-year marks or ranks. Generate and review the mock allocation and publish it to students. Download **Class reports** and share each form teacher’s own workbook.
-4. **May** — A fresh official ranking opens on 1 May. Students can still refer to published mock results. Mock choices never carry over. Pull the official choices after the deadline.
+4. **May** — Students submit a fresh ranking when official choices open. Students can still refer to published mock results. Mock choices never carry over. Pull the official choices after the deadline.
 5. **July** — Import the approved academic marks or ranks for the year. Generate, review and publish the allocation and download the class reports. Publication opens appeals automatically until the appeal deadline. Pull appeals in Stage 3, review decisions in Stage 4 and publish the confirmed timetables in Stage 5.
 
 Students can read only their own results. The class ZIP contains separate workbooks and stays on the teacher’s computer. Share only the corresponding class file with each teacher. Save the committee workfile before closing the desktop app.

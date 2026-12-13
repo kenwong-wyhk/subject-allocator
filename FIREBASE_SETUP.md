@@ -130,8 +130,8 @@ https://<your-project-id>.web.app
 
 Deploying Hosting and Firestore rules leaves the existing live dates and student records in place. To start a new school schedule, follow the [annual workflow](README.md#annual-subject-selection) in the desktop workbench. Confirm the Firebase target and the school year in **Portal settings** before saving dates.
 
-- In **1. Choices → Student portal**, enter all three deadlines in Hong Kong time. Mock choices open on 1 October in the first year. Official choices open on 1 May in the second year. Firestore checks the time of each submission, including updates and withdrawals.
-- Use **Save roster & dates** for a new roster. Upload only active students. The default email format is `s<studentId>@wahyan.edu.hk`. Leave **Include file choices** off unless importing responses intentionally. Use **Save deadlines** to update an existing schedule.
+- In **1. Choices → Student portal**, set the two opening times and three deadlines in Hong Kong time. Mock and official choices default to opening at midnight on 1 October and 1 May respectively. Change either opening date or time before saving. Firestore checks the time of each submission, including updates and withdrawals.
+- Use **Save roster & dates** for a new roster. Upload only active students. The default email format is `s<studentId>@wahyan.edu.hk`. Leave **Include file choices** off unless importing responses intentionally. Use **Save schedule** to update an existing schedule.
 - After each deadline pull responses into the desktop app. The app saves a backup in `portal_backups/`. The November staffing estimate uses preferences alone and cannot be released to students. Import mid-year results for the January mock allocation and approved marks or ranks for July. Keep the committee workfile private.
 - Review and publish each allocation from the results screen. Students see only their own timetable. Share each form teacher’s individual workbook from the class reports ZIP. Publishing July results opens appeals until the saved appeal deadline. Pull and review requests before publishing confirmed results.
 

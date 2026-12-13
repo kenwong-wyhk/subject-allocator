@@ -682,8 +682,9 @@ def sanitize_public_config_doc(config: dict[str, Any]) -> dict[str, Any]:
     if config.get("mockOpens") or config.get("annualSchedule"):
         if stage not in ("form_a", "mock_results", "allocated", "completed"):
             raise ValueError("Invalid publication milestone for the annual schedule.")
-        if config.get("officialDeadline"):
-            doc["officialDeadline"] = FirestoreTimestamp(config["officialDeadline"])
+        for key in SCHEDULE_KEYS:
+            if key in config:
+                doc[key] = FirestoreTimestamp(config[key]) if config[key] else None
         for key, value in cycle.calendar_dates(doc).items():
             doc[key] = FirestoreTimestamp(value)
     if set(doc.keys()) - ALLOWED_PUBLIC_CONFIG_KEYS - SCHEDULE_KEYS:
@@ -1860,6 +1861,9 @@ def push_portal_config(
                 if stage == "amendment" or client.list_doc_ids(cycle.collection(previous, "amendments")):
                     raise ValueError("Finish the existing amended allocation before scheduling another year.")
                 stage = "mock_results" if client.list_doc_ids(cycle.collection(previous, "mockResults")) else "form_a"
+        # Older workbenches only send deadlines. Keep any custom opening times.
+        if same_year and previous.get("mockOpens"):
+            config = {key: previous[key] for key in ("mockOpens", "officialOpens")} | config
         config = {**config, "stage": stage}
     clean_pub = sanitize_public_config_doc(config)
     old_offered = (

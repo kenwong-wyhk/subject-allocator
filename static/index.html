@@ -135,21 +135,37 @@
             </div>
           </div>
 
-          <div class="portal-settings-row">
-            <div class="field">
-              <label class="field__label" for="portalS1DeadlineInput">Mock deadline · HKT</label>
-              <input id="portalS1DeadlineInput" class="input" type="datetime-local" required>
+          <div class="portal-schedule" role="group" aria-label="Annual schedule in Hong Kong time">
+            <div class="portal-schedule__column">
+              <div class="field">
+                <label class="field__label" for="mockOpens">Mock choices open · HKT</label>
+                <input id="mockOpens" class="input" type="datetime-local" required>
+              </div>
+              <div class="field">
+                <label class="field__label" for="portalS1DeadlineInput">Mock deadline · HKT</label>
+                <input id="portalS1DeadlineInput" class="input" type="datetime-local" required>
+              </div>
             </div>
-            <div class="field">
-              <label class="field__label" for="officialDeadline">Official deadline · HKT</label>
-              <input id="officialDeadline" class="input" type="datetime-local" required>
+            <div class="portal-schedule__column">
+              <div class="field">
+                <label class="field__label" for="officialOpens">Official choices open · HKT</label>
+                <input id="officialOpens" class="input" type="datetime-local" required>
+              </div>
+              <div class="field">
+                <label class="field__label" for="officialDeadline">Official deadline · HKT</label>
+                <input id="officialDeadline" class="input" type="datetime-local" required>
+              </div>
             </div>
-            <div class="field">
-              <label class="field__label" for="appealDeadline">Appeal deadline · HKT</label>
-              <input id="appealDeadline" class="input" type="datetime-local" required>
+            <div class="portal-schedule__column">
+              <div class="field">
+                <label class="field__label" for="appealDeadline">Appeal deadline · HKT</label>
+                <input id="appealDeadline" class="input" type="datetime-local" required>
+              </div>
+              <div class="inline-controls">
+                <button id="btnPortalPushConfigOnly" type="button" class="btn">Save schedule</button>
+                <button id="btnPortalRefreshStatus" type="button" class="btn btn--ghost">Refresh</button>
+              </div>
             </div>
-            <button id="btnPortalPushConfigOnly" type="button" class="btn">Save deadlines</button>
-            <button id="btnPortalRefreshStatus" type="button" class="btn btn--ghost">Refresh</button>
           </div>
           <p id="phaseHelp" class="field__helper" aria-live="polite"></p>
           <div class="portal-settings-row">
@@ -1910,7 +1926,7 @@
             <button id="btnPortalTestConnection" type="button" class="btn btn--sm">Test connection</button>
             <button id="btnPortalRefreshModal" type="button" class="btn btn--ghost btn--sm">Refresh</button>
           </div>
-          <p class="field__helper">Set the three deadlines in Choices → Student portal.</p>
+          <p class="field__helper">Set opening times and deadlines in Choices → Student portal.</p>
 
           <div class="portal-settings-row">
             <div class="field portal-field--grow">

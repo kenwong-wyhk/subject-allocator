@@ -6415,10 +6415,25 @@ function officialCohort() {
 
 let datesEdited = false;
 
+function openingDefaults() {
+  const [start, end] = $("portalYearInput").value.trim().split("-");
+  return { mockOpens: start + "-10-01T00:00", officialOpens: end + "-05-01T00:00" };
+}
+
+function scheduleTime(iso) {
+  return new Date(iso).toLocaleString("en-GB", {
+    timeZone: "Asia/Hong_Kong", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+  }) + " HKT";
+}
+
 function loadDeadlines(config) {
   if (datesEdited) return;
   if (config.schoolYear) $("portalYearInput").value = config.schoolYear;
   const scheduled = config.mockOpens || config.annualSchedule;
+  for (const [id, fallback] of Object.entries(openingDefaults())) {
+    $(id).value = isoToDatetimeLocal(config[id]) || fallback;
+    $(id).defaultValue = fallback;
+  }
   $("portalS1DeadlineInput").value = scheduled ? isoToDatetimeLocal(config.stage1Deadline) : "";
   $("officialDeadline").value = scheduled ? isoToDatetimeLocal(config.officialDeadline) : "";
   $("appealDeadline").value = scheduled ? isoToDatetimeLocal(config.stage2Deadline) : "";
@@ -6431,13 +6446,15 @@ function renderSchoolRelease() {
   const annual = Boolean(PHASE_HELP[phase]);
   const scheduled = Boolean(config.mockOpens);
   const mock = ["form_a", "mock_results"].includes(phase);
-  let hint = "Mock choices open 1 October. Official choices open 1 May. Publishing the July allocation opens appeals.";
+  let hint = "Students can submit between each opening time and deadline. Publishing the July allocation opens appeals.";
   if (scheduled) {
     const t = Date.now();
-    if (phase === "form_a" && t > Date.parse(config.stage1Deadline)) {
+    if (phase === "form_a" && t < Date.parse(config.mockOpens)) {
+      hint = "Mock choices open on " + scheduleTime(config.mockOpens) + ".";
+    } else if (phase === "form_a" && t > Date.parse(config.stage1Deadline)) {
       hint = "Mock choices closed. Estimate staffing now, then import mid-year results in January.";
     } else if (phase === "mock_results") {
-      hint = "Students can see their mock timetable. Official choices open on 1 May.";
+      hint = "Students can see their mock timetable. Official choices open on " + scheduleTime(config.officialOpens) + ".";
     } else if (phase === "form_b") {
       hint = t > Date.parse(config.officialDeadline)
         ? "Official choices closed. Pull choices and import approved July marks or ranks."
@@ -6468,8 +6485,20 @@ function renderSchoolRelease() {
 }
 
 function initDeadlines() {
-  for (const id of ["portalS1DeadlineInput", "officialDeadline", "appealDeadline", "portalYearInput"]) {
-    $(id).addEventListener("input", () => { datesEdited = true; });
+  loadDeadlines({});
+  $("portalYearInput").addEventListener("input", () => {
+    datesEdited = true;
+    if (!/^\d{4}-\d{4}$/.test($("portalYearInput").value.trim())) return;
+    for (const [id, fallback] of Object.entries(openingDefaults())) {
+      if ($(id).value === $(id).defaultValue) $(id).value = fallback;
+      $(id).defaultValue = fallback;
+    }
+  });
+  for (const input of document.querySelectorAll(".portal-schedule input")) {
+    input.addEventListener("input", () => {
+      datesEdited = true;
+      $("phaseHelp").textContent = "Unsaved changes. Save the schedule to update the student portal.";
+    });
   }
   renderSchoolRelease();
 }
@@ -6494,6 +6523,8 @@ function collectPortalSettingsFromForm() {
     m1Cap: parseMathCapInput($("portalM1CapInput") ? $("portalM1CapInput").value : state.m1Cap, DEFAULT_MATH_CAP),
     m2Cap: parseMathCapInput($("portalM2CapInput") ? $("portalM2CapInput").value : state.m2Cap, DEFAULT_MATH_CAP),
     annualSchedule: true,
+    mockOpens: datetimeLocalToIso($("mockOpens").value),
+    officialOpens: datetimeLocalToIso($("officialOpens").value),
     officialDeadline: datetimeLocalToIso($("officialDeadline").value),
     stage1Deadline: datetimeLocalToIso($("portalS1DeadlineInput").value),
     stage2Deadline: datetimeLocalToIso($("appealDeadline").value),
@@ -6516,7 +6547,6 @@ function applyPortalConfigToForm(cfg) {
   }
 
   const ps = cfg.portalSettings || {};
-  if (ps.schoolYear) $("portalYearInput").value = ps.schoolYear;
   loadDeadlines(ps);
   if (getStage1OfferedSubjects() !== null) {
     syncPortalSubjectsField();
@@ -7092,7 +7122,28 @@ async function handlePortalRefreshStatus(silent = false) {
   }
 }
 
+function validSchedule() {
+  const fields = ["mockOpens", "portalS1DeadlineInput", "officialOpens", "officialDeadline", "appealDeadline"];
+  const messages = [
+    "Mock choices must open before the mock deadline.",
+    "Official choices must open after the mock deadline.",
+    "Official choices must open before the official deadline.",
+    "The appeal deadline must follow the official deadline.",
+  ];
+  for (const [index, id] of fields.entries()) {
+    const input = $(id);
+    if (!input.reportValidity()) return false;
+    if (index && input.value <= $(fields[index - 1]).value) {
+      showAlert("Check the schedule", messages[index - 1]);
+      input.focus();
+      return false;
+    }
+  }
+  return true;
+}
+
 async function handlePortalPushConfigOnly() {
+  if (!validSchedule()) return;
   clearAlert();
   clearPortalFeedback();
   const reqTarget = state.portal.target;
@@ -7118,7 +7169,7 @@ async function handlePortalPushConfigOnly() {
       });
     }
     showPortalFeedback(
-      "Deadlines saved",
+      "Schedule saved",
       `The portal will follow the ${settings.schoolYear} schedule for ${pushedOffered.length} subjects.`
     );
     await handlePortalRefreshStatus(true);
@@ -7135,6 +7186,7 @@ async function handlePortalPushRosterAndConfig() {
     showAlert("No roster loaded", "Upload a namelist or choices file before pushing the roster.");
     return;
   }
+  if (!validSchedule()) return;
   const reqTarget = state.portal.target;
   const settings = collectPortalSettingsFromForm();
   if (settings.offeredSubjects.length === 0) {

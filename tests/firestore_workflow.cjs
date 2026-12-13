@@ -201,13 +201,13 @@ module.exports = async function firestoreWorkflow(page, host) {
   const logs = (await read("auditLogs?pageSize=1000")).documents
     .filter(d => d.fields.studentId.stringValue === id).map(d => d.fields.action.stringValue).sort();
   assert.deepEqual(logs, ["stage1_submit", "stage1_update", "stage2_submit", "stage2_update", "stage2_withdraw"]);
-  // All three school forms use the same year and roster, with separate records.
+  // Mock and official choices share the roster but have independent opening times.
   const prefix = "selection/" + seed.config.schoolYear + "/";
   const readForm = form => read(prefix + form + "/" + id);
-  const schedule = (stage, may = false, expired = false) => {
+  const schedule = (stage, may = false, expired = false, upcoming = false) => {
     const at = minutes => new Date(Date.now() + minutes * 60000);
     return write("config/public", {
-      ...seed.config, stage, mockOpens: at(-60), stage1Deadline: at(may ? -35 : 10),
+      ...seed.config, stage, mockOpens: at(upcoming ? 5 : -60), stage1Deadline: at(may ? -35 : 10),
       officialOpens: at(may ? -15 : 20), officialDeadline: at(expired ? -5 : 30), stage2Deadline: at(60),
     });
   };
@@ -222,8 +222,26 @@ module.exports = async function firestoreWorkflow(page, host) {
   await save("#btnSubmitStage1", "#stage1Panel");
   const mock = await readForm("formA");
   assert.equal(mock.fields.external3rd.stringValue, "Music");
+  await schedule("form_a", false, false, true);
+  await open("#closedPanel");
+  assert.match(await page.innerText("#phaseGuidance"), /HKT/);
+  assert.ok(await page.isHidden("#stage1Panel"));
+  const early = await page.evaluate(async ({ prefix, id }) => {
+    const { sdk, db } = window.emulatorTest;
+    const prior = (await sdk.getDoc(sdk.doc(db, prefix + "formA", id))).data();
+    return Promise.all(["formA", "formB"].map(async name => {
+      try {
+        await sdk.setDoc(sdk.doc(db, prefix + name, id), {
+          ...prior, updatedAt: sdk.serverTimestamp(),
+          ...(name === "formB" ? { submittedAt: sdk.serverTimestamp() } : {}),
+        });
+        return "allowed";
+      } catch (err) { return err.code; }
+    }));
+  }, { prefix, id });
+  assert.deepEqual(early, ["permission-denied", "permission-denied"]);
   await write(prefix + "mockResults/" + id, { ...seed.result, studentId: id });
-  await configure("mock_results");
+  await schedule("mock_results");
   await open("#resultsPanel");
   assert.match(await page.innerText("#stageBannerTitle"), /Mock/);
   await schedule("mock_results", true);

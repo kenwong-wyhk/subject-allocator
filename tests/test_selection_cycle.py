@@ -59,6 +59,40 @@ class TestSelectionCycle(unittest.TestCase):
         scenario["selection_version"] = cohort["selection_version"]
         return scenario, order
 
+    def test_custom_openings_and_resaving(self):
+        schedule = dict(annualSchedule=True, schoolYear=self.year, offeredSubjects=self.subjects,
+                        mockOpens="2026-10-12T08:15", stage1Deadline="2026-11-20T17:00",
+                        officialOpens="2027-04-28T15:30", officialDeadline="2027-05-21T17:00",
+                        stage2Deadline="2027-07-31T17:00")
+        for key, value in [("mockOpens", ""), ("mockOpens", schedule["stage1Deadline"]),
+                           ("officialOpens", schedule["stage1Deadline"]),
+                           ("officialOpens", schedule["officialDeadline"])]:
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                push_portal_config(self.store, {**schedule, key: value})
+        push_portal_config(self.store, schedule)
+        self.cfg = self.store.get_doc("config/public")
+        with patch.object(cycle, "now") as clock:
+            clock.return_value = cycle.instant("2026-10-12T00:14:59Z")
+            with self.assertRaises(PermissionError):
+                self.send()
+            clock.return_value = cycle.instant("2026-10-12T00:15Z")
+            for sid in ("260001", "260002", "260003"):
+                self.send(sid)
+            mock, _ = self.allocate()
+            clock.return_value = cycle.instant("2027-01-20T08:00Z")
+            publish_round1_results(self.store, mock)
+            # A deadline-only update from an older desktop must keep the custom dates.
+            push_portal_config(self.store, {k: v for k, v in schedule.items() if not k.endswith("Opens")})
+            cfg = self.store.get_doc("config/public")
+            self.assertEqual(str(cfg["mockOpens"]), "2026-10-12T00:15:00Z")
+            self.assertEqual(str(cfg["officialOpens"]), "2027-04-28T07:30:00Z")
+            clock.return_value = cycle.instant("2027-04-28T07:29:59Z")
+            with self.assertRaises(PermissionError):
+                self.send(phase="form_b")
+            clock.return_value = cycle.instant("2027-04-28T07:30Z")
+            self.send(phase="form_b")
+            self.assertEqual(fetch_submission_status(self.store)["submitted_count"], 1)
+
     def test_scheduled_year(self):
         schedule = dict(annualSchedule=True, schoolYear=self.year, offeredSubjects=self.subjects,
                         stage1Deadline="2026-11-20T17:00+08:00", officialDeadline="2027-05-21T17:00+08:00",

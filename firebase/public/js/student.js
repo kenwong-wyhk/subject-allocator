@@ -12,7 +12,7 @@ const DRAFT_STORAGE_PREFIX = "subject_allocator_s1_draft_v1";
 const FIREBASE_REFRESH_MIN_INTERVAL_MS = 5000;
 
 const SCHOOL_PHASES = {
-  form_a: ["stage1_open", "Mock choices", "Use this ranking for the mock allocation. You’ll submit your official choices separately in May."],
+  form_a: ["stage1_open", "Mock choices", "Use this ranking for the mock allocation. Submit your official choices separately when they open."],
   mock_results: ["round1_published", "Mock results", "This timetable uses mid-year results. It does not reserve places."],
   form_b: ["stage1_open", "Official choices", "Submit your official ranking even if you took part in the mock allocation."],
   amendment: ["stage1_open", "Amend choices", "Your existing ranking remains valid unless you submit a change."],
@@ -580,6 +580,7 @@ function buildConfigFingerprint(cfg) {
   return JSON.stringify({
     stage: cfg.phase || cfg.stage || "",
     upcoming: Boolean(cfg.upcoming),
+    mockOpens: toDateObj(cfg.mockOpens)?.toISOString() || "",
     officialOpens: toDateObj(cfg.officialOpens)?.toISOString() || "",
     schoolYear: cfg.schoolYear || "",
     offeredSubjects: normalizeOfferedSubjects(cfg.offeredSubjects),
@@ -811,7 +812,7 @@ async function refreshPortalMetadataSilently(trigger = "focus") {
 
   if (state.mode === "firebase" && state.fb) {
     const now = Date.now();
-    if (trigger !== "broadcast" && now - state.lastRemoteRefreshAt < FIREBASE_REFRESH_MIN_INTERVAL_MS) {
+    if (trigger !== "broadcast" && trigger !== "opening" && now - state.lastRemoteRefreshAt < FIREBASE_REFRESH_MIN_INTERVAL_MS) {
       return;
     }
     state.refreshInFlight = true;
@@ -952,17 +953,28 @@ function startCountdown(deadlineVal) {
   }
 }
 
+function openingTime(value) {
+  return toDateObj(value).toLocaleString("en-GB", {
+    timeZone: "Asia/Hong_Kong", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+  }) + " HKT";
+}
+
 let calendarTimer;
-function renderWorkspace(options = {}) {
+function scheduleCalendarRefresh() {
   clearTimeout(calendarTimer);
-  if (state.config?.mockOpens) {
-    // Focus also refreshes the page. Cover an open tab crossing an opening or release.
-    calendarTimer = setTimeout(function refreshCalendar() {
-      if (!state.student || !state.config?.mockOpens) return;
-      calendarTimer = setTimeout(refreshCalendar, 60000);
-      if (!document.hidden) refreshPortalMetadataSilently("calendar");
-    }, 60000);
-  }
+  const cfg = state.config;
+  if (!state.student || !cfg?.mockOpens) return;
+  const next = cfg.upcoming ? cfg.mockOpens : ["form_a", "mock_results"].includes(cfg.phase) ? cfg.officialOpens : null;
+  const until = next ? toDateObj(next).getTime() - Date.now() : Infinity;
+  // Keep the normal minute poll, but refresh at the actual opening for an idle tab.
+  calendarTimer = setTimeout(async () => {
+    if (!document.hidden) await refreshPortalMetadataSilently(until <= 60000 ? "opening" : "calendar");
+    scheduleCalendarRefresh();
+  }, until <= 0 ? 5000 : Math.min(until, 60000));
+}
+
+function renderWorkspace(options = {}) {
+  scheduleCalendarRefresh();
   const cfg = state.config || {};
   const stu = state.student || {};
   const stage = cfg.stage || "closed";
@@ -995,7 +1007,7 @@ function renderWorkspace(options = {}) {
   pillEl.className = pillMeta.cls;
   $("stageYearTag").textContent = cfg.schoolYear || "";
   $("stageYearTag").hidden = true;
-  const phase = cfg.upcoming ? ["closed", "Mock choices open on 1 October", "Come back in October to rank your subjects."] : SCHOOL_PHASES[cfg.phase];
+  const phase = cfg.upcoming ? ["closed", "Mock choices", "You can rank your subjects from " + openingTime(cfg.mockOpens) + "."] : SCHOOL_PHASES[cfg.phase];
   $("stageBannerTitle").textContent = phase?.[1] || STAGE_TITLES[stage] || STAGE_TITLES.closed;
   const missingOriginal = cfg.phase === "amendment" && !state.submission;
   if ($("phaseGuidance")) {
@@ -1003,6 +1015,9 @@ function renderWorkspace(options = {}) {
     $("phaseGuidance").textContent = missingOriginal
       ? "No official submission was found. Contact the school before requesting an amendment."
       : phase?.[2] || "";
+    if (!cfg.upcoming && cfg.officialOpens && ["form_a", "mock_results"].includes(cfg.phase)) {
+      $("phaseGuidance").textContent += " Official choices open on " + openingTime(cfg.officialOpens) + ".";
+    }
   }
   if ($("selectionGuide")) $("selectionGuide").hidden = !phase;
 

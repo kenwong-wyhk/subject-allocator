@@ -18,25 +18,40 @@ module.exports = async function annualSelection(page, advance) {
   await page.goto("/");
   await click("#btnSourcePortal");
   assert.equal(await page.locator("#collectionStage, #portalStageSelect").count(), 0);
+  assert.equal(await page.inputValue("#mockOpens"), "2026-10-01T00:00");
+  assert.equal(await page.inputValue("#officialOpens"), "2027-05-01T00:00");
+  await page.fill("#mockOpens", "2026-10-12T08:15");
   await page.fill("#portalS1DeadlineInput", "2026-11-20T17:00");
   await page.fill("#officialDeadline", "2027-05-21T17:00");
   await page.fill("#appealDeadline", "2027-07-31T17:00");
+  await page.fill("#officialOpens", "2026-11-20T17:00");
+  await click("#btnPortalPushConfigOnly");
+  await page.waitForSelector('#globalAlertMessage:has-text("after the mock deadline")');
+  await page.fill("#officialOpens", "2027-04-28T15:30");
   const opened = await action("portal/push-config", () => click("#btnPortalPushConfigOnly"));
   assert.equal(opened.config.stage, "form_a");
+  assert.match(opened.config.mockOpens, /^2026-10-12T00:15/);
+  assert.match(opened.config.officialOpens, /^2027-04-28T07:30/);
+  for (const width of [1024, 1366]) {
+    await page.setViewportSize({ width, height: 800 });
+    assert.ok(await page.locator(".portal-schedule").evaluate(el => el.scrollWidth <= el.clientWidth));
+  }
   assert.match(opened.config.officialDeadline, /^2027-05-21T09:00/);
   const { schoolYear, offeredSubjects } = opened.config;
   const student = await page.context().newPage();
   await student.setViewportSize({ width: 390, height: 844 });
-  const visit = async () => {
-    await student.goto("/student?student=260001");
-    await student.waitForSelector("#electiveCombination");
-  };
   const submit = async () => {
     await student.check("#s1ParentDiscussedCheck");
     await student.click("#btnSubmitStage1");
     await student.waitForSelector("#s1ReceiptBanner");
   };
-  await visit();
+  await student.goto("/student?student=260001");
+  await student.waitForSelector("#closedPanel");
+  assert.match(await student.innerText("#phaseGuidance"), /12 Oct.*08:15 HKT/);
+  assert.ok(await student.isHidden("#stage1Panel"));
+  await advance("2026-10-12T08:15:00+08:00");
+  await student.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await student.waitForSelector("#electiveCombination");
   await student.selectOption("#electiveCombination", "fourth");
   await student.selectOption("#ext4Select", "VA");
   await submit();
@@ -71,12 +86,15 @@ module.exports = async function annualSelection(page, advance) {
   await action("portal/publish-round1", () => click("#publishTimetables"));
   await student.reload();
   await student.waitForSelector("#resultsPanel");
-  await advance("2027-05-01T00:00:00+08:00");
+  assert.match(await student.innerText("#phaseGuidance"), /28 Apr.*15:30 HKT/);
+  await advance("2027-04-28T15:30:00+08:00");
   await student.evaluate(() => window.dispatchEvent(new Event("focus")));
   await student.waitForSelector("#electiveCombination");
   await page.reload();
   await click("#btnStage1");
   await click("#btnSourcePortal");
+  await page.waitForFunction(() => document.getElementById("officialOpens").value === "2027-04-28T15:30");
+  assert.equal(await page.inputValue("#mockOpens"), "2026-10-12T08:15");
   assert.equal(await student.inputValue("#electiveCombination"), "main");
   assert.ok(await student.isHidden("#s1ReceiptBanner"));
   await submit();
