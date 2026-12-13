@@ -2252,13 +2252,16 @@
   grid-column: span 2;
 }
 
+#s1SourcePortalPane { container: portal / inline-size; }
+
 .portal-schedule {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 17rem)) minmax(0, 1fr);
   gap: var(--space-lg);
 }
 
-.portal-schedule__column {
+.portal-schedule__column,
+.portal-schedule__actions {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -2266,9 +2269,38 @@
   min-width: 0;
 }
 
-.portal-schedule .input {
+.portal-schedule__actions {
+  border-left: var(--rule-hair) solid var(--color-rule);
+  padding-left: var(--space-lg);
+}
+
+@container portal (max-width: 70rem) {
+  .portal-schedule { grid-template-columns: repeat(3, minmax(0, 17rem)); }
+  .portal-schedule__actions {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    align-items: center;
+    border-left: none;
+    padding-left: 0;
+  }
+  .portal-schedule__actions .inline-controls { flex-shrink: 0; }
+}
+
+.schedule-datetime {
+  display: grid;
+  grid-template-columns: minmax(0, 11.25rem) 5.25rem;
+  gap: var(--space-xs);
+}
+
+.schedule-datetime .input {
   width: 100%;
   min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.schedule-time {
+  text-align: center;
+  padding-inline: var(--space-2xs);
 }
 
 .portal-settings-row {
@@ -2847,7 +2879,7 @@
 /* Responsive adjustments */
 /* The desktop container stops growing on wide screens. Measure the room
    available to the stages, including when the browser text size changes. */
-@container masthead (max-width: 83rem) {
+@container masthead (max-width: 94rem) {
   .brand {
     flex-direction: column;
     align-items: flex-start;
@@ -2866,7 +2898,18 @@
 
 html { scroll-padding-top: calc(var(--masthead-height, 5rem) + var(--space-md)); }
 
-@container masthead (max-width: 71rem) {
+@container masthead (width > 82rem) {
+  .header-actions {
+    flex: 1 1 25rem;
+    min-width: 0;
+    max-width: max-content;
+    justify-content: flex-end;
+  }
+  .header-actions .btn { padding-inline: var(--space-xs); }
+  .stage-switcher__btn { padding-inline: 6px; }
+}
+
+@container masthead (max-width: 82rem) {
   .stage-switcher {
     order: 3;
     width: 100%;
@@ -2879,6 +2922,21 @@ html { scroll-padding-top: calc(var(--masthead-height, 5rem) + var(--space-md));
   }
   .stage-switcher__btn {
     flex: 1 0 auto;
+  }
+}
+
+/* Keep all five steps visible when teachers enlarge the desktop text. */
+@container masthead (max-width: 46rem) {
+  .stage-switcher__btn {
+    flex: 1 1 0;
+    overflow-wrap: anywhere;
+    min-width: 0;
+    white-space: normal;
+    height: auto;
+    min-height: 2.75em;
+    padding-inline: var(--space-2xs);
+    line-height: 1.15;
+    text-wrap: balance;
   }
 }
 

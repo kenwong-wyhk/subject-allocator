@@ -18,23 +18,46 @@ module.exports = async function annualSelection(page, advance) {
   await page.goto("/");
   await click("#btnSourcePortal");
   assert.equal(await page.locator("#collectionStage, #portalStageSelect").count(), 0);
-  assert.equal(await page.inputValue("#mockOpens"), "2026-10-01T00:00");
-  assert.equal(await page.inputValue("#officialOpens"), "2027-05-01T00:00");
-  await page.fill("#mockOpens", "2026-10-12T08:15");
-  await page.fill("#portalS1DeadlineInput", "2026-11-20T17:00");
-  await page.fill("#officialDeadline", "2027-05-21T17:00");
-  await page.fill("#appealDeadline", "2027-07-31T17:00");
-  await page.fill("#officialOpens", "2026-11-20T17:00");
+  const setDate = async (id, value) => {
+    const [date, time] = value.split("T");
+    await page.fill(id, date);
+    await page.fill(id + "Time", time);
+  };
+  assert.equal(await page.locator('input[type="datetime-local"], input[type="time"]').count(), 0);
+  assert.equal(await page.inputValue("#mockOpens"), "2026-10-01");
+  assert.equal(await page.inputValue("#mockOpensTime"), "00:00");
+  assert.equal(await page.inputValue("#officialOpens"), "2027-05-01");
+  assert.equal(await page.inputValue("#officialOpensTime"), "00:00");
+  await setDate("#mockOpens", "2026-10-12T8:15");
+  await setDate("#portalS1DeadlineInput", "2026-11-20T1700");
+  await setDate("#officialDeadline", "2027-05-21T17:00");
+  await setDate("#appealDeadline", "2027-07-31T17:00");
+  assert.equal(await page.inputValue("#portalS1DeadlineInputTime"), "17:00");
+  for (const invalid of ["24:00", "09:60", "5 pm"]) {
+    await setDate("#officialOpens", "2027-04-28T" + invalid);
+    await click("#btnPortalPushConfigOnly");
+    assert.ok(await page.locator("#officialOpensTime").evaluate(el => !el.validity.valid));
+  }
+  await setDate("#officialOpens", "2026-11-20T17:00");
   await click("#btnPortalPushConfigOnly");
   await page.waitForSelector('#globalAlertMessage:has-text("after the mock deadline")');
-  await page.fill("#officialOpens", "2027-04-28T15:30");
+  await setDate("#officialOpens", "2027-04-28T15:30");
+  await setDate("#appealOpens", "2027-07-31T17:00");
+  await click("#btnPortalPushConfigOnly");
+  await page.waitForSelector('#globalAlertMessage:has-text("before the appeal deadline")');
+  await setDate("#appealOpens", "2027-07-15T14:30");
   const opened = await action("portal/push-config", () => click("#btnPortalPushConfigOnly"));
   assert.equal(opened.config.stage, "form_a");
   assert.match(opened.config.mockOpens, /^2026-10-12T00:15/);
   assert.match(opened.config.officialOpens, /^2027-04-28T07:30/);
-  for (const width of [1024, 1366]) {
+  assert.match(opened.config.appealOpens, /^2027-07-15T06:30/);
+  for (const width of [1024, 1280, 1502, 1366]) {
     await page.setViewportSize({ width, height: 800 });
     assert.ok(await page.locator(".portal-schedule").evaluate(el => el.scrollWidth <= el.clientWidth));
+    const dates = await page.locator(".portal-schedule input[type=date]").evaluateAll(nodes =>
+      nodes.map(el => el.getBoundingClientRect().width));
+    assert.equal(dates.length, 6);
+    assert.ok(dates.every(w => w >= 145 && w <= 185));
   }
   assert.match(opened.config.officialDeadline, /^2027-05-21T09:00/);
   const { schoolYear, offeredSubjects } = opened.config;
@@ -52,6 +75,7 @@ module.exports = async function annualSelection(page, advance) {
   await advance("2026-10-12T08:15:00+08:00");
   await student.evaluate(() => window.dispatchEvent(new Event("focus")));
   await student.waitForSelector("#electiveCombination");
+  assert.match(await student.innerText("#deadlineDateText"), /17:00 HKT/);
   await student.selectOption("#electiveCombination", "fourth");
   await student.selectOption("#ext4Select", "VA");
   await submit();
@@ -64,6 +88,7 @@ module.exports = async function annualSelection(page, advance) {
   await click("#btnContinueStage2");
   const trial = await action("solve", () => click("#btnRunOptimize"));
   assert.equal(trial.scenarios[0].allocation_mode, "cohort_satisfaction");
+  assert.equal(await page.innerText("#r1StageHeading"), "2. Plan & allocate");
   assert.ok(await page.isHidden("#publishTimetables"));
   async function report(ext) {
     const [file] = await Promise.all([page.waitForEvent("download"), click("#schoolReport")]);
@@ -93,8 +118,13 @@ module.exports = async function annualSelection(page, advance) {
   await page.reload();
   await click("#btnStage1");
   await click("#btnSourcePortal");
-  await page.waitForFunction(() => document.getElementById("officialOpens").value === "2027-04-28T15:30");
-  assert.equal(await page.inputValue("#mockOpens"), "2026-10-12T08:15");
+  await page.waitForFunction(() => document.getElementById("officialOpensTime").value === "15:30");
+  assert.equal(await page.inputValue("#officialOpens"), "2027-04-28");
+  assert.equal(await page.inputValue("#mockOpens"), "2026-10-12");
+  assert.equal(await page.inputValue("#mockOpensTime"), "08:15");
+  assert.equal(await page.inputValue("#appealOpens"), "2027-07-15");
+  assert.equal(await page.inputValue("#appealOpensTime"), "14:30");
+  assert.equal(await page.inputValue("#appealDeadlineTime"), "17:00");
   assert.equal(await student.inputValue("#electiveCombination"), "main");
   assert.ok(await student.isHidden("#s1ReceiptBanner"));
   await submit();
@@ -124,8 +154,14 @@ module.exports = async function annualSelection(page, advance) {
   assert.equal(released.stage, "allocated");
   await click("#btnProceedStage2");
   await page.waitForSelector("#s2AppealsBand");
+  assert.equal(await page.innerText("#s2SetupHeading"), "3. Review appeals");
   const view = await page.context().newPage();
   await view.goto("/student?student=260001");
+  await view.waitForSelector("#resultsPanel");
+  assert.ok(await view.isHidden("#appealPanel"));
+  assert.match(await view.innerText("#phaseGuidance"), /Appeals open on 15 Jul.*14:30 HKT/);
+  await advance("2027-07-15T14:30:00+08:00");
+  await view.evaluate(() => window.dispatchEvent(new Event("focus")));
   await view.waitForSelector("#appealPanel");
   await advance("2027-08-01T10:00:00+08:00");
   await view.reload();

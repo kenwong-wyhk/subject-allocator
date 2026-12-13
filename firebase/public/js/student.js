@@ -28,7 +28,8 @@ function portalConfig(raw) {
   const now = Date.now();
   if (scheduled && ["form_a", "mock_results"].includes(phase) && now >= toDateObj(raw.officialOpens).getTime()) {
     phase = "form_b";
-  } else if (scheduled && phase === "allocated" && !isDeadlinePassed(raw.stage2Deadline)) {
+  } else if (scheduled && phase === "allocated" && !isDeadlinePassed(raw.stage2Deadline)
+      && (!raw.appealOpens || now >= toDateObj(raw.appealOpens).getTime())) {
     phase = "form_c";
   }
   const upcoming = scheduled && phase === "form_a" && now < toDateObj(raw.mockOpens).getTime();
@@ -158,35 +159,25 @@ function toDateObj(val) {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
+const hktClock = {
+  timeZone: "Asia/Hong_Kong", hourCycle: "h23", hour: "2-digit", minute: "2-digit",
+};
+const hktDay = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Hong_Kong" });
+
 function formatDateTime(val) {
   const d = toDateObj(val);
   if (!d) return "—";
-  return d.toLocaleString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  return d.toLocaleString("en-GB", {
+    ...hktClock, year: "numeric", month: "short", day: "numeric",
+  }) + " HKT";
 }
 
 function formatTimeShort(val) {
   const d = toDateObj(val);
   if (!d) return "";
-  const now = new Date();
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) {
-    return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
-  }
-  return d.toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
+  const today = hktDay.format(d) === hktDay.format(new Date());
+  return d.toLocaleString("en-GB", today ? hktClock : {
+    ...hktClock, month: "short", day: "numeric",
   });
 }
 
@@ -582,6 +573,7 @@ function buildConfigFingerprint(cfg) {
     upcoming: Boolean(cfg.upcoming),
     mockOpens: toDateObj(cfg.mockOpens)?.toISOString() || "",
     officialOpens: toDateObj(cfg.officialOpens)?.toISOString() || "",
+    appealOpens: toDateObj(cfg.appealOpens)?.toISOString() || "",
     schoolYear: cfg.schoolYear || "",
     offeredSubjects: normalizeOfferedSubjects(cfg.offeredSubjects),
     external3rdOptions: Array.isArray(cfg.external3rdOptions) ? cfg.external3rdOptions : null,
@@ -899,14 +891,7 @@ function updateDeadlineCountdown(deadlineVal) {
     return;
   }
   box.hidden = false;
-  $("deadlineDateText").textContent = `Due ${d.toLocaleString("en-GB", {
-    timeZone: "Asia/Hong_Kong",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  })} HKT`;
+  $("deadlineDateText").textContent = "Due " + formatScheduleTime(d);
   const diffMs = d.getTime() - Date.now();
   if (diffMs <= 0) {
     box.classList.add("deadline-box--expired");
@@ -953,9 +938,9 @@ function startCountdown(deadlineVal) {
   }
 }
 
-function openingTime(value) {
+function formatScheduleTime(value) {
   return toDateObj(value).toLocaleString("en-GB", {
-    timeZone: "Asia/Hong_Kong", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+    ...hktClock, day: "numeric", month: "short",
   }) + " HKT";
 }
 
@@ -964,7 +949,10 @@ function scheduleCalendarRefresh() {
   clearTimeout(calendarTimer);
   const cfg = state.config;
   if (!state.student || !cfg?.mockOpens) return;
-  const next = cfg.upcoming ? cfg.mockOpens : ["form_a", "mock_results"].includes(cfg.phase) ? cfg.officialOpens : null;
+  let next = null;
+  if (cfg.upcoming) next = cfg.mockOpens;
+  else if (["form_a", "mock_results"].includes(cfg.phase)) next = cfg.officialOpens;
+  else if (cfg.phase === "allocated" && !isDeadlinePassed(cfg.stage2Deadline)) next = cfg.appealOpens;
   const until = next ? toDateObj(next).getTime() - Date.now() : Infinity;
   // Keep the normal minute poll, but refresh at the actual opening for an idle tab.
   calendarTimer = setTimeout(async () => {
@@ -1007,7 +995,7 @@ function renderWorkspace(options = {}) {
   pillEl.className = pillMeta.cls;
   $("stageYearTag").textContent = cfg.schoolYear || "";
   $("stageYearTag").hidden = true;
-  const phase = cfg.upcoming ? ["closed", "Mock choices", "You can rank your subjects from " + openingTime(cfg.mockOpens) + "."] : SCHOOL_PHASES[cfg.phase];
+  const phase = cfg.upcoming ? ["closed", "Mock choices", "You can rank your subjects from " + formatScheduleTime(cfg.mockOpens) + "."] : SCHOOL_PHASES[cfg.phase];
   $("stageBannerTitle").textContent = phase?.[1] || STAGE_TITLES[stage] || STAGE_TITLES.closed;
   const missingOriginal = cfg.phase === "amendment" && !state.submission;
   if ($("phaseGuidance")) {
@@ -1016,7 +1004,13 @@ function renderWorkspace(options = {}) {
       ? "No official submission was found. Contact the school before requesting an amendment."
       : phase?.[2] || "";
     if (!cfg.upcoming && cfg.officialOpens && ["form_a", "mock_results"].includes(cfg.phase)) {
-      $("phaseGuidance").textContent += " Official choices open on " + openingTime(cfg.officialOpens) + ".";
+      $("phaseGuidance").textContent += " Official choices open on " + formatScheduleTime(cfg.officialOpens) + ".";
+    } else if (cfg.phase === "allocated" && cfg.mockOpens) {
+      if (cfg.appealOpens && Date.now() < toDateObj(cfg.appealOpens).getTime()) {
+        $("phaseGuidance").textContent += " Appeals open on " + formatScheduleTime(cfg.appealOpens) + ".";
+      } else if (isDeadlinePassed(cfg.stage2Deadline)) {
+        $("phaseGuidance").textContent += " The appeal deadline has passed.";
+      }
     }
   }
   if ($("selectionGuide")) $("selectionGuide").hidden = !phase;

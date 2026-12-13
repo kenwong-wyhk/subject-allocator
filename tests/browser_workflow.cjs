@@ -14,6 +14,19 @@ async function exerciseStaff(page) {
 
   await page.goto("/");
   await wait("#subjectsConfigBody tr");
+  const stages = [
+    "1. Collect choices", "2. Plan & allocate", "3. Review appeals",
+    "4. Finalise results", "5. Publish & export",
+  ];
+  assert.equal(await page.locator(".stage-switcher button").count(), stages.length);
+  for (const [index, name] of stages.entries()) {
+    const button = page.getByRole("button", { name, exact: true });
+    await button.click();
+    assert.equal(await button.getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator(".stage-head__title:visible").innerText(), name);
+    assert.equal(new URL(page.url()).hash, "#stage-" + (index + 1));
+  }
+  await click("#btnStage1");
   assert.equal(await visible("#thTopK"), false);
   await click("#btnToggleOfferings");
   assert.equal(await visible("#configBand"), false);
@@ -22,7 +35,7 @@ async function exerciseStaff(page) {
   await click("#btnReviewDemand");
   assert.equal(await page.evaluate(() => document.activeElement.id), "s1PreviewHeading");
 
-  for (const width of [1024, 1280, 1440, 1920, 1366]) {
+  for (const width of [1024, 1280, 1440, 1502, 1920, 1366]) {
     await page.setViewportSize({ width, height: 800 });
     if (width <= 1120) {
       for (const columns of ["demand", "blocks", "classes"]) {
@@ -33,7 +46,17 @@ async function exerciseStaff(page) {
     }
     assert.equal(await page.evaluate(() => document.body.scrollWidth), width);
     assert.equal(await page.locator(".stage-switcher").evaluate(el => el.scrollWidth - el.clientWidth), 0);
-    assert.equal(await page.getByRole("button", { name: "1. Choices", exact: true }).isVisible(), true);
+    // Narrow desktops can put the stage strip below the toolbar. The toolbar
+    // itself should never wrap to a line of its own when a cohort is loaded.
+    const aligned = await page.locator(".app-header__inner").evaluate(header => {
+      const brand = header.querySelector(".brand").getBoundingClientRect();
+      const actions = header.querySelector(".header-actions").getBoundingClientRect();
+      return actions.top < brand.bottom && brand.top < actions.bottom;
+    });
+    assert.ok(aligned, "School name and workbench controls share the top row at " + width);
+    for (const name of stages) {
+      assert.equal(await page.getByRole("button", { name, exact: true }).isVisible(), true);
+    }
   }
 
   await click("#btnContinueStage2");
@@ -141,7 +164,8 @@ async function exerciseStaff(page) {
     buffer: await readFile(await file.path()),
   });
   await wait('#s2BaselineMeta:has-text("Uploaded file")');
-  await page.fill("#portalS2DeadlineInput", "2031-01-02T01:15");
+  await page.fill("#portalS2DeadlineInput", "2031-01-02");
+  await page.fill("#portalS2DeadlineInputTime", "00:00");
   const [publish] = await Promise.all([
     page.waitForRequest("**/api/portal/publish-round1"),
     click("#btnPortalPublishRound1"),
@@ -149,13 +173,13 @@ async function exerciseStaff(page) {
   const body = publish.postDataJSON();
   assert.ok(body.baseline && !body.scenario);
   assert.equal(body.target, "simulator");
-  assert.equal(body.stage2_deadline, "2031-01-01T17:15:00.000Z");
+  assert.equal(body.stage2_deadline, "2031-01-01T16:00:00.000Z");
   await wait('#portalFeedbackTitle:has-text("Round 1 published")');
   const portal = await page.context().newPage();
   await portal.setViewportSize({ width: 320, height: 720 });
   await portal.goto("/student");
   await portal.locator("#deadlineDateText").waitFor({ timeout: 5000 });
-  assert.match(await portal.innerText("#deadlineDateText"), /01:15 HKT/);
+  assert.match(await portal.innerText("#deadlineDateText"), /00:00 HKT/);
   assert.equal(await portal.evaluate(() => document.body.scrollWidth), 320);
   await portal.close();
 

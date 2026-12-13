@@ -12,13 +12,13 @@ Double-click `Start Subject Allocator.bat` to start the local server on port `87
 
 ## Annual subject selection
 
-In **1. Choices → Student portal**, check the school year and subjects, set when mock and official choices open and close in Hong Kong time, enter the appeal deadline, and use **Save roster & dates**. If the roster is already on the portal, use **Save schedule**. Opening times default to midnight on 1 October and 1 May for the chosen school year. You can edit both dates and times. Official choices must open after the mock deadline. The portal follows the calendar with the desktop app closed. Deploying the software alone leaves existing collections unchanged.
+In **1. Collect choices → Student portal**, check the school year and subjects, set the opening times and deadlines for mock choices, official choices and appeals in 24-hour Hong Kong time, and use **Save roster & dates**. If the roster is already on the portal, use **Save schedule**. Mock and official choices default to opening at midnight on 1 October and 1 May respectively. Official choices must open after the mock deadline. Set **Appeals open** after the official deadline and before the appeal deadline, or leave both opening fields blank to accept appeals as soon as you publish the July allocation. The portal follows the calendar with the desktop app closed. Deploying the software alone leaves existing collections unchanged.
 
 1. **October and November** — Mock choices open at the saved time. Students can revise their ranking until the mock deadline.
-2. **November** — Use **Pull choices**, then **Estimate staffing** without a marksheet. The staffing workbook lists group numbers by block, enrolment and capacity without student names. Use it to discuss staffing with management. The preference trial stays local.
+2. **November** — Use **Pull mock choices**, then choose **Estimate staffing** in **2. Plan & allocate** without a marksheet. The staffing workbook lists group numbers by block, enrolment and capacity without student names. Use it to discuss staffing with management. The preference trial stays local.
 3. **January** — With the mock choices loaded, import mid-year marks or ranks. Generate and review the mock allocation and publish it to students. Download **Class reports** and share each form teacher’s own workbook.
 4. **May** — Students submit a fresh ranking when official choices open. Students can still refer to published mock results. Mock choices never carry over. Pull the official choices after the deadline.
-5. **July** — Import the approved academic marks or ranks for the year. Generate, review and publish the allocation and download the class reports. Publication opens appeals automatically until the appeal deadline. Pull appeals in Stage 3, review decisions in Stage 4 and publish the confirmed timetables in Stage 5.
+5. **July** — Import the approved academic marks or ranks for the year. Generate, review and publish the allocation and download the class reports. Students can see published results immediately. They can submit, edit or withdraw an appeal once the allocation is published and the appeal opening time has arrived, up to the appeal deadline. Use **3. Review appeals** to collect and check requests, **4. Finalise results** to resolve them and **5. Publish & export** to release the confirmed timetables and download rosters.
 
 Students can read only their own results. The class ZIP contains separate workbooks and stays on the teacher’s computer. Share only the corresponding class file with each teacher. Save the committee workfile before closing the desktop app.
 
@@ -28,8 +28,8 @@ Official places and changes require academic merit priority. The ICT formula is 
 
 - Use **Workfile → Save workfile** before closing or refreshing the desktop browser. Finish entries and apply any marksheet edits first. Check the download completed and keep the `.allocator.json` file in a restricted committee folder. It can include student details, marksheets, decisions and appeal notes.
 - Use **Workfile → Open workfile** to resume. Check the active scenario, result source and portal target. The workfile excludes portal credentials and sign-in state. Recalculate any result marked outdated.
-- In Stage 3, review import counts before replacing appeals. You can undo the import while the queue remains unchanged. Resolve all pending appeals in Stage 4 before publishing.
-- Stage 5 can publish a saved **Final audit workbook** with intact decision history. Older workbooks, Round 1 files and CSVs loaded directly into Stage 5 are for rosters only. To continue from a Round 1 workbook, load it in Stage 3 and process the appeals first.
+- In **Review appeals**, check import counts before replacing appeals. You can undo the import while the queue remains unchanged. Resolve pending requests in **Finalise results** before publishing.
+- Use **Publish & export** to publish a saved **Final audit workbook** with intact decision history. Older workbooks, Round 1 files and CSVs loaded directly into **Publish & export** are for rosters only. To continue from a Round 1 workbook, load it in **Review appeals** and process the appeals first.
 - Share the **Roster pack** or **Teaching group CSVs** with authorised teaching staff. Keep the full audit and workfile within the allocation committee.
 
 ## Transfer to Another Mac or Windows PC

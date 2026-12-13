@@ -358,7 +358,7 @@ service cloud.firestore {
           'm1Cap',
           'm2Cap',
           'stage',
-          'mockOpens', 'officialOpens', 'officialDeadline',
+          'mockOpens', 'officialOpens', 'officialDeadline', 'appealOpens',
           'stage1Deadline',
           'stage2Deadline',
           'announcement'
@@ -444,7 +444,9 @@ service cloud.firestore {
       function changeWindow() {
         return currentStudent(year, studentId)
           && ('mockOpens' in publicConfig()
-            ? publicConfig().stage == 'allocated' && request.time <= publicConfig().stage2Deadline
+            ? publicConfig().stage == 'allocated'
+              && (publicConfig().get('appealOpens', null) == null || request.time >= publicConfig().appealOpens)
+              && request.time <= publicConfig().stage2Deadline
             : publicConfig().stage == 'form_c'
               && (publicConfig().stage2Deadline == null || request.time <= publicConfig().stage2Deadline))
           && exists(/databases/$(database)/documents/selection/$(year)/results/$(studentId));

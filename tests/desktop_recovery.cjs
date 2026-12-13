@@ -137,6 +137,10 @@ module.exports = async function desktopRecovery(page) {
   assert.ok(count >= 300);
   for (const [width, height] of [[1280, 720], [1920, 1080]]) {
     await reopened.setViewportSize({ width, height });
+    // Wait for the sticky header to update the roster height before scrolling.
+    await reopened.waitForFunction(() =>
+      document.documentElement.style.getPropertyValue("--masthead-height") ===
+        document.querySelector(".app-header").offsetHeight + "px");
     await verifyTable(reopened, "#s5PanelGroups", count);
     await reopened.click("#s5TabMaster");
     await verifyTable(reopened, "#s5PanelMaster", 120);

@@ -54,6 +54,8 @@ def calendar_dates(config):
         raise ValueError("Official choices must open before the official deadline.")
     if times[3] >= times[4]:
         raise ValueError("The appeal deadline must follow the official deadline.")
+    if config.get("appealOpens") and not times[3] < instant(config["appealOpens"]) < times[4]:
+        raise ValueError("Appeals must open after the official deadline and before the appeal deadline.")
     return opens
 
 
@@ -63,7 +65,8 @@ def current(config):
         return config
     phase = config["stage"]
     when = now()
-    if phase == "allocated" and when <= instant(config["stage2Deadline"]):
+    if (phase == "allocated" and when <= instant(config["stage2Deadline"])
+            and (not config.get("appealOpens") or when >= instant(config["appealOpens"]))):
         phase = "form_c"
     elif phase in MOCK and when >= instant(config["officialOpens"]):
         phase = "form_b"
@@ -83,8 +86,10 @@ def check_date(config, *, publishing=False, final=False):
             raise ValueError("Wait until the submission deadline has passed before publishing.")
         if not final and phase == "form_b" and when >= instant(config["stage2Deadline"]):
             raise ValueError("Set a future appeal deadline before publishing the July allocation.")
-    elif when < instant(config["officialOpens" if phase == "form_b" else "mockOpens"]) or when > deadline:
-        raise PermissionError("Submissions are closed for this date.")
+    else:
+        opening = {"form_b": "officialOpens", "form_c": "appealOpens"}.get(phase, "mockOpens")
+        if when > deadline or (config.get(opening) and when < instant(config[opening])):
+            raise PermissionError("Submissions are closed for this date.")
 
 
 def is_cycle(config):

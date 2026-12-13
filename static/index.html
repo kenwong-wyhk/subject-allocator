@@ -18,11 +18,11 @@
         <span class="brand__title">Subject Allocator</span>
       </a>
       <nav class="stage-switcher" aria-label="Annual workflow stages">
-        <button id="btnStage1" type="button" class="stage-switcher__btn" data-stage="stage-1" aria-label="1. Choices" aria-pressed="true"><span class="stage-number">1.&nbsp;</span>Choices</button>
-        <button id="btnStage2" type="button" class="stage-switcher__btn" data-stage="stage-2" aria-label="2. Round 1" aria-pressed="false"><span class="stage-number">2.&nbsp;</span>Round 1</button>
-        <button id="btnStage3" type="button" class="stage-switcher__btn" data-stage="stage-3" aria-label="3. Appeals" aria-pressed="false"><span class="stage-number">3.&nbsp;</span>Appeals</button>
-        <button id="btnStage4" type="button" class="stage-switcher__btn" data-stage="stage-4" aria-label="4. Final" aria-pressed="false"><span class="stage-number">4.&nbsp;</span>Final</button>
-        <button id="btnStage5" type="button" class="stage-switcher__btn" data-stage="stage-5" aria-label="5. Rosters" aria-pressed="false"><span class="stage-number">5.&nbsp;</span>Rosters</button>
+        <button id="btnStage1" type="button" class="stage-switcher__btn" data-stage="stage-1" aria-label="1. Collect choices" aria-pressed="true"><span class="stage-number">1.&nbsp;</span>Collect choices</button>
+        <button id="btnStage2" type="button" class="stage-switcher__btn" data-stage="stage-2" aria-label="2. Plan &amp; allocate" aria-pressed="false"><span class="stage-number">2.&nbsp;</span>Plan &amp; allocate</button>
+        <button id="btnStage3" type="button" class="stage-switcher__btn" data-stage="stage-3" aria-label="3. Review appeals" aria-pressed="false"><span class="stage-number">3.&nbsp;</span>Review appeals</button>
+        <button id="btnStage4" type="button" class="stage-switcher__btn" data-stage="stage-4" aria-label="4. Finalise results" aria-pressed="false"><span class="stage-number">4.&nbsp;</span>Finalise results</button>
+        <button id="btnStage5" type="button" class="stage-switcher__btn" data-stage="stage-5" aria-label="5. Publish &amp; export" aria-pressed="false"><span class="stage-number">5.&nbsp;</span>Publish &amp; export</button>
       </nav>
       <div class="header-actions">
         <span id="cohortStatusBadge" class="cohort-status" role="status" aria-live="polite">No cohort</span>
@@ -61,7 +61,7 @@
     <div id="stage1Workspace" class="stage-workspace">
       <div class="stage-head">
         <div class="stage-head__title-group">
-          <h2 id="setupHeading" class="stage-head__title">1. Collecting choices</h2>
+          <h2 id="setupHeading" class="stage-head__title">1. Collect choices</h2>
           <p id="setupSummaryLine" class="setup-panel__sub" hidden></p>
         </div>
         <button id="btnReviewDemand" type="button" class="btn btn--sm" hidden>Review demand</button>
@@ -139,28 +139,53 @@
             <div class="portal-schedule__column">
               <div class="field">
                 <label class="field__label" for="mockOpens">Mock choices open · HKT</label>
-                <input id="mockOpens" class="input" type="datetime-local" required>
+                <div class="schedule-datetime">
+                  <input id="mockOpens" class="input" type="date" required>
+                  <input id="mockOpensTime" class="input schedule-time" type="text" placeholder="HH:mm" aria-label="Mock choices open time, 24-hour HKT" autocomplete="off" maxlength="5" required>
+                </div>
               </div>
               <div class="field">
                 <label class="field__label" for="portalS1DeadlineInput">Mock deadline · HKT</label>
-                <input id="portalS1DeadlineInput" class="input" type="datetime-local" required>
+                <div class="schedule-datetime">
+                  <input id="portalS1DeadlineInput" class="input" type="date" required>
+                  <input id="portalS1DeadlineInputTime" class="input schedule-time" type="text" placeholder="HH:mm" aria-label="Mock deadline time, 24-hour HKT" autocomplete="off" maxlength="5" required>
+                </div>
               </div>
             </div>
             <div class="portal-schedule__column">
               <div class="field">
                 <label class="field__label" for="officialOpens">Official choices open · HKT</label>
-                <input id="officialOpens" class="input" type="datetime-local" required>
+                <div class="schedule-datetime">
+                  <input id="officialOpens" class="input" type="date" required>
+                  <input id="officialOpensTime" class="input schedule-time" type="text" placeholder="HH:mm" aria-label="Official choices open time, 24-hour HKT" autocomplete="off" maxlength="5" required>
+                </div>
               </div>
               <div class="field">
                 <label class="field__label" for="officialDeadline">Official deadline · HKT</label>
-                <input id="officialDeadline" class="input" type="datetime-local" required>
+                <div class="schedule-datetime">
+                  <input id="officialDeadline" class="input" type="date" required>
+                  <input id="officialDeadlineTime" class="input schedule-time" type="text" placeholder="HH:mm" aria-label="Official deadline time, 24-hour HKT" autocomplete="off" maxlength="5" required>
+                </div>
               </div>
             </div>
             <div class="portal-schedule__column">
               <div class="field">
-                <label class="field__label" for="appealDeadline">Appeal deadline · HKT</label>
-                <input id="appealDeadline" class="input" type="datetime-local" required>
+                <label class="field__label" for="appealOpens">Appeals open · HKT</label>
+                <div class="schedule-datetime">
+                  <input id="appealOpens" class="input" type="date" aria-describedby="appealOpenHint">
+                  <input id="appealOpensTime" class="input schedule-time" type="text" placeholder="HH:mm" aria-label="Appeals open time, 24-hour HKT" aria-describedby="appealOpenHint" autocomplete="off" maxlength="5">
+                </div>
               </div>
+              <div class="field">
+                <label class="field__label" for="appealDeadline">Appeal deadline · HKT</label>
+                <div class="schedule-datetime">
+                  <input id="appealDeadline" class="input" type="date" required>
+                  <input id="appealDeadlineTime" class="input schedule-time" type="text" placeholder="HH:mm" aria-label="Appeal deadline time, 24-hour HKT" autocomplete="off" maxlength="5" required>
+                </div>
+              </div>
+            </div>
+            <div class="portal-schedule__actions">
+              <p class="field__helper" id="appealOpenHint">Leave the appeal opening date and time blank to open appeals when you publish the July allocation.</p>
               <div class="inline-controls">
                 <button id="btnPortalPushConfigOnly" type="button" class="btn">Save schedule</button>
                 <button id="btnPortalRefreshStatus" type="button" class="btn btn--ghost">Refresh</button>
@@ -171,7 +196,7 @@
           <div class="portal-settings-row">
             <div class="field portal-field--grow">
               <label class="field__label" for="portalAnnouncementInput">Banner notice (optional)</label>
-              <input id="portalAnnouncementInput" class="input" type="text" maxlength="600" placeholder="Submit choices before Friday 5:00 pm">
+              <input id="portalAnnouncementInput" class="input" type="text" maxlength="600" placeholder="Submit choices before Friday 17:00">
             </div>
             <label class="portal-check">
               <input id="portalAskMathCheck" type="checkbox" checked>
@@ -587,7 +612,7 @@
         <div class="run-footer">
           <span id="s1ForwardMeta" class="run-footer__meta">Load ranked choices to continue</span>
           <div class="run-footer__actions">
-            <button id="btnContinueStage2" type="button" class="btn btn--primary" disabled>Continue to Round 1</button>
+            <button id="btnContinueStage2" type="button" class="btn btn--primary" disabled>Next → Plan &amp; allocate</button>
           </div>
         </div>
       </section>
@@ -599,7 +624,7 @@
     <div id="stage2Round1Workspace" class="stage-workspace" hidden>
       <div class="stage-head">
         <div class="stage-head__title-group">
-          <h2 id="r1StageHeading" class="stage-head__title">2. Generate 1st round result</h2>
+          <h2 id="r1StageHeading" class="stage-head__title">2. Plan &amp; allocate</h2>
           <p id="r1CohortSummaryLine" class="setup-panel__sub" hidden></p>
         </div>
         <button id="btnToggleSetup" aria-controls="setupContent" type="button" class="btn btn--sm" aria-expanded="true" hidden>Collapse setup</button>
@@ -608,7 +633,7 @@
       <section class="setup-panel" aria-labelledby="r1SetupHeading">
         <div class="setup-panel__bar">
           <div class="setup-panel__heading">
-            <h2 id="r1SetupHeading">Marksheet &amp; solver</h2>
+            <h2 id="r1SetupHeading">Marks and allocation settings</h2>
           </div>
           <div id="r1CapacityMeta" class="file-meta" aria-live="polite"></div>
         </div>
@@ -617,10 +642,10 @@
           <div id="r1NoCohortBanner" class="alert alert--info">
             <div class="alert__body">
               <span class="alert__title">No ranked choices loaded</span>
-              <p>Import a preferences file or pull portal submissions in Stage 1 first.</p>
+              <p>Open Collect choices to import a file or pull submissions from the student portal.</p>
             </div>
             <div class="inline-controls">
-              <button id="btnR1BackToStage1" type="button" class="btn btn--sm">Go to Stage 1</button>
+              <button id="btnR1BackToStage1" type="button" class="btn btn--sm">Collect choices</button>
               <button id="btnR1LoadSample" type="button" class="btn btn--sm">Load sample</button>
             </div>
           </div>
@@ -791,7 +816,7 @@
                 <input id="exhaustiveProofCheck" type="checkbox">
                 <span>Exhaustive check</span>
               </label>
-              <button id="btnRunOptimize" type="button" class="btn btn--primary" disabled>Generate 1st round result</button>
+              <button id="btnRunOptimize" type="button" class="btn btn--primary" disabled>Generate allocation</button>
             </div>
           </div>
         </div>
@@ -815,8 +840,8 @@
         <div class="results-topbar">
           <div>
             <div class="results-heading-row">
-              <h2 id="resultsHeading">Round 1 results</h2>
-              <span id="resultsStaleTag" class="tag tag--backup" hidden>Inputs changed. Generate Round 1 again.</span>
+              <h2 id="resultsHeading">Initial allocation</h2>
+              <span id="resultsStaleTag" class="tag tag--backup" hidden>Inputs changed. Generate the allocation again.</span>
             </div>
             <p id="optimalityNote" class="optimality-note"></p>
           </div>
@@ -828,7 +853,7 @@
             <button id="btnDownloadStudentsCsv" type="button" class="btn btn--ghost">Students</button>
             <button id="btnDownloadRostersCsv" type="button" class="btn btn--ghost">Rosters</button>
             <button id="btnDownloadComparisonCsv" type="button" class="btn btn--ghost">Comparison</button>
-            <button id="btnProceedStage2" type="button" class="btn btn--primary">Continue to appeals</button>
+            <button id="btnProceedStage2" type="button" class="btn btn--primary">Next → Review appeals</button>
           </div>
         </div>
 
@@ -836,7 +861,7 @@
         <div id="scenarioStrip" class="scenario-strip" role="group" aria-label="Scenarios"></div>
 
         <!-- View Tabs -->
-        <div class="tab-bar" role="tablist" aria-label="Round 1 result views">
+        <div class="tab-bar" role="tablist" aria-label="Allocation views">
           <button id="tabSummary" type="button" class="tab-btn" role="tab" aria-selected="true" aria-controls="panelSummary" data-tab="summary">Timetable</button>
           <button id="tabStudents" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panelStudents" data-tab="students">Students</button>
           <button id="tabRosters" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panelRosters" data-tab="rosters">Class rosters</button>
@@ -1046,7 +1071,7 @@
     <div id="stage3Workspace" class="stage-workspace" hidden>
       <div class="stage-head">
         <div class="stage-head__title-group">
-          <h2 id="s2SetupHeading" class="stage-head__title">3. Publish 1st round &amp; accept appeals</h2>
+          <h2 id="s2SetupHeading" class="stage-head__title">3. Review appeals</h2>
           <p id="s2SetupSummaryLine" class="setup-panel__sub" hidden></p>
         </div>
         <div class="run-footer__actions">
@@ -1055,15 +1080,15 @@
       </div>
 
       <div id="s3Outdated" class="alert" role="status" hidden>
-        Round 1 inputs changed. Generate Round 1 again before publishing.
-        <button type="button" class="btn btn--sm" data-return-round1>Go to Round 1</button>
+        The inputs changed. Generate the allocation again before publishing.
+        <button type="button" class="btn btn--sm" data-return-round1>Plan &amp; allocate</button>
       </div>
 
       <!-- Baseline & Portal Release -->
       <section class="setup-panel" aria-labelledby="s3ReleaseHeading">
         <div class="setup-panel__bar">
           <div class="setup-panel__heading">
-            <h2 id="s3ReleaseHeading">Round 1 baseline &amp; student portal</h2>
+            <h2 id="s3ReleaseHeading">Initial allocation &amp; student portal</h2>
           </div>
           <div class="run-footer__actions">
             <span id="s3PortalModeTag" class="tag">Simulator</span>
@@ -1074,9 +1099,9 @@
         <div class="setup-grid">
           <!-- Left: Round 1 Baseline -->
           <div class="setup-column">
-            <h3>Round 1 baseline</h3>
+            <h3>Initial allocation</h3>
             <div id="s3ScenarioPickerWrap" class="field" hidden>
-              <label class="field__label" for="portalScenarioSelect">Round 1 source</label>
+              <label class="field__label" for="portalScenarioSelect">Allocation source</label>
               <select id="portalScenarioSelect" class="select"></select>
             </div>
             <label id="s2Round1Dropzone" class="dropzone" for="s2Round1FileInput" title="Upload a saved Round 1 workbook or students.csv">
@@ -1128,7 +1153,10 @@
             <div class="inline-controls inline-controls--wide">
               <div class="field field--flex">
                 <label class="field__label" for="portalS2DeadlineInput">Appeal deadline (HKT)</label>
-                <input id="portalS2DeadlineInput" class="input" type="datetime-local">
+                <div class="schedule-datetime">
+                  <input id="portalS2DeadlineInput" class="input" type="date">
+                  <input id="portalS2DeadlineInputTime" class="input schedule-time" type="text" placeholder="HH:mm" aria-label="Appeal deadline time, 24-hour HKT" autocomplete="off" maxlength="5">
+                </div>
               </div>
             </div>
             <div class="field">
@@ -1157,9 +1185,9 @@
       <!-- Stage 3 Empty State -->
       <section id="s2EmptyState" class="empty-state" aria-labelledby="s2EmptyHeading">
         <h2 id="s2EmptyHeading">No Round 1 baseline</h2>
-        <p class="empty-state__desc">Carry forward a scenario from Stage 2, upload a saved Round 1 workbook above, or load sample appeals.</p>
+        <p class="empty-state__desc">Select a timetable in Plan &amp; allocate, upload a Round 1 workbook above or load sample appeals.</p>
         <div class="empty-state__actions">
-          <button id="btnS2BackToStage1" type="button" class="btn">Go to Stage 2</button>
+          <button id="btnS2BackToStage1" type="button" class="btn">Plan &amp; allocate</button>
           <button id="btnS2LoadSampleEmpty" type="button" class="btn">Sample appeals</button>
         </div>
       </section>
@@ -1296,7 +1324,7 @@
           <div class="run-footer__actions">
             <button id="btnS2UndoImport" type="button" class="btn" hidden>Undo import</button>
             <button id="btnS2ClearQueue" type="button" class="btn" disabled>Clear</button>
-            <button id="btnProceedStage4" type="button" class="btn btn--primary">Continue to final allocation</button>
+            <button id="btnProceedStage4" type="button" class="btn btn--primary">Next → Finalise results</button>
           </div>
         </div>
       </section>
@@ -1308,26 +1336,26 @@
     <div id="stage4Workspace" class="stage-workspace" hidden>
       <div class="stage-head">
         <div class="stage-head__title-group">
-          <h2 id="s4StageHeading" class="stage-head__title">4. Generate final result</h2>
+          <h2 id="s4StageHeading" class="stage-head__title">4. Finalise results</h2>
           <p id="s4SummaryLine" class="setup-panel__sub" hidden></p>
         </div>
         <div class="run-footer__actions">
-          <button id="btnS4BackToStage3" type="button" class="btn btn--sm">Edit appeals in Stage 3</button>
+          <button id="btnS4BackToStage3" type="button" class="btn btn--sm">Edit appeals</button>
           <button id="btnS2ToggleSetup" aria-controls="s2SetupContent" type="button" class="btn btn--sm" aria-expanded="true" hidden>Collapse setup</button>
         </div>
       </div>
 
       <div id="s4Outdated" class="alert" role="status" hidden>
         <span id="s4OutdatedText"></span>
-        <button type="button" class="btn btn--sm" data-return-round1>Go to Round 1</button>
+        <button type="button" class="btn btn--sm" data-return-round1>Plan &amp; allocate</button>
       </div>
 
       <!-- Stage 4 Empty State -->
       <section id="s4EmptyState" class="empty-state" aria-labelledby="s4EmptyHeading">
         <h2 id="s4EmptyHeading">No Round 1 baseline</h2>
-        <p class="empty-state__desc">Complete Stage 2 or upload a saved Round 1 workbook in Stage 3 before generating final results.</p>
+        <p class="empty-state__desc">Choose a timetable in Plan &amp; allocate or load a Round 1 workbook in Review appeals.</p>
         <div class="empty-state__actions">
-          <button id="btnS4GoStage3" type="button" class="btn">Go to Stage 3</button>
+          <button id="btnS4GoStage3" type="button" class="btn">Review appeals</button>
           <button id="btnS4LoadSample" type="button" class="btn">Sample appeals</button>
         </div>
       </section>
@@ -1470,7 +1498,7 @@
             <div class="run-footer">
               <span id="s4OverrideMeta" class="run-footer__meta" aria-live="polite">0 appeals queued</span>
               <div class="run-footer__actions">
-                <button id="btnS4SkipToRosters" type="button" class="btn btn--ghost" hidden>Skip to Stage 5 (0 appeals)</button>
+                <button id="btnS4SkipToRosters" type="button" class="btn btn--ghost" hidden>Skip to rosters</button>
                 <button id="btnS2RunOptimize" type="button" class="btn btn--primary">Generate final result</button>
               </div>
             </div>
@@ -1504,7 +1532,7 @@
             <button id="btnS2DownloadAuditCsv" type="button" class="btn btn--ghost">Audit</button>
             <button id="btnS2DownloadChangesCsv" type="button" class="btn btn--ghost">Changes</button>
             <button id="btnS2DownloadStudentsCsv" type="button" class="btn btn--ghost">Final students</button>
-            <button id="btnProceedStage5" type="button" class="btn btn--primary">Continue to rosters</button>
+            <button id="btnProceedStage5" type="button" class="btn btn--primary">Next → Publish &amp; export</button>
           </div>
         </div>
 
@@ -1682,7 +1710,7 @@
     <div id="stage5Workspace" class="stage-workspace" hidden>
       <div class="stage-head">
         <div class="stage-head__title-group">
-          <h2 id="s5StageHeading" class="stage-head__title">5. Publish &amp; next-year rosters</h2>
+          <h2 id="s5StageHeading" class="stage-head__title">5. Publish &amp; export</h2>
           <span id="s5SourcePill" class="tag">No result loaded</span>
         </div>
         <div class="run-footer__actions">
@@ -1693,14 +1721,14 @@
 
       <div id="s5Outdated" class="alert" role="status" hidden>
         The allocation is out of date. Generate a new result before publishing or downloading rosters.
-        <button type="button" class="btn btn--sm" id="btnRegenerate">Go to Final</button>
+        <button type="button" class="btn btn--sm" id="btnRegenerate">Finalise results</button>
       </div>
 
       <!-- Result Source & Publish Panel -->
       <section class="setup-panel" aria-labelledby="s5PublishHeading">
         <div class="setup-panel__bar">
           <div class="setup-panel__heading">
-            <h2 id="s5PublishHeading">Source &amp; student publish</h2>
+            <h2 id="s5PublishHeading">Results to publish</h2>
           </div>
           <span id="s5PublishStatusTag" class="tag" role="status">Status unknown</span>
         </div>
@@ -1752,9 +1780,9 @@
       <!-- Empty State -->
       <section id="s5EmptyState" class="empty-state" aria-labelledby="s5EmptyHeading">
         <h2 id="s5EmptyHeading">No allocation ready</h2>
-        <p class="empty-state__desc">Generate a Round 1 result in Stage 2, solve appeals in Stage 4, or upload a saved workbook above.</p>
+        <p class="empty-state__desc">Generate an allocation in Plan &amp; allocate, review it in Finalise results or upload a saved workbook above.</p>
         <div class="empty-state__actions">
-          <button id="btnS5GoStage2" type="button" class="btn">Go to Stage 2</button>
+          <button id="btnS5GoStage2" type="button" class="btn">Plan &amp; allocate</button>
           <button id="btnS5LoadSample" type="button" class="btn">Load sample</button>
         </div>
       </section>
@@ -1930,7 +1958,7 @@
 
           <div class="portal-settings-row">
             <div class="field portal-field--grow">
-              <label class="field__label" for="portalSubjectsInput">Offered subjects (synced from Stage 1)</label>
+              <label class="field__label" for="portalSubjectsInput">Offered subjects (from Collect choices)</label>
               <input id="portalSubjectsInput" class="input" type="text" value="Phy, Chem, Bio, Econ, BAFS, Geog, Hist, C.Hist, ICT" placeholder="Phy, Chem, Bio, Econ, BAFS, Geog, Hist, C.Hist, ICT">
             </div>
             <div class="field">
@@ -1951,9 +1979,9 @@
             <div class="portal-toolbar-strip__group">
               <label class="sr-label" for="portalPreviewStageSelect">Preview</label>
               <select id="portalPreviewStageSelect" class="select select--sm" aria-label="Preview stage">
-                <option value="stage1_open">Stage 1 open</option>
+                <option value="stage1_open">Choices open</option>
                 <option value="round1_published">Round 1 published</option>
-                <option value="stage2_open">Stage 2 appeals</option>
+                <option value="stage2_open">Appeals open</option>
                 <option value="final_published">Final published</option>
                 <option value="closed">Closed</option>
               </select>

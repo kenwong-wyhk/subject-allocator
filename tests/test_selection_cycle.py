@@ -132,6 +132,24 @@ class TestSelectionCycle(unittest.TestCase):
                 publish_round1_results(self.store, mock)
             publish_round1_results(self.store, july)
             self.assertEqual(fetch_submission_status(self.store)["stage"], "form_c")
+            # Existing schedules open on publication. An explicit date delays only appeals.
+            for invalid in (schedule["officialDeadline"], schedule["stage2Deadline"]):
+                with self.assertRaisesRegex(ValueError, "Appeals must open"):
+                    push_portal_config(self.store, {**schedule, "appealOpens": invalid})
+            push_portal_config(self.store, {**schedule, "appealOpens": "2027-07-15T14:30+08:00"})
+            push_portal_config(self.store, schedule)
+            clock.return_value = cycle.instant("2027-07-15T06:29:59Z")
+            self.assertEqual(fetch_submission_status(self.store)["stage"], "allocated")
+            request = {"phase": "form_c", "schoolYear": self.year, "parentDiscussed": True,
+                       "dropSubject": "ICT", "addSubject": "Phy", "note": "I would like to study Physics at university."}
+            with self.assertRaises(PermissionError):
+                self.store.student_submit_appeal("260001", request)
+            with self.assertRaises(PermissionError):
+                self.store.student_withdraw_appeal("260001")
+            clock.return_value = cycle.instant("2027-07-15T06:30Z")
+            self.assertEqual(fetch_submission_status(self.store)["stage"], "form_c")
+            self.store.student_submit_appeal("260001", request)
+            self.store.student_withdraw_appeal("260001")
             baseline = baseline_from_stage1_scenario(july, order)
             result = solve_appeals(baseline, [], appeal_priority_mode="merit_priority")
             with self.assertRaisesRegex(ValueError, "deadline"):

@@ -236,7 +236,7 @@ FORBIDDEN_SENSITIVE_KEYS = frozenset(
     }
 )
 
-SCHEDULE_KEYS = frozenset({"mockOpens", "officialOpens", "officialDeadline"})
+SCHEDULE_KEYS = frozenset({"mockOpens", "officialOpens", "officialDeadline", "appealOpens"})
 TIMESTAMP_FIELD_NAMES = SCHEDULE_KEYS | frozenset(
     {
         "stage1Deadline",
@@ -1863,7 +1863,8 @@ def push_portal_config(
                 stage = "mock_results" if client.list_doc_ids(cycle.collection(previous, "mockResults")) else "form_a"
         # Older workbenches only send deadlines. Keep any custom opening times.
         if same_year and previous.get("mockOpens"):
-            config = {key: previous[key] for key in ("mockOpens", "officialOpens")} | config
+            opening_keys = ("mockOpens", "officialOpens", "appealOpens")
+            config = {key: previous[key] for key in opening_keys if key in previous} | config
         config = {**config, "stage": stage}
     clean_pub = sanitize_public_config_doc(config)
     old_offered = (

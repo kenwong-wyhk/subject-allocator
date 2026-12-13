@@ -207,8 +207,9 @@ module.exports = async function firestoreWorkflow(page, host) {
   const schedule = (stage, may = false, expired = false, upcoming = false) => {
     const at = minutes => new Date(Date.now() + minutes * 60000);
     return write("config/public", {
-      ...seed.config, stage, mockOpens: at(upcoming ? 5 : -60), stage1Deadline: at(may ? -35 : 10),
+      ...seed.config, stage, mockOpens: at(upcoming && stage === "form_a" ? 5 : -60), stage1Deadline: at(may ? -35 : 10),
       officialOpens: at(may ? -15 : 20), officialDeadline: at(expired ? -5 : 30), stage2Deadline: at(60),
+      ...(stage === "allocated" ? { appealOpens: at(upcoming ? 10 : -2) } : {}),
     });
   };
   await schedule("form_a");
@@ -304,6 +305,10 @@ module.exports = async function firestoreWorkflow(page, host) {
   await configure("allocated");
   await open("#resultsPanel");
   assert.ok(await page.isHidden("#appealPanel"));
+  await schedule("allocated", true, true, true);
+  await open("#resultsPanel");
+  assert.ok(await page.isHidden("#appealPanel"));
+  assert.match(await page.innerText("#phaseGuidance"), /Appeals open on .*HKT/);
   await schedule("allocated", true, true);
   await open("#appealPanel");
   assert.match(await page.innerText("#stageBannerTitle"), /appeals/);
@@ -313,6 +318,21 @@ module.exports = async function firestoreWorkflow(page, host) {
   await page.check("#s2ParentDiscussedCheck");
   await save("#btnSubmitAppeal", "#appealPanel");
   assert.equal((await readForm("appeals")).fields.note.stringValue, note);
+  // Moving the opening later must also protect existing submissions and withdrawals.
+  await schedule("allocated", true, true, true);
+  const premature = await page.evaluate(async ({ prefix, id }) => {
+    const { sdk, db } = window.emulatorTest;
+    const ref = sdk.doc(db, prefix + "appeals", id);
+    const prior = (await sdk.getDoc(ref)).data();
+    const status = async task => {
+      try { await task(); return "allowed"; } catch (err) { return err.code; }
+    };
+    return [
+      await status(() => sdk.setDoc(ref, { ...prior, updatedAt: sdk.serverTimestamp() })),
+      await status(() => sdk.deleteDoc(ref)),
+    ];
+  }, { prefix, id });
+  assert.deepEqual(premature, ["permission-denied", "permission-denied"]);
   await write(prefix + "finalResults/" + id, { ...seed.result, studentId: id });
   await configure("completed");
   await open("#resultsPanel");

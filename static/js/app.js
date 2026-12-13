@@ -2693,7 +2693,6 @@ function renderS1DemandSummary() {
   if (contentEl) contentEl.hidden = !hasRanked;
   if (btnCont) {
     btnCont.disabled = !hasRanked;
-    btnCont.textContent = state.cohort?.scheduled ? "Continue to allocation" : "Continue to Round 1";
   }
   $("btnReviewDemand").hidden = !hasRanked;
 
@@ -2836,7 +2835,7 @@ function updateR1CohortBanner() {
   const hint = $("r1RunHint");
   if (hint) {
     if (!hasRanked) {
-      hint.textContent = "Load ranked choices in Stage 1 first";
+      hint.textContent = "Load rankings in Collect choices first";
     } else {
       const ordTxt = state.order && state.order.active ? "Marksheet active" : "Preferences only";
       const part = getActiveParticipants();
@@ -3446,13 +3445,12 @@ function planningTrial() {
 }
 
 function solveLabel() {
-  if (!state.cohort?.scheduled) return "Generate 1st round result";
+  if (!state.cohort?.scheduled) return "Generate allocation";
   return planningTrial() ? "Estimate staffing" : officialCohort() ? "Generate July result" : "Generate mock result";
 }
 
 function updateModeDescription() {
   $("btnModeMerit").closest(".field").hidden = Boolean(state.cohort?.scheduled);
-  $("r1StageHeading").textContent = "2. " + solveLabel();
   if (!state.solving) $("btnRunOptimize").textContent = solveLabel();
   if (state.cohort?.scheduled) {
     $("modeDescription").textContent = planningTrial()
@@ -3605,7 +3603,7 @@ async function handleRunOptimize() {
 
     if (cohort !== state.cohort) return;
     if (!matchesRound1Inputs(submittedInputs)) {
-      throw new Error("Inputs changed while solving. Generate Round 1 again to use the new settings.");
+      throw new Error("Inputs changed while solving. Generate the allocation again to use the new settings.");
     }
     for (const scenario of result.scenarios) {
       const allocated = scenario.students.map(st => st.id_str);
@@ -3788,8 +3786,8 @@ function renderScenarioStrip() {
           </button>
           <div class="scenario-card__footer">
             ${active
-              ? `<span class="tag tag--accent">${state.cohort?.scheduled ? "Selected" : "Selected for Stage 3"}</span>`
-              : `<button type="button" class="btn btn--sm" data-select-stage3-slug="${escapeHtml(sc.slug)}">${state.cohort?.scheduled ? "Select timetable" : "Use for Stage 3"}</button>`}
+              ? `<span class="tag tag--accent">Selected</span>`
+              : `<button type="button" class="btn btn--sm" data-select-stage3-slug="${escapeHtml(sc.slug)}">Select timetable</button>`}
           </div>
         </div>
       `;
@@ -3856,7 +3854,7 @@ function renderActiveScenarioViews(sc) {
   const ms = getScenarioMissStats(sc);
   $("optimalityNote").textContent = formatOptimalityNote(sc);
   const scheduled = Boolean(state.cohort?.scheduled);
-  $("resultsHeading").textContent = !scheduled ? "Round 1 results" : sc.planning_only ? "Staffing estimate" :
+  $("resultsHeading").textContent = !scheduled ? "Initial allocation" : sc.planning_only ? "Staffing estimate" :
     officialCohort() ? "July allocation" : "Mock allocation";
   $("schoolReport").hidden = !scheduled;
   $("schoolReport").textContent = sc.planning_only ? "Staffing report (.xlsx)" : "Class reports (.zip)";
@@ -4625,7 +4623,7 @@ function applyStage2Baseline(baseline, initialAppeals = null, { preserveFormulaO
   }
 
   const srcLabels = {
-    stage1_live: "From Stage 2",
+    stage1_live: "From Plan & allocate",
     file_upload: "Uploaded file",
     sample: "Sample cohort",
   };
@@ -5358,7 +5356,7 @@ function renderS4OverridesTable() {
   if (!appeals.length) {
     tbody.innerHTML = `
       <tr>
-        <td colspan="7" class="muted-cell">No appeals collected. Generate final result to finalize Round 1 unchanged, or skip to Stage 5: Rosters.</td>
+        <td colspan="7" class="muted-cell">No appeals collected. Generate final results to keep the initial allocation, or go straight to rosters.</td>
       </tr>
     `;
     if (metaEl) metaEl.textContent = "0 appeals queued";
@@ -5440,7 +5438,7 @@ async function handleS2Round1Upload(file) {
 
 async function handleS2ChoicesUpload(file) {
   if (!state.stage2.baseline) {
-    showAlert("Load Round 1 baseline first", "Upload a Round 1 result file or proceed from Stage 1 before attaching choices.");
+    showAlert("Load Round 1 baseline first", "Select a timetable in Plan & allocate or upload a Round 1 workbook before attaching choices.");
     return;
   }
   clearAlert();
@@ -5458,7 +5456,7 @@ async function handleS2ChoicesUpload(file) {
 
 async function parseS2OrderFromSource(source, { resetFormulas = true } = {}) {
   if (!state.stage2.baseline) {
-    showAlert("Load Round 1 baseline first", "Upload a Round 1 result file or proceed from Stage 1 before attaching allocation order.");
+    showAlert("Load Round 1 baseline first", "Select a timetable in Plan & allocate or upload a Round 1 workbook before attaching allocation order.");
     return;
   }
   clearAlert();
@@ -5658,7 +5656,7 @@ function refreshResultValidity() {
   $("s4Outdated").hidden = !(staleRound1 || staleFinal);
   $("s4Outdated").querySelector("button").hidden = !staleRound1;
   $("s4OutdatedText").textContent = staleRound1
-    ? "Round 1 inputs changed. Generate Round 1 again before solving appeals."
+    ? "The inputs changed. Generate the allocation again before processing appeals."
     : "Appeals or rules changed. Generate the final result again to update the rosters.";
   $("btnS2RunOptimize").disabled = state.stage2.solving || Boolean(state.stage2.queueTask) || staleRound1;
   if (staleFinal) setS2SetupCollapsed(false);
@@ -6288,7 +6286,7 @@ function syncPortalSubjectsField() {
   if (stage1Offered !== null) {
     input.value = stage1Offered.join(", ");
     input.readOnly = true;
-    input.title = "Synced from Stage 1 subjects with max classes > 0";
+    input.title = "Includes subjects with at least one possible class in Collect choices";
   } else {
     input.readOnly = false;
     input.title = "";
@@ -6395,8 +6393,46 @@ function isoToDatetimeLocal(iso) {
   return new Date(d.getTime() + 8 * 60 * 60 * 1000).toISOString().slice(0, 16);
 }
 
-function datetimeLocalToIso(val) {
-  const txt = String(val || "").trim();
+// Native datetime-local controls choose a 12/24-hour clock from the OS locale.
+// Keep the calendar picker, and accept either 17:30 or 1730 in the time field.
+function normaliseClock(value) {
+  const parts = value.trim().match(/^(\d{1,2}):?([0-5]\d)$/);
+  if (!parts || Number(parts[1]) > 23) return "";
+  return parts[1].padStart(2, "0") + ":" + parts[2];
+}
+
+function setScheduleDate(id, local) {
+  const [date, time = ""] = local.split("T");
+  $(id).value = date;
+  $(id + "Time").value = time;
+  $(id + "Time").setCustomValidity("");
+}
+
+function scheduleDate(id) {
+  const date = $(id).value;
+  const time = normaliseClock($(id + "Time").value);
+  return date && time ? date + "T" + time : "";
+}
+
+function validScheduleDate(id) {
+  const date = $(id);
+  const time = $(id + "Time");
+  const clock = normaliseClock(time.value);
+  const empty = !date.value && !time.value && !date.required;
+  if (!date.reportValidity()) return false;
+  if (!date.value && !empty) {
+    showAlert("Missing date", "Choose a date for this time.");
+    date.focus();
+    return false;
+  }
+  time.setCustomValidity(clock || empty ? "" : "Enter a 24-hour time from 00:00 to 23:59.");
+  if (!time.reportValidity()) return false;
+  time.value = clock;
+  return true;
+}
+
+function scheduleIso(id) {
+  const txt = scheduleDate(id);
   if (!txt) return null;
   const d = new Date(`${txt}+08:00`);
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
@@ -6422,7 +6458,7 @@ function openingDefaults() {
 
 function scheduleTime(iso) {
   return new Date(iso).toLocaleString("en-GB", {
-    timeZone: "Asia/Hong_Kong", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+    timeZone: "Asia/Hong_Kong", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
   }) + " HKT";
 }
 
@@ -6431,13 +6467,14 @@ function loadDeadlines(config) {
   if (config.schoolYear) $("portalYearInput").value = config.schoolYear;
   const scheduled = config.mockOpens || config.annualSchedule;
   for (const [id, fallback] of Object.entries(openingDefaults())) {
-    $(id).value = isoToDatetimeLocal(config[id]) || fallback;
-    $(id).defaultValue = fallback;
+    setScheduleDate(id, isoToDatetimeLocal(config[id]) || fallback);
+    $(id).defaultValue = fallback.slice(0, 10);
   }
-  $("portalS1DeadlineInput").value = scheduled ? isoToDatetimeLocal(config.stage1Deadline) : "";
-  $("officialDeadline").value = scheduled ? isoToDatetimeLocal(config.officialDeadline) : "";
-  $("appealDeadline").value = scheduled ? isoToDatetimeLocal(config.stage2Deadline) : "";
-  $("portalS2DeadlineInput").value = isoToDatetimeLocal(config.stage2Deadline);
+  setScheduleDate("portalS1DeadlineInput", scheduled ? isoToDatetimeLocal(config.stage1Deadline) : "");
+  setScheduleDate("officialDeadline", scheduled ? isoToDatetimeLocal(config.officialDeadline) : "");
+  setScheduleDate("appealOpens", scheduled ? isoToDatetimeLocal(config.appealOpens) : "");
+  setScheduleDate("appealDeadline", scheduled ? isoToDatetimeLocal(config.stage2Deadline) : "");
+  setScheduleDate("portalS2DeadlineInput", isoToDatetimeLocal(config.stage2Deadline));
 }
 
 function renderSchoolRelease() {
@@ -6446,7 +6483,7 @@ function renderSchoolRelease() {
   const annual = Boolean(PHASE_HELP[phase]);
   const scheduled = Boolean(config.mockOpens);
   const mock = ["form_a", "mock_results"].includes(phase);
-  let hint = "Students can submit between each opening time and deadline. Publishing the July allocation opens appeals.";
+  let hint = "Appeals require a published July allocation and cannot start before the scheduled opening time.";
   if (scheduled) {
     const t = Date.now();
     if (phase === "form_a" && t < Date.parse(config.mockOpens)) {
@@ -6462,7 +6499,9 @@ function renderSchoolRelease() {
     } else if (phase === "form_c") {
       hint = "Students can appeal their July allocation until the appeal deadline.";
     } else if (phase === "allocated") {
-      hint = "Appeals closed. Pull the requests and review decisions before confirming results.";
+      hint = config.appealOpens && t < Date.parse(config.appealOpens)
+        ? `July results are visible. Appeals open on ${scheduleTime(config.appealOpens)}.`
+        : "Appeals closed. Pull the requests and review decisions before confirming results.";
     } else if (phase === "completed") {
       hint = "Students can view their confirmed allocation.";
     }
@@ -6470,7 +6509,6 @@ function renderSchoolRelease() {
   }
   $("phaseHelp").textContent = hint;
   $("btnPortalPullStage1").textContent = !scheduled ? "Pull choices" : mock ? "Pull mock choices" : "Pull official choices";
-  $("s2SetupHeading").textContent = scheduled ? "3. Review appeals" : "3. Publish 1st round & accept appeals";
   $("portalFlipRound1Check").closest("label").hidden = annual;
   $("portalFlipFinalCheck").closest("label").hidden = annual;
   $("releaseHeading").textContent = scheduled ? "Appeals" : !annual ? "Release Round 1 & accept appeals" :
@@ -6485,13 +6523,20 @@ function renderSchoolRelease() {
 }
 
 function initDeadlines() {
+  for (const time of document.querySelectorAll(".schedule-time")) {
+    time.addEventListener("input", () => time.setCustomValidity(""));
+    time.addEventListener("blur", () => {
+      const clock = normaliseClock(time.value);
+      if (clock) time.value = clock;
+    });
+  }
   loadDeadlines({});
   $("portalYearInput").addEventListener("input", () => {
     datesEdited = true;
     if (!/^\d{4}-\d{4}$/.test($("portalYearInput").value.trim())) return;
     for (const [id, fallback] of Object.entries(openingDefaults())) {
-      if ($(id).value === $(id).defaultValue) $(id).value = fallback;
-      $(id).defaultValue = fallback;
+      if ($(id).value === $(id).defaultValue) $(id).value = fallback.slice(0, 10);
+      $(id).defaultValue = fallback.slice(0, 10);
     }
   });
   for (const input of document.querySelectorAll(".portal-schedule input")) {
@@ -6523,11 +6568,12 @@ function collectPortalSettingsFromForm() {
     m1Cap: parseMathCapInput($("portalM1CapInput") ? $("portalM1CapInput").value : state.m1Cap, DEFAULT_MATH_CAP),
     m2Cap: parseMathCapInput($("portalM2CapInput") ? $("portalM2CapInput").value : state.m2Cap, DEFAULT_MATH_CAP),
     annualSchedule: true,
-    mockOpens: datetimeLocalToIso($("mockOpens").value),
-    officialOpens: datetimeLocalToIso($("officialOpens").value),
-    officialDeadline: datetimeLocalToIso($("officialDeadline").value),
-    stage1Deadline: datetimeLocalToIso($("portalS1DeadlineInput").value),
-    stage2Deadline: datetimeLocalToIso($("appealDeadline").value),
+    mockOpens: scheduleIso("mockOpens"),
+    officialOpens: scheduleIso("officialOpens"),
+    officialDeadline: scheduleIso("officialDeadline"),
+    stage1Deadline: scheduleIso("portalS1DeadlineInput"),
+    appealOpens: scheduleIso("appealOpens"),
+    stage2Deadline: scheduleIso("appealDeadline"),
     announcement: $("portalAnnouncementInput").value.trim(),
   };
 }
@@ -6766,9 +6812,9 @@ function renderPortalStatus(data, statusTarget = state.portal.target) {
   const stageNames = {
     ...PHASE_HELP,
     closed: "Closed",
-    stage1_open: "Stage 1 Open",
+    stage1_open: "Choices open",
     round1_published: "Round 1 Published",
-    stage2_open: "Stage 2 Open",
+    stage2_open: "Appeals open",
     final_published: "Final Published",
   };
 
@@ -7055,7 +7101,7 @@ function refreshPortalBridgeUI() {
   const hasBaseline = Boolean(state.stage2.baseline);
   if (sel) {
     if (scenarios.length === 0) {
-      sel.innerHTML = `<option value="">Solve Stage 2 first</option>`;
+      sel.innerHTML = `<option value="">Generate an allocation first</option>`;
       sel.disabled = true;
       if (wrap) wrap.hidden = true;
     } else {
@@ -7123,17 +7169,23 @@ async function handlePortalRefreshStatus(silent = false) {
 }
 
 function validSchedule() {
-  const fields = ["mockOpens", "portalS1DeadlineInput", "officialOpens", "officialDeadline", "appealDeadline"];
+  const fields = ["mockOpens", "portalS1DeadlineInput", "officialOpens", "officialDeadline"];
   const messages = [
     "Mock choices must open before the mock deadline.",
     "Official choices must open after the mock deadline.",
     "Official choices must open before the official deadline.",
-    "The appeal deadline must follow the official deadline.",
   ];
+  if ($("appealOpens").value || $("appealOpensTime").value || $("appealOpens").validity.badInput) {
+    fields.push("appealOpens");
+    messages.push("Appeals must open after the official deadline.", "Appeals must open before the appeal deadline.");
+  } else {
+    messages.push("The appeal deadline must follow the official deadline.");
+  }
+  fields.push("appealDeadline");
   for (const [index, id] of fields.entries()) {
     const input = $(id);
-    if (!input.reportValidity()) return false;
-    if (index && input.value <= $(fields[index - 1]).value) {
+    if (!validScheduleDate(id)) return false;
+    if (index && scheduleDate(id) <= scheduleDate(fields[index - 1])) {
       showAlert("Check the schedule", messages[index - 1]);
       input.focus();
       return false;
@@ -7280,18 +7332,18 @@ async function handlePortalPullStage1() {
     const invNote = res.invalid_submissions.length
       ? ` Skipped ${res.invalid_submissions.length} invalid submission(s).`
       : "";
-    const ordNote = hadOrder ? " Re-attach your local Master Marksheet in Stage 2 if needed." : "";
+    const ordNote = hadOrder ? " Reattach your marksheet in Plan & allocate if needed." : "";
     showPortalFeedback(
       "Choices loaded",
       `Pulled ${res.submitted_count}/${res.total_roster} submissions (${res.missing_count} pending).${invNote}${ordNote}`,
-      `${dlLink} <button id="btnJumpToStage2AfterPull" type="button" class="btn btn--sm">Go to Stage 2</button>`
+      `${dlLink} <button id="btnJumpToStage2AfterPull" type="button" class="btn btn--sm">Plan &amp; allocate</button>`
     );
     const jumpBtn = $("btnJumpToStage2AfterPull");
     if (jumpBtn) {
       jumpBtn.addEventListener("click", () => setActiveStage("stage-2", true));
     }
   } catch (err) {
-    showAlert("Could not pull Stage 1 submissions", err.message);
+    showAlert("Could not pull student choices", err.message);
   }
 }
 
@@ -7303,14 +7355,15 @@ async function handlePortalPublishRound1(event) {
   const bl = direct ? null : state.stage2.baseline;
   const sc = bl ? state.stage2.baselineScenario : getActiveScenario();
   if (isRound1Outdated() || (!sc && !bl)) {
-    showAlert("No Round 1 result", "Solve Stage 2 or upload a Round 1 workbook before publishing.");
+    showAlert("No Round 1 result", "Generate an allocation or upload a Round 1 workbook before publishing.");
     return;
   }
   const reqTarget = state.portal.target;
   const targetLabel = reqTarget === "firebase" ? "Live Firebase" : "local Simulator";
   const openAppeals = $("portalFlipRound1Check") ? $("portalFlipRound1Check").checked : true;
   const flip = openAppeals ? "stage2_open" : "round1_published";
-  const deadlineIso = datetimeLocalToIso($("portalS2DeadlineInput") ? $("portalS2DeadlineInput").value : "");
+  if (!direct && !$("portalS2DeadlineInput").closest(".field").hidden && !validScheduleDate("portalS2DeadlineInput")) return;
+  const deadlineIso = scheduleIso("portalS2DeadlineInput");
   const announce = ($("s3AnnouncementInput") ? $("s3AnnouncementInput").value : $("portalAnnouncementInput").value).trim();
   syncAnnouncementInputs(announce);
   const btn = $(direct ? "publishTimetables" : "btnPortalPublishRound1");
@@ -7348,7 +7401,12 @@ async function handlePortalPublishRound1(event) {
     }
     const syncedN = Number(res.roster_synced_count || 0);
     const rosterNote = syncedN > 0 ? ` (synced ${syncedN} student${syncedN === 1 ? "" : "s"} to roster)` : "";
-    const stgMsg = direct && res.stage === "allocated" ? "Appeals are open until the saved deadline." : PHASE_HELP[res.stage] || (flip === "stage2_open" ? "Portal is now open for Stage 2 appeals." : "Portal set to Round 1 published.");
+    const opens = state.portal.status?.config?.appealOpens;
+    const appealMessage = opens && Date.now() < Date.parse(opens)
+      ? "Appeals open on " + scheduleTime(opens) + "."
+      : "Appeals are open until the saved deadline.";
+    const stgMsg = direct && res.stage === "allocated" ? appealMessage :
+      PHASE_HELP[res.stage] || (flip === "stage2_open" ? "Students can now submit appeals." : "Portal set to Round 1 published.");
     const simHint = reqTarget === "simulator" ? " Switch to Live Firebase in Portal settings to publish online." : "";
     showPortalFeedback(
       res.stage === "mock_results" ? "Mock results published" : res.stage === "allocated" ? "July allocation published" : "Round 1 published",
@@ -7370,7 +7428,7 @@ async function handlePortalPullStage2() {
   clearAlert();
   clearPortalFeedback();
   if (!state.stage2.baseline) {
-    showAlert("No Round 1 baseline", "Carry a solved Stage 2 scenario or upload a Round 1 workbook first.");
+    showAlert("No Round 1 baseline", "Select a timetable in Plan & allocate or upload a Round 1 workbook first.");
     return;
   }
   const task = startQueueTask("Checking portal appeals…");
@@ -7430,7 +7488,7 @@ function finalPublishBlocker(src) {
   if (PHASE_HELP[phase]) {
     if (!["allocated", "form_c", "completed"].includes(phase)) return "Publish the July allocation first.";
     if (src.kind !== "final" || !src.payload.merit_active || src.payload.appeal_priority_mode !== "merit_priority") {
-      return "Generate Final with academic merit priority in Stage 4 to confirm appeals.";
+      return "Open Finalise results and generate the allocation with academic merit priority to confirm appeals.";
     }
   }
   const pending = state.stage2.appeals.length;
@@ -7858,7 +7916,7 @@ function renderStage5() {
 
   const outdated = !src && (isRound1Outdated() || isFinalOutdated());
   $("s5Outdated").hidden = !outdated;
-  $("btnRegenerate").textContent = isRound1Outdated() ? "Go to Round 1" : "Go to Final";
+  $("btnRegenerate").textContent = isRound1Outdated() ? "Plan & allocate" : "Finalise results";
   if (!src) {
     state.stage5._lastData = null;
     if (pill) {
@@ -7904,7 +7962,7 @@ function renderStage5() {
       (canAudit ? "" : " s5AuditUnavailable"));
     auditBtn.title = canAudit
       ? "Download full allocation committee audit workbook (includes preference ranks and marks)"
-      : "Full audit requires an in-session Stage 2 or Stage 4 solve";
+      : "Generate an initial or final allocation here to download the full audit";
   }
 
   if (emptyEl) emptyEl.hidden = true;

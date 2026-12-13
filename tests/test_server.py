@@ -954,11 +954,11 @@ class TestHttpServer(unittest.TestCase):
         status, html, _ = self._get("/")
         self.assertEqual(status, 200)
         for token in (
-            b"1. Choices",
-            b"2. Round 1",
-            b"3. Appeals",
-            b"4. Final",
-            b"5. Rosters",
+            b"1. Collect choices",
+            b"2. Plan &amp; allocate",
+            b"3. Review appeals",
+            b"4. Finalise results",
+            b"5. Publish &amp; export",
             b"btnStage3",
             b"btnStage4",
             b"btnStage5",
