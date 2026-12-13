@@ -1371,7 +1371,6 @@ export function describePrimaryHighlight(external3rd, config = null, offeredCoun
     ? `Top ${primaryCount} choices (External 3rd)`
     : `Top ${primaryCount} choices`;
 
-  const tierLabel = `Top ${primaryCount}`;
   const ext4Suffix = ext4 ? `, External 4th: ${ext4}` : "";
 
   const dividerLabel = `Backup choices (${reserveRange})`;
@@ -1394,7 +1393,6 @@ export function describePrimaryHighlight(external3rd, config = null, offeredCoun
     hasExternal3rd,
     hasReserve,
     pillLabel,
-    tierLabel,
     dividerLabel,
     dividerExtLabel,
     receiptLoadLabel,
@@ -1804,10 +1802,6 @@ function renderRankRows() {
   state.orderedSubjects.forEach((subj, idx) => {
     const rankNum = idx + 1;
     const rowState = classifyRankRow(rankNum, info.primaryCount);
-    const tierText = rankNum === 1 ? "1st choice" : info.tierLabel;
-    const tierBadge = rowState.isPrimary
-      ? `<span class="rank-row__tier">${escapeHtml(tierText)}</span>`
-      : "";
     const startsBackups = info.hasReserve && rankNum === info.primaryCount + 1;
     const divider = startsBackups ? `
       <div id="backupSubjectsLabel" class="rank-divider" data-primary-count="${info.primaryCount}">
@@ -1823,7 +1817,6 @@ function renderRankRows() {
         </div>
         <div class="rank-row__subject">
           <span>${escapeHtml(subj)}</span>
-          ${tierBadge}
         </div>
       </li>
     `);

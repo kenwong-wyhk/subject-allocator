@@ -1483,7 +1483,6 @@ assert.equal(getPrimaryChoiceCount("", {{ inSchoolBlocks: 3 }}, 2), 2);
 const ext3Info = describePrimaryHighlight("ERS", {{}}, 10, "");
 assert.equal(ext3Info.primaryCount, 2);
 assert.equal(ext3Info.hasExternal3rd, true);
-assert.equal(ext3Info.tierLabel, "Top 2");
 assert.equal(ext3Info.pillLabel, "Top 2 choices (External 3rd)");
 assert.equal(ext3Info.ext3, "ERS");
 assert.ok(ext3Info.dividerLabel.includes("3rd to 10th"));
@@ -1500,7 +1499,6 @@ assert.deepEqual(classifyRankRow(3, ext3Info.primaryCount), {{ isPrimary: false,
 const ext4Only = describePrimaryHighlight("", {{}}, 10, "VA");
 assert.equal(ext4Only.primaryCount, 3);
 assert.equal(ext4Only.hasExternal3rd, false);
-assert.equal(ext4Only.tierLabel, "Top 3");
 assert.equal(ext4Only.pillLabel, "Top 3 choices");
 assert.equal(ext4Only.receiptLoadLabel, "Top 3 + VA (External 4th)");
 assert.ok(ext4Only.dividerLabel.includes("4th to 10th"));
@@ -1511,7 +1509,7 @@ assert.equal(classifyRankRow(4, ext4Only.primaryCount).isReserve, true);
 // Clearing External 3rd back to None restores Top 3
 const restored = describePrimaryHighlight("None", {{}}, 10, "");
 assert.equal(restored.primaryCount, 3);
-assert.equal(restored.tierLabel, "Top 3");
+assert.equal(restored.pillLabel, "Top 3 choices");
 assert.ok(restored.dividerLabel.includes("4th to 10th"));
 
 // Both External 3rd + External 4th -> Top 2 highlighted, both noted in receipt

@@ -101,7 +101,8 @@ module.exports = async function annualSelection(page, advance) {
   assert.match(await student.innerText("#deadlineDateText"), /17:00 HKT/);
   const checkPrimary = async count => {
     assert.equal(await student.locator("#rankList .rank-row--primary").count(), count);
-    assert.equal(await student.locator("#rankList .rank-row__tier").count(), count);
+    assert.equal(await student.locator("#rankList .rank-row__tier").count(), 0);
+    assert.doesNotMatch(await student.innerText("#rankList"), /1st choice|Top [23]/);
     assert.match(await student.innerText("#rankTierPill"), new RegExp("^Top " + count + " choices"));
     const firstBackup = student.locator('#rankList [data-index="' + count + '"]');
     assert.ok(await firstBackup.locator("#backupSubjectsLabel").isVisible());
