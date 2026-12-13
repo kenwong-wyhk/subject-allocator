@@ -2440,7 +2440,35 @@
   border-top: 0;
 }
 
-/* The choice source is the starting point. Keep the file picker beside it on wide screens. */
+/* Stage 1 shares the result views' tab navigation. */
+.collection-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-xs);
+  padding: 0;
+  border: 0;
+}
+
+#collectionTabs {
+  gap: var(--space-2xs);
+  border-color: var(--color-btn-border);
+}
+
+#collectionTabs .tab-btn {
+  transition-property: color;
+  height: 44px;
+  font-size: var(--text-md);
+}
+
+#collectionTabs .tab-btn[aria-selected="true"] {
+  background: var(--color-surface);
+  border-radius: var(--radius-input) var(--radius-input) 0 0;
+  font-weight: 700;
+}
+
+#s1AdjustmentCount { font-variant-numeric: tabular-nums; }
+
+#stage1Workspace { gap: var(--space-md); }
 .choices-source {
   gap: var(--space-sm);
   padding: var(--space-md) var(--space-lg);
@@ -2457,18 +2485,6 @@
 }
 
 @media (min-width: 56rem) {
-  .choices-source:has(#s1SourceFilePane:not([hidden])) {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    column-gap: var(--space-xl);
-    align-items: start;
-  }
-  .choices-source .setup-panel__bar:has(#s1PortalModeBar[hidden]) .setup-panel__heading {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: var(--space-xs);
-  }
-  .choices-source > details { grid-column: 1 / -1; }
   #s1SourceFilePane {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
@@ -3027,7 +3043,6 @@ html { scroll-padding-top: calc(var(--masthead-height, 5rem) + var(--space-md));
   .stage-switcher__btn[aria-pressed="true"]:focus-visible { outline-color: var(--color-focus); }
   #choicesDropzone { gap: var(--space-xs); padding: var(--space-sm); }
   #choicesDropzone .btn { padding-inline: var(--space-xs); flex-shrink: 0; }
-  .choices-source .setup-panel__heading { width: 100%; }
   .offerings-panel .run-footer__actions { margin-left: auto; }
   #s1OfferingsSummaryMeta { gap: var(--space-xs); }
   #s1OfferingsSummaryMeta .tag { font-size: var(--text-xs); }

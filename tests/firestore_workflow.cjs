@@ -89,7 +89,7 @@ module.exports = async function firestoreWorkflow(page, host) {
   await page.selectOption("#mathModuleSelect", "M1");
   await page.selectOption("#ext3Select", "Music");
   await page.selectOption("#ext4Select", "VA");
-  await page.click('[data-move-down="0"]');
+  await page.locator('.rank-row[data-index="0"]').dragTo(page.locator('.rank-row[data-index="1"]'));
   await open("#stage1Panel");
   assert.equal(await page.inputValue("#mathModuleSelect"), "M1");
   assert.equal(await page.inputValue("#ext4Select"), "VA");
@@ -217,6 +217,9 @@ module.exports = async function firestoreWorkflow(page, host) {
   assert.match(await page.innerText("#stageBannerTitle"), /Mock choices/);
   assert.ok(await page.isHidden("#s1ReceiptBanner"));
   await page.selectOption("#electiveCombination", "third");
+  assert.equal(await page.locator(".rank-row--primary").count(), 2);
+  assert.equal(await page.locator("#rankList select, #rankList button, #selectionGuide").count(), 0);
+  assert.ok(await page.isHidden("#phaseGuidance"));
   await page.selectOption("#ext3Select", "Music");
   assert.ok(await page.isHidden("#ext4Select"));
   await page.check("#s1ParentDiscussedCheck");

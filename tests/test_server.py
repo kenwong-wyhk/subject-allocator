@@ -65,7 +65,8 @@ class TestHttpServer(unittest.TestCase):
         self.assertIn(b"btnS2LoadSample", body)
         self.assertIn(b"s2KpiRow", body)
         self.assertIn(b"master_marksheet", body)
-        self.assertIn(b"repeatersDisclosure", body)
+        self.assertIn(b'role="tablist" aria-label="Collect choices"', body)
+        self.assertIn(b'aria-controls="s1RepeatersPanel"', body)
         self.assertIn(b"btnAddF4Repeater", body)
         self.assertIn(
             b'id="portalSubjectsInput" class="input" type="text" '

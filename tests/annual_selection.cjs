@@ -99,7 +99,63 @@ module.exports = async function annualSelection(page, advance) {
   await student.evaluate(() => window.dispatchEvent(new Event("focus")));
   await student.waitForSelector("#electiveCombination");
   assert.match(await student.innerText("#deadlineDateText"), /17:00 HKT/);
+  const checkPrimary = async count => {
+    assert.equal(await student.locator("#rankList .rank-row--primary").count(), count);
+    assert.equal(await student.locator("#rankList .rank-row__tier").count(), count);
+    assert.match(await student.innerText("#rankTierPill"), new RegExp("^Top " + count + " choices"));
+    const firstBackup = student.locator('#rankList [data-index="' + count + '"]');
+    assert.ok(await firstBackup.locator("#backupSubjectsLabel").isVisible());
+    assert.match(await firstBackup.innerText(), count === 2 ? /Backup choices .3rd/ : /Backup choices .4th/);
+  };
+  const ranking = () => student.locator("#rankList .rank-row__subject > span:first-child").allTextContents();
+  const original = await ranking();
+  assert.ok(original.length > 3);
+  await checkPrimary(3);
+  await student.selectOption("#electiveCombination", "third");
+  await checkPrimary(2);
+  assert.equal(await student.inputValue("#ext3Select"), "");
+  assert.match(await student.innerText("#ext3Helper"), /2 in-school/);
+  assert.equal(await student.locator("#selectionGuide").count(), 0);
+  assert.ok(await student.isHidden("#phaseGuidance"));
+  assert.equal(await student.innerText("#s1SubmitHelper"), "Unsaved changes");
+  await student.reload();
+  await student.waitForSelector("#electiveCombination");
+  assert.equal(await student.inputValue("#electiveCombination"), "third");
+  await checkPrimary(2);
+  const rankAt = i => student.locator(`.rank-row[data-index="${i}"] .rank-row__lead`);
+  // Touch cancellation must leave both the order and the in-progress draft alone.
+  const session = await student.context().newCDPSession(student);
+  await session.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await rankAt(2).evaluate(el => el.scrollIntoView({ block: "center" }));
+  const touch = async (type, index) => {
+    const box = index === undefined ? null : await rankAt(index).boundingBox();
+    const touchPoints = box ? [{ x: box.x + 10, y: box.y + box.height / 2 }] : [];
+    await session.send("Input.dispatchTouchEvent", { type, touchPoints });
+  };
+  for (const end of ["touchCancel", "touchEnd"]) {
+    await touch("touchStart", 0);
+    await touch("touchMove", 2);
+    await student.waitForSelector(".rank-drag-label");
+    await touch(end);
+    await student.waitForSelector(".rank-drag-label", { state: "detached" });
+    if (end === "touchCancel") assert.deepEqual(await ranking(), original);
+  }
+  await session.detach();
+  assert.deepEqual(await ranking(), [original[1], original[2], original[0], ...original.slice(3)]);
+  await rankAt(2).dragTo(rankAt(0));
+  await rankAt(4).dragTo(rankAt(0));
+  await checkPrimary(2);
+  assert.deepEqual(await ranking(), [original[4], ...original.slice(0, 4), ...original.slice(5)]);
+  await rankAt(0).dragTo(rankAt(4));
+  await student.selectOption("#ext3Select", "Music");
+  await checkPrimary(2);
+  await student.selectOption("#ext3Select", "");
+  await checkPrimary(2);
+  await student.selectOption("#electiveCombination", "main");
+  await checkPrimary(3);
   await student.selectOption("#electiveCombination", "fourth");
+  await checkPrimary(3);
+  assert.deepEqual(await ranking(), original);
   await student.selectOption("#ext4Select", "VA");
   await submit();
   assert.match(await student.innerText("#s1ReceiptMeta"), /VA/);
@@ -107,6 +163,8 @@ module.exports = async function annualSelection(page, advance) {
   await student.reload();
   await student.waitForSelector("#s1ReceiptBanner");
   assert.ok(await student.isDisabled("#btnSubmitStage1"));
+  assert.equal(await student.locator("#rankList [tabindex], #rankList .rank-row__grip").count(), 0);
+  assert.ok(await student.isHidden("#rankMoveHint"));
   await action("portal/pull-stage1", () => click("#btnPortalPullStage1"));
   await click("#btnContinueStage2");
   const trial = await action("solve", () => click("#btnRunOptimize"));

@@ -94,7 +94,6 @@ function createEmptyFormulaDraft() {
 
 const state = {
   activeStage: "stage-1", // "stage-1" | "stage-2" | "stage-3" | "stage-4" | "stage-5"
-  s1SourceMode: "file",   // "file" | "portal"
   offeringsCustomized: false,
   quickOfferingsOpen: false,
   cohort: null,           // Parsed cohort from /api/parse or /api/sample
@@ -591,15 +590,15 @@ function closePortalSettingsModal() {
   if ($("btnStagePortal")) $("btnStagePortal").setAttribute("aria-expanded", "false");
 }
 
-function setS1SourceMode(mode) {
-  state.s1SourceMode = mode === "portal" ? "portal" : "file";
-  const isPortal = state.s1SourceMode === "portal";
-  if ($("btnSourceFile")) $("btnSourceFile").setAttribute("aria-pressed", String(!isPortal));
-  if ($("btnSourcePortal")) $("btnSourcePortal").setAttribute("aria-pressed", String(isPortal));
-  if ($("s1SourceFilePane")) $("s1SourceFilePane").hidden = isPortal;
-  if ($("s1SourcePortalPane")) $("s1SourcePortalPane").hidden = !isPortal;
-  if ($("s1PortalModeBar")) $("s1PortalModeBar").hidden = !isPortal;
-  if (isPortal) {
+function selectCollectionTab(id, focus = false) {
+  for (const tab of $("collectionTabs").querySelectorAll('[role="tab"]')) {
+    const selected = tab.id === id;
+    tab.tabIndex = selected ? 0 : -1;
+    tab.setAttribute("aria-selected", String(selected));
+    $(tab.getAttribute("aria-controls")).hidden = !selected;
+  }
+  if (focus) $(id).focus();
+  if (id === "btnSourcePortal") {
     refreshPortalBridgeUI();
     if (!state.portal.loadedOnce) {
       loadPortalLocalConfig();
@@ -708,6 +707,7 @@ function setActiveStage(stageName, shouldSync = true) {
   }
 
   if (next === "stage-1") {
+    if (!$("s1PortalPanel").hidden && !state.portal.loadedOnce) loadPortalLocalConfig();
     renderSubjectsConfigTable();
     renderS1DemandSummary();
   } else if (next === "stage-2") {
@@ -982,7 +982,6 @@ function applyCohort(cohortData, { sample = false } = {}) {
     $("validationBox").hidden = true;
   }
 
-  setOfferingsExpanded(true);
   $("emptyState").hidden = !rosterOnly;
   $("resultsSection").hidden = true;
   $("btnToggleSetup").hidden = true;
@@ -1003,11 +1002,6 @@ function applyCohort(cohortData, { sample = false } = {}) {
   renderOrderMeta();
   renderBlockNameInputs();
   renderRepeatersUI();
-  if (Object.keys(state.excludedMap).length > 0 || state.f4Repeaters.length > 0) {
-    $("repeatersDisclosure").open = true;
-  } else {
-    $("repeatersDisclosure").open = false;
-  }
   renderSubjectsConfigTable();
   renderChoicesPreview();
   updateScoringTargetLabels();
@@ -1751,7 +1745,6 @@ function applyOrder(orderData, { preserveFormulaOpen = false, markStale = false 
   }
 
   // Automatically surface choices students absent from Master Marksheet / Allocation Order as excluded candidates
-  let newlyFlagged = 0;
   if (orderData && orderData.active && Array.isArray(orderData.excluded_candidates)) {
     orderData.excluded_candidates.forEach((cand) => {
       if (!state.excludedMap[cand.id_str]) {
@@ -1764,16 +1757,12 @@ function applyOrder(orderData, { preserveFormulaOpen = false, markStale = false 
           reason: cand.reason || "Absent from Marksheet / Order",
           excluded: true,
         };
-        newlyFlagged += 1;
       }
     });
   }
 
   renderOrderMeta({ preserveFormulaOpen });
   renderRepeatersUI();
-  if (newlyFlagged > 0 || ((orderData && orderData.detected_priority_entrants) || []).some((p) => !p.in_choices)) {
-    $("repeatersDisclosure").open = true;
-  }
   renderSubjectsConfigTable();
   updateCapacitySummary();
   updateHeaderStatus();
@@ -1922,10 +1911,11 @@ function renderOrderMeta({ preserveFormulaOpen = false } = {}) {
 // ---------------------------------------------------------------------------
 
 function renderRepeatersUI() {
+  $("s1RepeatersEmpty").hidden = Boolean(state.cohort);
+  $("s1RepeatersGrid").hidden = !state.cohort;
   if (!state.cohort) {
-    if ($("excludedChecklist")) $("excludedChecklist").innerHTML = `<span class="merit-note">None flagged.</span>`;
-    if ($("excludeStudentSelect")) $("excludeStudentSelect").innerHTML = `<option value="">Load choices first</option>`;
-    if ($("f4RanksGrid")) $("f4RanksGrid").innerHTML = `<span class="merit-note">Load choices to set subject ranks.</span>`;
+    $("s1AdjustmentCount").textContent = "";
+    $("repeatersSummaryBadges").replaceChildren();
     return;
   }
   const part = getActiveParticipants();
@@ -1933,6 +1923,8 @@ function renderRepeatersUI() {
   // Badges on summary bar & column headers
   const exclCnt = part.excludedIds.length;
   const f4Cnt = state.f4Repeaters.length;
+  const total = exclCnt + f4Cnt;
+  $("s1AdjustmentCount").textContent = total ? ` (${total})` : "";
   $("excludedCountBadge").textContent = String(exclCnt);
   $("f4CountBadge").textContent = String(f4Cnt);
   const badges = [];
@@ -2525,6 +2517,7 @@ async function handleLoadSample() {
       $("orderValueTypeSelect").value = "mark";
       applyOrder(data.order);
     }
+    if (state.activeStage === "stage-1") selectCollectionTab("btnReviewDemand", true);
     return true;
   } catch (err) {
     showAlert("Could not load sample cohort", err.message);
@@ -2542,19 +2535,6 @@ function setOfferingColumns(columns) {
   $("offeringColumns").querySelectorAll("button").forEach((btn) => {
     btn.setAttribute("aria-pressed", String(btn.dataset.columns === columns));
   });
-}
-
-function setOfferingsExpanded(expanded) {
-  $("configBand").hidden = !expanded;
-  $("btnResetSuggested").hidden = !expanded;
-  $("btnToggleOfferings").setAttribute("aria-expanded", String(expanded));
-  $("btnToggleOfferings").textContent = expanded ? "Collapse" : "Edit offerings";
-}
-
-function focusSection(id) {
-  const heading = $(id);
-  heading.focus({ preventScroll: true });
-  heading.scrollIntoView({ block: "start" });
 }
 
 function renderBlockNameInputs() {
@@ -2694,7 +2674,7 @@ function renderS1DemandSummary() {
   if (btnCont) {
     btnCont.disabled = !hasRanked;
   }
-  $("btnReviewDemand").hidden = !hasRanked;
+  $("s1NextStep").hidden = !state.cohort;
 
   if (!hasRanked) {
     const rosterOnly = isCohortRosterOnly(state.cohort);
@@ -2704,7 +2684,7 @@ function renderS1DemandSummary() {
       : "Import a preferences file, pull submissions from the Student portal, or load the sample cohort.";
     if (fwdMeta) {
       fwdMeta.textContent = state.cohort && isCohortRosterOnly(state.cohort)
-        ? "Roster loaded; push to portal and pull submissions to continue"
+        ? "Pull ranked choices from the student portal to continue"
         : "Load ranked choices to continue";
     }
     return;
@@ -3533,7 +3513,7 @@ async function handleRunOptimize() {
   const missing = state.subjectsConfig.findIndex((sc) => sc.max_classes > 0 && !sc.allowed_blocks.length);
   if (duplicate !== -1 || missing !== -1) {
     setActiveStage("stage-1");
-    setOfferingsExpanded(true);
+    selectCollectionTab("btnS1Offerings");
     if (missing !== -1) setOfferingColumns("blocks");
     const field = duplicate !== -1
       ? document.querySelector(`[data-block-idx="${duplicate}"]`)
@@ -8532,7 +8512,7 @@ function restoreWork(data) {
   $("exhaustiveProofCheck").checked = w.exhaustive;
   state.blockNames = w.blockNames;
   state.offeringsCustomized = false;
-  setS1SourceMode("file");
+  selectCollectionTab(w.cohort && !isCohortRosterOnly(w.cohort) ? "btnReviewDemand" : "btnSourceFile");
   if (w.cohort) applyCohort(w.cohort);
   else {
     for (const id of ["setupSummaryLine", "r1CohortSummaryLine", "validationBox", "externalSummaryMeta"]) $(id).hidden = true;
@@ -8703,11 +8683,12 @@ function init() {
   }
 
   // --- Stage forward & back navigation CTAs ---
-  $("btnToggleOfferings").addEventListener("click", () => setOfferingsExpanded($("configBand").hidden));
+  $("collectionTabs").querySelectorAll('[role="tab"]').forEach(tab => {
+    tab.addEventListener("click", () => selectCollectionTab(tab.id));
+  });
   $("offeringColumns").querySelectorAll("button").forEach((btn) => {
     btn.addEventListener("click", () => setOfferingColumns(btn.dataset.columns));
   });
-  $("btnReviewDemand").addEventListener("click", () => focusSection("s1PreviewHeading"));
   document.querySelectorAll("[data-return-round1]").forEach((btn) => {
     btn.addEventListener("click", () => setActiveStage("stage-2"));
   });
@@ -8718,8 +8699,7 @@ function init() {
   $("btnR1LoadSample").addEventListener("click", handleLoadSample);
   $("btnEditOfferingsStage1").addEventListener("click", () => {
     setActiveStage("stage-1", true);
-    setOfferingsExpanded(true);
-    focusSection("s1OfferingsHeading");
+    selectCollectionTab("btnS1Offerings", true);
   });
   $("btnS2BackToStage1").addEventListener("click", () => setActiveStage("stage-2", true));
   $("btnProceedStage4").addEventListener("click", () => {
@@ -8765,9 +8745,9 @@ function init() {
     if (sc) proceedToStage2FromScenario(sc.slug);
   });
 
-  // --- Stage 1 source switch (Import file vs Student portal) ---
-  $("btnSourceFile").addEventListener("click", () => setS1SourceMode("file"));
-  $("btnSourcePortal").addEventListener("click", () => setS1SourceMode("portal"));
+  document.querySelectorAll("[data-collection-tab]").forEach(btn => {
+    btn.addEventListener("click", () => selectCollectionTab(btn.dataset.collectionTab, true));
+  });
 
   // --- Stage 1 global block layout toggle ---
   const applyGlobalBlockRule = (rule) => {
@@ -9156,7 +9136,7 @@ function init() {
   $("btnSimSeedStage1").addEventListener("click", () => handleSimSeedDemo("stage1"));
   $("btnSimSeedStage2").addEventListener("click", () => handleSimSeedDemo("stage2"));
 
-  // One Tab stop per results tablist. Arrows, Home and End activate the destination.
+  // One Tab stop per tablist. Arrows, Home and End activate the destination.
   document.querySelectorAll('[role="tablist"]').forEach((list) => {
     const tabs = Array.from(list.querySelectorAll('[role="tab"]'));
     list.addEventListener("keydown", (event) => {
@@ -9171,7 +9151,7 @@ function init() {
     });
   });
 
-  // Initial empty-cohort render (default Class offerings table visible with VA = 0, zero sample students)
+  // Prepare all five views without loading a sample cohort.
   renderBlockNameInputs();
   renderSubjectsConfigTable();
   renderS1DemandSummary();
@@ -9180,7 +9160,6 @@ function init() {
   renderRepeatersUI();
   updateModeDescription();
   syncPortalSubjectsField();
-  setS1SourceMode("file");
 
   // Apply initial stage visibility
   setActiveStage(state.activeStage, false);

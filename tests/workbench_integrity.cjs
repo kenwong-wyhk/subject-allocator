@@ -9,7 +9,7 @@ module.exports = async function workbenchIntegrity(page) {
     buttons.map(btn => btn.closest("tr").innerText.match(/\b\d{6}\b/)[0]));
   const open = async () => {
     await page.goto("/");
-    await wait("#subjectsConfigBody tr");
+    await wait("#s1PortalPanel");
   };
   let accept = true;
   const dialogs = [];
@@ -22,7 +22,7 @@ module.exports = async function workbenchIntegrity(page) {
   await open();
   await click("#btnLoadSampleTop");
   await wait("#s1DemandContent");
-  await click("#repeatersDisclosure > summary");
+  await click("#btnS1Repeaters");
   for (const id of ["90001", "90002", "90003"]) {
     await page.fill("#f4IdInput", id);
     await click("#btnAddF4Repeater");
@@ -37,6 +37,7 @@ module.exports = async function workbenchIntegrity(page) {
   await click("#btnAddF4Repeater");
   assert.match(await page.innerText("#f4BuilderHelper"), /already exists/);
   await click("#btnCancelF4Edit");
+  assert.equal(await page.innerText("#s1AdjustmentCount").then(text => text.trim()), "(2)");
   await click("#btnContinueStage2");
   const [solve] = await Promise.all([page.waitForResponse("**/api/solve", { timeout: 60000 }), click("#btnRunOptimize")]);
   const cohort = (await solve.json()).scenarios[0].students;

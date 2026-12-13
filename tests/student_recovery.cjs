@@ -10,7 +10,7 @@ module.exports = async function studentRecovery(page) {
   assert.ok(reset.ok());
   const open = async (student = "260001") => {
     await page.goto("/student?stage=stage1_open&student=" + student);
-    await page.waitForSelector('[data-move-down="0"]');
+    await page.waitForSelector('.rank-row[data-index="0"][tabindex]');
   };
   const selection = () => page.evaluate(() => [
     ...["mathModuleSelect", "ext3Select", "ext4Select"].map(id => document.getElementById(id).value),
@@ -25,7 +25,7 @@ module.exports = async function studentRecovery(page) {
   const reloadDraft = async () => {
     const desired = await selection();
     await page.reload();
-    await page.waitForSelector('[data-move-down="0"]');
+    await page.waitForSelector('.rank-row[data-index="0"][tabindex]');
     assert.deepEqual(await selection(), desired);
     assert.equal(await page.innerText("#s1SubmitHelper"), "Unsaved changes");
     assert.equal(await page.isChecked("#s1ParentDiscussedCheck"), false);
@@ -36,7 +36,7 @@ module.exports = async function studentRecovery(page) {
     await page.selectOption("#" + id, "");
     assert.deepEqual(await selection(), initial);
   }
-  await page.press('[data-move-down="0"]', "Enter");
+  await page.press('.rank-row[data-index="0"][tabindex]', "ArrowDown");
   await reloadDraft();
   for (const [id, value] of inputs) await page.selectOption("#" + id, value);
   await page.check("#s1ParentDiscussedCheck");
@@ -75,7 +75,7 @@ module.exports = async function studentRecovery(page) {
       localStorage.setItem(key, JSON.stringify({ ...JSON.parse(localStorage.getItem(key)), [field]: value }));
     }, [field, value]);
     await page.reload();
-    await page.waitForSelector('[data-move-down="0"]');
+    await page.waitForSelector('.rank-row[data-index="0"][tabindex]');
     assert.deepEqual(await selection(), desired);
     assert.match(await page.innerText("#s1SubmitHelper"), /Saved/);
   }

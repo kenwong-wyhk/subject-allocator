@@ -13,7 +13,7 @@ async function exerciseStaff(page) {
   const visible = (selector) => page.locator(selector).isVisible();
 
   await page.goto("/");
-  await wait("#subjectsConfigBody tr");
+  await wait("#s1PortalPanel");
   const stages = [
     "1. Collect choices", "2. Plan & allocate", "3. Review appeals",
     "4. Finalise results", "5. Publish & export",
@@ -28,15 +28,48 @@ async function exerciseStaff(page) {
   }
   await click("#btnStage1");
   assert.equal(await visible("#thTopK"), false);
-  await click("#btnToggleOfferings");
-  assert.equal(await visible("#configBand"), false);
+  const collection = page.getByRole("tablist", { name: "Collect choices" });
+  const tabs = collection.getByRole("tab");
+  assert.deepEqual(await tabs.allTextContents(), [
+    "Student portal", "Import file", "Repeaters & exclusions", "Class offerings", "Demand summary",
+  ]);
+  const checkTab = async index => {
+    const tab = tabs.nth(index);
+    assert.equal(await tab.getAttribute("aria-selected"), "true");
+    assert.equal(await collection.locator('[aria-selected="true"]').count(), 1);
+    assert.equal(await collection.locator('button:not([tabindex="-1"])').count(), 1);
+    assert.equal(await page.locator('#stage1Workspace [role="tabpanel"]:visible').count(), 1);
+    assert.ok(await visible("#" + await tab.getAttribute("aria-controls")));
+  };
+  await checkTab(0);
+  await page.fill("#officialDeadline", "2027-05-21");
+  await page.fill("#officialDeadlineTime", "23:59");
+  await tabs.first().focus();
+  for (const [key, index] of [["ArrowRight", 1], ["ArrowRight", 2], ["End", 4], ["ArrowLeft", 3], ["Home", 0], ["ArrowLeft", 4], ["ArrowRight", 0]]) {
+    await page.keyboard.press(key);
+    await checkTab(index);
+    assert.equal(await tabs.nth(index).evaluate(el => document.activeElement === el), true);
+  }
+  await click("#btnS1Repeaters");
+  assert.ok(await visible("#s1RepeatersEmpty"));
+  assert.ok(!await visible("#s1RepeatersGrid"));
+  await click('#s1RepeatersEmpty [data-collection-tab="btnSourceFile"]');
+  await checkTab(1);
+  await click("#btnReviewDemand");
+  await click('#emptyState [data-collection-tab="btnSourcePortal"]');
+  await checkTab(0);
+  assert.equal(await page.inputValue("#officialDeadline"), "2027-05-21");
+  assert.equal(await page.inputValue("#officialDeadlineTime"), "23:59");
   await click("#btnLoadSampleTop");
   await wait("#s1DemandContent");
-  await click("#btnReviewDemand");
-  assert.equal(await page.evaluate(() => document.activeElement.id), "s1PreviewHeading");
+  await checkTab(4);
+  await click("#btnS1Offerings");
+  await checkTab(3);
+  await wait("#subjectsConfigBody tr");
 
   for (const width of [1024, 1280, 1440, 1502, 1920, 1366]) {
     await page.setViewportSize({ width, height: 800 });
+    assert.ok(await collection.evaluate(el => el.scrollWidth <= el.clientWidth), "Collection tabs fit at " + width);
     if (width <= 1120) {
       for (const columns of ["demand", "blocks", "classes"]) {
         await click(`#offeringColumns [data-columns="${columns}"]`);
@@ -70,10 +103,13 @@ async function exerciseStaff(page) {
   await first.fill(original);
   await first.press("Tab");
   await click("#btnEditOfferingsStage1");
+  await checkTab(3);
   const secondName = page.locator('[data-block-idx="1"]');
   await secondName.fill("x1");
+  await click("#btnReviewDemand");
   await click("#btnStage2");
   await click("#btnRunOptimize");
+  await checkTab(3);
   assert.equal(await page.evaluate(() => document.activeElement.dataset.blockIdx), "1");
   await secondName.fill("X2");
   await click("#btnStage2");
@@ -241,18 +277,21 @@ async function exerciseStaff(page) {
 async function exerciseStudent(page) {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/student");
-  const down = page.locator('[data-move-down="0"]');
-  await down.waitFor();
+  const row = i => page.locator(`.rank-row[data-index="${i}"]`);
+  const first = row(0);
+  await first.waitFor();
+  assert.equal(await page.locator("#rankList select, #rankList button").count(), 0);
+  assert.equal(await first.locator(".rank-row__number").innerText(), "1st");
   const subject = await page.locator('[data-index="0"] .rank-row__subject span').first().innerText();
-  await down.press("Enter");
-  assert.equal(await page.evaluate(() => document.activeElement.dataset.moveDown), "1");
+  await first.press("ArrowDown");
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.index), "1");
   assert.equal(await page.locator("#s1SubmitHelper").innerText(), "Unsaved changes");
   await page.reload();
-  await down.waitFor();
+  await first.waitFor();
   assert.equal(await page.innerText("#s1SubmitHelper"), "Unsaved changes");
-  await page.locator('[data-move-up="1"]').press("Enter");
+  await row(1).press("ArrowUp");
   assert.notEqual(await page.innerText("#s1SubmitHelper"), "Unsaved changes");
-  await down.press("Enter");
+  await first.dragTo(row(1));
   assert.ok((await page.locator("#rankAnnouncement").textContent()).includes(subject));
   await page.selectOption("#ext3Select", { index: 1 });
   assert.match(await page.innerText("#ext3Helper"), /1 free block/);
@@ -263,7 +302,7 @@ async function exerciseStudent(page) {
   await page.click("#btnSubmitStage1");
   await page.locator("#s1SubmitHelper").filter({ hasText: /^Saved/ }).waitFor();
   await page.reload();
-  await down.waitFor();
+  await first.waitFor();
   assert.equal(await page.locator('[data-index="1"] .rank-row__subject span').first().innerText(), subject);
 
   // A returning student can receive a fresh script with the previous cached HTML.
@@ -273,9 +312,9 @@ async function exerciseStudent(page) {
     await route.fulfill({ response, body });
   }, { times: 1 });
   await page.goto("/student");
-  await down.waitFor();
+  await first.waitFor();
   assert.equal(await page.locator("#ext3Helper, #rankAnnouncement").count(), 0);
-  await down.press("Enter");
+  await first.press("ArrowDown");
   assert.equal(await page.innerText("#s1SubmitHelper"), "Unsaved changes");
   assert.match(await page.innerText("#ext3Select + .field__helper"), /1 free block/);
 }

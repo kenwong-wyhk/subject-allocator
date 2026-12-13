@@ -12,9 +12,9 @@ const DRAFT_STORAGE_PREFIX = "subject_allocator_s1_draft_v1";
 const FIREBASE_REFRESH_MIN_INTERVAL_MS = 5000;
 
 const SCHOOL_PHASES = {
-  form_a: ["stage1_open", "Mock choices", "Use this ranking for the mock allocation. Submit your official choices separately when they open."],
+  form_a: ["stage1_open", "Mock choices"],
   mock_results: ["round1_published", "Mock results", "This timetable uses mid-year results. It does not reserve places."],
-  form_b: ["stage1_open", "Official choices", "Submit your official ranking even if you took part in the mock allocation."],
+  form_b: ["stage1_open", "Official choices"],
   amendment: ["stage1_open", "Amend choices", "Your existing ranking remains valid unless you submit a change."],
   allocated: ["round1_published", "July allocation", "Discuss your timetable with your parents and form teacher."],
   form_c: ["stage2_open", "July allocation and appeals", "Discuss the result with your parents and form teacher. If you need a change, submit an appeal below. Your current allocation stands until a change is confirmed."],
@@ -74,14 +74,14 @@ function applyStudentRecords(records) {
   state.appealRawSubmittedAt = records.appeal?.submittedAt || null;
 }
 
-function showCombination(expired) {
+function showCombination(expired, pending) {
   const el = $("electiveCombination");
   if (!el) return;
   const annual = Boolean(state.config?.phase);
   el.parentElement.hidden = !annual;
   el.disabled = expired;
   const third = $("ext3Select"), fourth = $("ext4Select");
-  el.value = third.value ? "third" : fourth.value ? "fourth" : "main";
+  el.value = third.value ? "third" : fourth.value ? "fourth" : pending || "main";
   third.parentElement.hidden = annual && el.value !== "third";
   fourth.parentElement.hidden = annual && el.value !== "fourth";
 }
@@ -999,11 +999,11 @@ function renderWorkspace(options = {}) {
   $("stageBannerTitle").textContent = phase?.[1] || STAGE_TITLES[stage] || STAGE_TITLES.closed;
   const missingOriginal = cfg.phase === "amendment" && !state.submission;
   if ($("phaseGuidance")) {
-    $("phaseGuidance").hidden = !phase;
+    $("phaseGuidance").hidden = !phase?.[2];
     $("phaseGuidance").textContent = missingOriginal
       ? "No official submission was found. Contact the school before requesting an amendment."
       : phase?.[2] || "";
-    if (!cfg.upcoming && cfg.officialOpens && ["form_a", "mock_results"].includes(cfg.phase)) {
+    if (cfg.officialOpens && cfg.phase === "mock_results") {
       $("phaseGuidance").textContent += " Official choices open on " + formatScheduleTime(cfg.officialOpens) + ".";
     } else if (cfg.phase === "allocated" && cfg.mockOpens) {
       if (cfg.appealOpens && Date.now() < toDateObj(cfg.appealOpens).getTime()) {
@@ -1013,7 +1013,6 @@ function renderWorkspace(options = {}) {
       }
     }
   }
-  if ($("selectionGuide")) $("selectionGuide").hidden = !phase;
 
   const ann = String(cfg.announcement || "").trim();
   $("stageAnnouncement").textContent = ann;
@@ -1248,6 +1247,7 @@ function readLocalDraft(studentId) {
       offeredSubjects: Array.isArray(obj.offeredSubjects) ? obj.offeredSubjects : [],
       dirty: Boolean(obj.dirty),
       options: obj.options && typeof obj.options === "object" ? {
+        pendingCombination: ["third", "fourth"].includes(obj.options.pendingCombination) ? obj.options.pendingCombination : "",
         mathModule: obj.options.mathModule,
         external3rd: obj.options.external3rd,
         external4th: obj.options.external4th,
@@ -1285,16 +1285,21 @@ function clearStudentDraft() {
 }
 
 function currentChoices() {
+  const external3rd = getCurrentExternal3rd();
+  const external4th = getCurrentExternal4th();
+  const combination = state.config?.phase && $("electiveCombination")?.value;
   return {
     mathModule: normalizeMathChoice($("mathModuleSelect").value),
-    external3rd: getCurrentExternal3rd(),
-    external4th: getCurrentExternal4th(),
+    external3rd,
+    external4th,
+    // A combination can be chosen before the student names the external subject.
+    pendingCombination: !external3rd && !external4th && combination && combination !== "main" ? combination : "",
   };
 }
 
 function optionsChanged(options) {
   const saved = state.submission;
-  return options.mathModule !== normalizeMathChoice(saved?.mathModule) ||
+  return Boolean(options.pendingCombination) || options.mathModule !== normalizeMathChoice(saved?.mathModule) ||
     options.external3rd !== normalizeExternalChoice(saved?.external3rd) ||
     options.external4th !== normalizeExternalChoice(saved?.external4th);
 }
@@ -1334,9 +1339,12 @@ export function getBaseInSchoolBlocks(config = null) {
 }
 
 export function getPrimaryChoiceCount(external3rd, config = null, offeredCount = null) {
+  return primaryCountForLoad(Boolean(normalizeExternalChoice(external3rd)), config, offeredCount);
+}
+
+function primaryCountForLoad(reduced, config, offeredCount) {
   const baseBlocks = getBaseInSchoolBlocks(config);
-  const ext3 = normalizeExternalChoice(external3rd);
-  const rawCount = ext3 ? Math.max(1, baseBlocks - 1) : baseBlocks;
+  const rawCount = reduced ? Math.max(1, baseBlocks - 1) : baseBlocks;
   if (offeredCount !== null && offeredCount !== undefined) {
     const m = Number(offeredCount);
     if (Number.isInteger(m) && m > 0) {
@@ -1346,12 +1354,12 @@ export function getPrimaryChoiceCount(external3rd, config = null, offeredCount =
   return rawCount;
 }
 
-export function describePrimaryHighlight(external3rd, config = null, offeredCount = null, external4th = "") {
+export function describePrimaryHighlight(external3rd, config = null, offeredCount = null, external4th = "", pendingThird = false) {
   const baseBlocks = getBaseInSchoolBlocks(config);
   const ext3 = normalizeExternalChoice(external3rd);
   const ext4 = normalizeExternalChoice(external4th);
-  const hasExternal3rd = Boolean(ext3);
-  const primaryCount = getPrimaryChoiceCount(ext3, config, offeredCount);
+  const hasExternal3rd = Boolean(ext3) || pendingThird;
+  const primaryCount = primaryCountForLoad(hasExternal3rd, config, offeredCount);
   const m = offeredCount !== null && offeredCount !== undefined ? Number(offeredCount) : null;
   const hasReserve = m === null ? true : primaryCount < m;
   const reserveRange =
@@ -1366,7 +1374,7 @@ export function describePrimaryHighlight(external3rd, config = null, offeredCoun
   const tierLabel = `Top ${primaryCount}`;
   const ext4Suffix = ext4 ? `, External 4th: ${ext4}` : "";
 
-  const rankerCaption = hasExternal3rd
+  const rankerCaption = ext3
     ? `${ext3} outside school (1 free block)`
     : ext4
       ? `External 4th: ${ext4}`
@@ -1375,11 +1383,11 @@ export function describePrimaryHighlight(external3rd, config = null, offeredCoun
         : "";
 
   const dividerLabel = `Backup choices (${reserveRange})`;
-  const dividerExtLabel = hasExternal3rd
+  const dividerExtLabel = ext3
     ? `External 3rd: ${ext3}`
     : "";
 
-  const receiptLoadLabel = hasExternal3rd
+  const receiptLoadLabel = ext3
     ? `Top ${primaryCount} + ${ext3} (External 3rd)${ext4Suffix}`
     : `Top ${primaryCount}${ext4 ? ` + ${ext4} (External 4th)` : ""}`;
 
@@ -1564,7 +1572,7 @@ function renderStage1Ranker({
     $("ext4Select").value = "";
   }
   $("ext4Select").disabled = expired;
-  showCombination(expired);
+  showCombination(expired, prevOptions?.pendingCombination);
 
   // Compact saved receipt strip
   if (state.submission) {
@@ -1612,6 +1620,7 @@ function renderStage1Ranker({
       if (state.stage1Dirty) restored.push("ranking");
       if (draftOptions && state.stage1OptionsDirty) {
         const choices = currentChoices();
+        if (choices.pendingCombination) restored.push("elective combination");
         if (choices.mathModule !== savedMath) restored.push("maths");
         if (choices.external3rd !== savedExt3) restored.push("external 3rd");
         if (choices.external4th !== savedExt4) restored.push("external 4th");
@@ -1678,7 +1687,12 @@ function updateChoiceStatus() {
   }
 }
 
-function commitRankChange(order, index, control) {
+function moveRank(from, index) {
+  if (from === index || index < 0 || index >= state.orderedSubjects.length ||
+      state.busy || isDeadlinePassed(state.config.stage1Deadline)) return;
+  const order = [...state.orderedSubjects];
+  const [subject] = order.splice(from, 1);
+  order.splice(index, 0, subject);
   if ($("s1DraftNotice")) $("s1DraftNotice").hidden = true;
   state.orderedSubjects = order;
   const offered = normalizeOfferedSubjects(state.config.offeredSubjects);
@@ -1686,13 +1700,99 @@ function commitRankChange(order, index, control) {
   state.stage1Dirty = order.some((subject, i) => savedOrder[i] !== subject);
   persistCurrentDraft();
   renderRankRows();
-  const row = $("rankList").querySelector(`[data-index="${index}"]`);
-  const target = row.querySelector(`[data-${control}]:enabled`) || row.querySelector("select");
-  if (target) target.focus({ preventScroll: true });
+  const row = $("rankList").children[index];
+  row.focus({ preventScroll: true });
   row.scrollIntoView({ block: "nearest" });
-  // A browser may still have the previous page cached during a Hosting rollout.
   const announcement = $("rankAnnouncement");
-  if (announcement) announcement.textContent = `${order[index]} is now ${rankOrdinal(index + 1)}.`;
+  if (announcement) announcement.textContent = `${subject} is now ${rankOrdinal(index + 1)}.`;
+}
+
+// A drag previews a destination only. Commit once on release so a cancelled
+// gesture cannot change the draft or move the backup divider.
+function wireRankMovement() {
+  const list = $("rankList");
+  let drag = null;
+  function destination() {
+    const row = document.elementFromPoint(drag.x, drag.y)?.closest(".rank-row");
+    return row?.parentElement === list ? row : null;
+  }
+  function preview() {
+    if (drag.target) drag.target.removeAttribute("data-drop");
+    drag.target = destination();
+    const target = drag.target;
+    if (target && target !== drag.row) {
+      target.dataset.drop = Number(target.dataset.index) > dragSourceIdx ? "after" : "before";
+    }
+    drag.label.style.left = Math.max(4, Math.min(drag.x + 12, innerWidth - drag.label.offsetWidth - 4)) + "px";
+    drag.label.style.top = Math.max(0, drag.y - 36) + "px";
+  }
+  function scrollAtEdge() {
+    const edge = 52;
+    const speed = drag.y < edge ? -10 : drag.y > innerHeight - edge ? 10 : 0;
+    if (!speed) return;
+    const before = scrollY;
+    window.scrollBy({ top: speed, behavior: "instant" });
+    if (scrollY === before) return;
+    preview();
+    drag.frame = requestAnimationFrame(scrollAtEdge);
+  }
+  function finish(commit = false) {
+    if (!drag) return;
+    const target = commit && drag.label ? destination() : null;
+    const from = dragSourceIdx;
+    cancelAnimationFrame(drag.frame);
+    drag.label?.remove();
+    drag.target?.removeAttribute("data-drop");
+    drag.row.classList.remove("rank-row--dragging");
+    if (list.hasPointerCapture(drag.id)) list.releasePointerCapture(drag.id);
+    drag = null;
+    dragSourceIdx = null;
+    if (target) moveRank(from, Number(target.dataset.index));
+  }
+  list.addEventListener("pointerdown", event => {
+    const row = event.target.closest('.rank-row[tabindex]');
+    if (!row || drag || !event.isPrimary || event.button !== 0 || event.target.closest(".rank-divider")) return;
+    dragSourceIdx = Number(row.dataset.index);
+    drag = { row, id: event.pointerId, x: event.clientX, y: event.clientY };
+    list.setPointerCapture(drag.id);
+  });
+  list.addEventListener("pointermove", event => {
+    if (event.pointerId !== drag?.id) return;
+    if (!drag.label) {
+      if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return;
+      drag.row.classList.add("rank-row--dragging");
+      drag.label = document.createElement("div");
+      drag.label.className = "rank-drag-label";
+      drag.label.setAttribute("aria-hidden", "true");
+      drag.label.textContent = state.orderedSubjects[dragSourceIdx];
+      document.body.append(drag.label);
+    }
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    preview();
+    cancelAnimationFrame(drag.frame);
+    drag.frame = requestAnimationFrame(scrollAtEdge);
+  });
+  list.addEventListener("pointerup", event => {
+    if (event.pointerId !== drag?.id) return;
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    finish(true);
+  });
+  for (const type of ["pointercancel", "lostpointercapture"]) {
+    list.addEventListener(type, event => { if (event.pointerId === drag?.id) finish(); });
+  }
+  window.addEventListener("blur", () => finish());
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") finish();
+  });
+  list.addEventListener("keydown", event => {
+    if (drag || !event.target.matches(".rank-row[tabindex]") || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    const from = Number(event.target.dataset.index);
+    moveRank(from, from + (event.key === "ArrowUp" ? -1 : 1));
+  });
 }
 
 function renderRankRows() {
@@ -1703,15 +1803,13 @@ function renderRankRows() {
   state.orderedSubjects = normalizeOrderedSubjects(state.orderedSubjects, offered);
   const m = state.orderedSubjects.length;
   const expired = isDeadlinePassed(cfg.stage1Deadline);
-  const currentExt3 = getCurrentExternal3rd();
-  const currentExt4 = getCurrentExternal4th();
-  const info = describePrimaryHighlight(currentExt3, cfg, m, currentExt4);
-  const baseBlocks = getBaseInSchoolBlocks(cfg);
+  const { external3rd, external4th, pendingCombination } = currentChoices();
+  const info = describePrimaryHighlight(external3rd, cfg, m, external4th, pendingCombination === "third");
   const helper = $("ext3Helper") || $("ext3Select").parentElement.querySelector(".field__helper");
   if (helper) {
-    helper.textContent = currentExt3
-      ? `${Math.max(1, baseBlocks - 1)} in-school + 1 free block`
-      : `${baseBlocks} in-school electives`;
+    helper.textContent = info.hasExternal3rd
+      ? `${info.primaryCount} in-school + 1 free block`
+      : `${info.primaryCount} in-school electives`;
   }
 
   const tierBanner = $("rankTierBanner");
@@ -1722,9 +1820,7 @@ function renderRankRows() {
     $("rankTierCaption").hidden = !info.rankerCaption;
   }
 
-  const rankOptions = Array.from({ length: m }, (_, i) => i + 1)
-    .map((r) => `<option value="${r}">${rankOrdinal(r)}</option>`)
-    .join("");
+  if ($("rankMoveHint")) $("rankMoveHint").hidden = expired;
 
   const gripSvg = `
     <span class="rank-row__grip" aria-hidden="true">
@@ -1746,22 +1842,6 @@ function renderRankRows() {
     const tierBadge = rowState.isPrimary
       ? `<span class="rank-row__tier">${escapeHtml(tierText)}</span>`
       : "";
-    const arrowsHtml = expired
-      ? ""
-      : `
-        <div class="rank-row__arrows">
-          <button type="button" class="btn btn--icon" data-move-up="${idx}" aria-label="Move ${escapeHtml(subj)} up" ${idx === 0 ? "disabled" : ""}>
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M4 10l4-4 4 4"></path>
-            </svg>
-          </button>
-          <button type="button" class="btn btn--icon" data-move-down="${idx}" aria-label="Move ${escapeHtml(subj)} down" ${idx === m - 1 ? "disabled" : ""}>
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M4 6l4 4 4-4"></path>
-            </svg>
-          </button>
-        </div>`;
-
     const startsBackups = info.hasReserve && rankNum === info.primaryCount + 1;
     const divider = startsBackups ? `
       <div id="backupSubjectsLabel" class="rank-divider" data-primary-count="${info.primaryCount}">
@@ -1769,92 +1849,20 @@ function renderRankRows() {
         ${info.dividerExtLabel ? `<span class="rank-divider__ext">${escapeHtml(info.dividerExtLabel)}</span>` : ""}
       </div>` : "";
     rowsHtml.push(`
-      <li class="rank-row ${rowState.isPrimary ? "rank-row--primary" : "rank-row--reserve"}" data-index="${idx}" data-rank="${rankNum}" data-tier="${rowState.tier}" ${expired ? "" : 'draggable="true"'}>
+      <li class="rank-row ${rowState.isPrimary ? "rank-row--primary" : "rank-row--reserve"}" data-index="${idx}" data-rank="${rankNum}" data-tier="${rowState.tier}" ${expired ? "" : 'tabindex="0" aria-keyshortcuts="ArrowUp ArrowDown"'} ${startsBackups ? 'aria-describedby="backupSubjectsLabel"' : ""}>
         ${divider}
         <div class="rank-row__lead">
           ${expired ? "" : gripSvg}
-          <select class="select rank-row__select" data-rank-idx="${idx}" aria-label="Rank for ${escapeHtml(subj)}" ${startsBackups ? 'aria-describedby="backupSubjectsLabel"' : ""} ${expired ? "disabled" : ""}>
-            ${rankOptions}
-          </select>
+          <span class="rank-row__number">${rankOrdinal(rankNum)}</span>
         </div>
         <div class="rank-row__subject">
           <span>${escapeHtml(subj)}</span>
           ${tierBadge}
         </div>
-        ${arrowsHtml}
       </li>
     `);
   });
   listEl.innerHTML = rowsHtml.join("");
-
-  listEl.querySelectorAll("select[data-rank-idx]").forEach((sel) => {
-    const idx = Number(sel.dataset.rankIdx);
-    sel.value = String(idx + 1);
-    sel.addEventListener("change", () => {
-      const targetIdx = Math.max(0, Math.min(m - 1, Number(sel.value) - 1));
-      if (targetIdx === idx) return;
-      const copy = [...state.orderedSubjects];
-      [copy[idx], copy[targetIdx]] = [copy[targetIdx], copy[idx]];
-      commitRankChange(copy, targetIdx, "rank-idx");
-    });
-  });
-
-  listEl.querySelectorAll("button[data-move-up], button[data-move-down]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const up = btn.hasAttribute("data-move-up");
-      const idx = Number(up ? btn.dataset.moveUp : btn.dataset.moveDown);
-      const next = idx + (up ? -1 : 1);
-      if (next < 0 || next >= m) return;
-      const copy = [...state.orderedSubjects];
-      [copy[idx], copy[next]] = [copy[next], copy[idx]];
-      commitRankChange(copy, next, up ? "move-up" : "move-down");
-    });
-  });
-
-  if (!expired) {
-    listEl.querySelectorAll("li.rank-row[draggable='true']").forEach((row) => {
-      row.addEventListener("dragstart", (e) => {
-        if (e.target && e.target.closest("select, button")) {
-          e.preventDefault();
-          return;
-        }
-        dragSourceIdx = Number(row.dataset.index);
-        row.classList.add("rank-row--dragging");
-        if (e.dataTransfer) {
-          e.dataTransfer.effectAllowed = "move";
-          e.dataTransfer.setData("text/plain", String(dragSourceIdx));
-        }
-      });
-      row.addEventListener("dragover", (e) => {
-        if (dragSourceIdx === null) return;
-        e.preventDefault();
-        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-        row.classList.add("rank-row--dragover");
-      });
-      row.addEventListener("dragleave", () => {
-        row.classList.remove("rank-row--dragover");
-      });
-      row.addEventListener("drop", (e) => {
-        e.preventDefault();
-        row.classList.remove("rank-row--dragover");
-        const targetIdx = Number(row.dataset.index);
-        if (dragSourceIdx === null || Number.isNaN(targetIdx) || dragSourceIdx === targetIdx) {
-          dragSourceIdx = null;
-          return;
-        }
-        const copy = [...state.orderedSubjects];
-        const [moved] = copy.splice(dragSourceIdx, 1);
-        copy.splice(targetIdx, 0, moved);
-        dragSourceIdx = null;
-        commitRankChange(copy, targetIdx, "rank-idx");
-      });
-      row.addEventListener("dragend", () => {
-        dragSourceIdx = null;
-        row.classList.remove("rank-row--dragging");
-        listEl.querySelectorAll(".rank-row--dragover").forEach((el) => el.classList.remove("rank-row--dragover"));
-      });
-    });
-  }
 
   const check = validateRankOrder();
   const badge = $("rankValidityBadge");
@@ -2784,6 +2792,7 @@ async function handleSignOut() {
 }
 
 function wireEvents() {
+  wireRankMovement();
   $("btnDismissPortalAlert").addEventListener("click", clearAlert);
   $("btnGoogleSignIn").addEventListener("click", handleGoogleSignIn);
   $("btnSignOut").addEventListener("click", handleSignOut);

@@ -59,31 +59,22 @@
     <!-- STAGE 1: COLLECTING CHOICES                                       -->
     <!-- ================================================================= -->
     <div id="stage1Workspace" class="stage-workspace">
-      <div class="stage-head">
+      <div class="stage-head collection-head">
         <div class="stage-head__title-group">
           <h2 id="setupHeading" class="stage-head__title">1. Collect choices</h2>
           <p id="setupSummaryLine" class="setup-panel__sub" hidden></p>
         </div>
-        <button id="btnReviewDemand" type="button" class="btn btn--sm" hidden>Review demand</button>
+        <div id="collectionTabs" class="tab-bar" role="tablist" aria-label="Collect choices">
+          <button id="btnSourcePortal" class="tab-btn" type="button" role="tab" aria-controls="s1PortalPanel" aria-selected="true">Student portal</button>
+          <button id="btnSourceFile" class="tab-btn" type="button" role="tab" aria-controls="s1FilePanel" aria-selected="false" tabindex="-1">Import file</button>
+          <button id="btnS1Repeaters" class="tab-btn" type="button" role="tab" aria-controls="s1RepeatersPanel" aria-selected="false" tabindex="-1">Repeaters &amp; exclusions<span id="s1AdjustmentCount"></span></button>
+          <button id="btnS1Offerings" class="tab-btn" type="button" role="tab" aria-controls="s1OfferingsPanel" aria-selected="false" tabindex="-1">Class offerings</button>
+          <button id="btnReviewDemand" class="tab-btn" type="button" role="tab" aria-controls="s1PreviewSection" aria-selected="false" tabindex="-1">Demand summary</button>
+        </div>
       </div>
 
-      <!-- Panel 1A: Source Mode Switch (Import file vs Student portal) -->
-      <section class="setup-panel choices-source" aria-labelledby="s1SourceHeading">
-        <div class="setup-panel__bar">
-          <div class="setup-panel__heading portal-head-row">
-            <h2 id="s1SourceHeading" tabindex="-1">Student choices</h2>
-            <div class="mode-toggle" role="group" aria-label="Choice source">
-              <button id="btnSourceFile" type="button" class="mode-toggle__btn" aria-pressed="true">Import file</button>
-              <button id="btnSourcePortal" type="button" class="mode-toggle__btn" aria-pressed="false">Student portal</button>
-            </div>
-          </div>
-          <div id="s1PortalModeBar" class="run-footer__actions" hidden>
-            <span id="s1PortalModeTag" class="tag">Simulator</span>
-            <button type="button" class="btn btn--ghost btn--sm" data-open-portal-settings>Portal settings</button>
-          </div>
-        </div>
-
-        <!-- Source Mode A: Import file -->
+      <section id="s1FilePanel" class="setup-panel choices-source" role="tabpanel" aria-labelledby="btnSourceFile" hidden>
+        <h2>Import student choices</h2>
         <div id="s1SourceFilePane" class="source-pane">
           <label id="choicesDropzone" class="dropzone" for="choicesFileInput">
             <span class="dropzone__copy">
@@ -107,9 +98,17 @@
             </div>
           </div>
         </div>
+      </section>
 
-        <!-- Source Mode B: Student portal -->
-        <div id="s1SourcePortalPane" class="source-pane" hidden>
+      <section id="s1PortalPanel" class="setup-panel choices-source" role="tabpanel" aria-labelledby="btnSourcePortal">
+        <div class="setup-panel__bar">
+          <h2>Schedule &amp; submissions</h2>
+          <div id="s1PortalModeBar" class="run-footer__actions">
+            <span id="s1PortalModeTag" class="tag">Simulator</span>
+            <button type="button" class="btn btn--ghost btn--sm" data-open-portal-settings>Portal settings</button>
+          </div>
+        </div>
+        <div id="s1SourcePortalPane" class="source-pane">
           <div class="portal-roster-bar">
             <label id="portalRosterDropzone" class="dropzone dropzone--compact" for="portalRosterFileInput" title="Accepts plain namelists, Master Marksheets (marks stripped), or ranked choice files">
               <span class="dropzone__copy dropzone__copy--inline">
@@ -269,14 +268,22 @@
             </div>
           </div>
         </div>
+      </section>
 
-        <!-- Repeaters & Exclusions (shared across file and portal modes) -->
-        <details id="repeatersDisclosure" class="disclosure">
-          <summary class="repeaters-summary">
-            <span>Repeaters &amp; exclusions</span>
-            <span id="repeatersSummaryBadges" class="file-meta"></span>
-          </summary>
-          <div class="disclosure__body repeaters-grid">
+      <section id="s1RepeatersPanel" class="setup-panel" role="tabpanel" aria-labelledby="btnS1Repeaters" hidden>
+        <div class="setup-panel__bar">
+          <h2>Cohort adjustments</h2>
+          <div id="repeatersSummaryBadges" class="file-meta" aria-live="polite"></div>
+        </div>
+        <div id="s1RepeatersEmpty" class="empty-state empty-state--inline">
+          <h3>No students loaded yet</h3>
+          <p class="empty-state__desc">Load a roster or student choices to exclude F3 students or add F4 repeaters.</p>
+          <div class="empty-state__actions">
+            <button type="button" class="btn" data-collection-tab="btnSourcePortal">Student portal</button>
+            <button type="button" class="btn" data-collection-tab="btnSourceFile">Import file</button>
+          </div>
+        </div>
+        <div id="s1RepeatersGrid" class="repeaters-grid" hidden>
             <!-- F3 Repeaters / Excluded Students -->
             <div class="repeaters-col">
               <div class="s2-builder-head">
@@ -409,21 +416,18 @@
                 </table>
               </div>
             </div>
-          </div>
-        </details>
+        </div>
       </section>
 
-      <!-- Panel 1B: Full Class Offerings & Caps (inherited by Student Portal and Stage 2) -->
-      <section class="setup-panel offerings-panel" aria-labelledby="s1OfferingsHeading">
+      <section id="s1OfferingsPanel" class="setup-panel offerings-panel" role="tabpanel" aria-labelledby="btnS1Offerings" hidden>
         <div class="setup-panel__bar">
           <div class="setup-panel__heading portal-head-row">
-            <h2 id="s1OfferingsHeading" tabindex="-1">Class offerings</h2>
+            <h2 id="s1OfferingsHeading">Classes &amp; capacity</h2>
             <div id="s1OfferingsSummaryMeta" class="file-meta" aria-live="polite"></div>
             <span id="portalSubjectDriftBadge" class="tag tag--backup" hidden>Unpublished subject change</span>
           </div>
           <div class="run-footer__actions">
             <button id="btnResetSuggested" type="button" class="btn btn--sm btn--ghost">Reset defaults</button>
-            <button id="btnToggleOfferings" type="button" class="btn btn--sm" aria-controls="configBand" aria-expanded="true">Collapse</button>
           </div>
         </div>
 
@@ -516,11 +520,10 @@
         </div>
       </section>
 
-      <!-- Panel 1C: Shared Choice & Demand Preview -->
-      <section id="s1PreviewSection" class="setup-panel" aria-labelledby="s1PreviewHeading">
+      <section id="s1PreviewSection" class="setup-panel" role="tabpanel" aria-labelledby="btnReviewDemand" hidden>
         <div class="setup-panel__bar">
           <div class="setup-panel__heading">
-            <h2 id="s1PreviewHeading" tabindex="-1">Choice &amp; demand summary</h2>
+            <h2>Choice &amp; demand summary</h2>
           </div>
           <div id="capacityCheckMeta" class="file-meta" aria-live="polite"></div>
         </div>
@@ -530,7 +533,9 @@
           <h3 id="emptyHeading">No choices loaded yet</h3>
           <p id="emptyDesc" class="empty-state__desc">Import a preferences file, pull submissions from the Student portal, or load the sample cohort.</p>
           <div class="empty-state__actions">
-            <button id="btnLoadSampleEmpty" type="button" class="btn">Load sample</button>
+            <button type="button" class="btn" data-collection-tab="btnSourcePortal">Student portal</button>
+            <button type="button" class="btn" data-collection-tab="btnSourceFile">Import file</button>
+            <button id="btnLoadSampleEmpty" type="button" class="btn btn--ghost">Load sample</button>
           </div>
         </div>
 
@@ -608,14 +613,12 @@
             </div>
           </details>
         </div>
-
-        <div class="run-footer">
-          <span id="s1ForwardMeta" class="run-footer__meta">Load ranked choices to continue</span>
-          <div class="run-footer__actions">
-            <button id="btnContinueStage2" type="button" class="btn btn--primary" disabled>Next → Plan &amp; allocate</button>
-          </div>
-        </div>
       </section>
+
+      <div id="s1NextStep" class="run-footer" hidden>
+        <span id="s1ForwardMeta" class="run-footer__meta"></span>
+        <button id="btnContinueStage2" type="button" class="btn btn--primary" disabled>Next → Plan &amp; allocate</button>
+      </div>
     </div><!-- /#stage1Workspace -->
 
     <!-- ================================================================= -->
