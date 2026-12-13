@@ -41,7 +41,7 @@ module.exports = async function studentRecovery(page) {
   for (const [id, value] of inputs) await page.selectOption("#" + id, value);
   await page.check("#s1ParentDiscussedCheck");
   await reloadDraft();
-  assert.match(await page.innerText("#s1DraftNotice"), /ranking, maths, external 3rd, external 4th/);
+  assert.equal(await page.locator("#s1DraftNotice").count(), 0);
   const desired = await selection();
   const list = page.locator("#rankList");
   assert.equal(await list.getByRole("listitem").count(), initial.length - inputs.length);

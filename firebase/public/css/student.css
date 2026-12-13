@@ -980,15 +980,6 @@ a {
   color: var(--color-ink-2);
 }
 
-.rank-tier-banner--reduced .rank-tier-banner__text {
-  color: var(--color-accent-deep);
-  font-weight: 600;
-}
-
-.rank-tier-banner__text {
-  min-width: 0;
-}
-
 .rank-list {
   list-style: none;
   margin: 0;

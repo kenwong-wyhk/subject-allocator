@@ -151,13 +151,44 @@ module.exports = async function annualSelection(page, advance) {
   await checkPrimary(2);
   await student.selectOption("#ext3Select", "");
   await checkPrimary(2);
-  await student.selectOption("#electiveCombination", "main");
-  await checkPrimary(3);
+  const originalMath = await student.inputValue("#mathModuleSelect");
+  const checkReset = async (math = "M2") => {
+    assert.equal(await student.inputValue("#electiveCombination"), "main");
+    for (const selector of ["#ext3Select", "#ext4Select"]) {
+      assert.equal(await student.inputValue(selector), "");
+      assert.ok(await student.isHidden(selector));
+    }
+    assert.equal(await student.inputValue("#mathModuleSelect"), math);
+    assert.deepEqual(await ranking(), original);
+    await checkPrimary(3);
+  };
+  // Reset a pending combination and a reordered list, keeping the maths choice.
+  await student.selectOption("#mathModuleSelect", "M2");
+  await rankAt(0).dragTo(rankAt(2));
+  assert.notDeepEqual(await ranking(), original);
+  await student.click("#btnResetDefaultOrder");
+  await checkReset();
+  await student.selectOption("#electiveCombination", "third");
+  await student.selectOption("#ext3Select", "Music");
+  await student.click("#btnResetDefaultOrder");
+  await checkReset();
+  await student.reload();
+  await student.waitForSelector("#electiveCombination");
+  await checkReset();
+  await student.selectOption("#mathModuleSelect", originalMath);
   await student.selectOption("#electiveCombination", "fourth");
   await checkPrimary(3);
   assert.deepEqual(await ranking(), original);
   await student.selectOption("#ext4Select", "VA");
   await submit();
+  assert.match(await student.innerText("#s1ReceiptMeta"), /VA/);
+  // A reset is local until the next submission. Preserve the saved receipt.
+  await student.click("#btnResetDefaultOrder");
+  await checkReset(originalMath);
+  assert.equal(await student.innerText("#s1SubmitHelper"), "Unsaved changes");
+  await student.reload();
+  await student.waitForSelector("#electiveCombination");
+  await checkReset(originalMath);
   assert.match(await student.innerText("#s1ReceiptMeta"), /VA/);
   await advance("2026-11-21T17:00:00+08:00");
   await student.reload();

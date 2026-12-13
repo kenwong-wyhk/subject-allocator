@@ -1374,14 +1374,6 @@ export function describePrimaryHighlight(external3rd, config = null, offeredCoun
   const tierLabel = `Top ${primaryCount}`;
   const ext4Suffix = ext4 ? `, External 4th: ${ext4}` : "";
 
-  const rankerCaption = ext3
-    ? `${ext3} outside school (1 free block)`
-    : ext4
-      ? `External 4th: ${ext4}`
-      : hasReserve
-        ? `${reserveRange} are backups`
-        : "";
-
   const dividerLabel = `Backup choices (${reserveRange})`;
   const dividerExtLabel = ext3
     ? `External 3rd: ${ext3}`
@@ -1403,7 +1395,6 @@ export function describePrimaryHighlight(external3rd, config = null, offeredCoun
     hasReserve,
     pillLabel,
     tierLabel,
-    rankerCaption,
     dividerLabel,
     dividerExtLabel,
     receiptLoadLabel,
@@ -1613,24 +1604,6 @@ function renderStage1Ranker({
   $("btnSubmitStage1").hidden = expired;
   state.stage1OptionsDirty = optionsChanged(currentChoices()) ||
     s1ConsentCheck.checked !== Boolean(state.submission?.parentDiscussed);
-  const notice = $("s1DraftNotice");
-  if (notice) {
-    const restored = [];
-    if (!preserveInProgress && !expired) {
-      if (state.stage1Dirty) restored.push("ranking");
-      if (draftOptions && state.stage1OptionsDirty) {
-        const choices = currentChoices();
-        if (choices.pendingCombination) restored.push("elective combination");
-        if (choices.mathModule !== savedMath) restored.push("maths");
-        if (choices.external3rd !== savedExt3) restored.push("external 3rd");
-        if (choices.external4th !== savedExt4) restored.push("external 4th");
-      }
-    }
-    notice.hidden = !restored.length;
-    notice.textContent = restored.length
-      ? `Restored your draft from this device (${restored.join(", ")}). Review and save your choices.`
-      : "";
-  }
   // Only persist after the selectors belong to this student and have been
   // checked against the current options. Clean snapshots help decode old ranks.
   if (!expired && (state.stage1Dirty || state.stage1OptionsDirty ||
@@ -1693,7 +1666,6 @@ function moveRank(from, index) {
   const order = [...state.orderedSubjects];
   const [subject] = order.splice(from, 1);
   order.splice(index, 0, subject);
-  if ($("s1DraftNotice")) $("s1DraftNotice").hidden = true;
   state.orderedSubjects = order;
   const offered = normalizeOfferedSubjects(state.config.offeredSubjects);
   const savedOrder = decodeSubmissionOrder(state.submission, offered) || offered;
@@ -1812,13 +1784,7 @@ function renderRankRows() {
       : `${info.primaryCount} in-school electives`;
   }
 
-  const tierBanner = $("rankTierBanner");
-  if (tierBanner) {
-    tierBanner.classList.toggle("rank-tier-banner--reduced", info.hasExternal3rd);
-    $("rankTierPill").textContent = info.pillLabel;
-    $("rankTierCaption").textContent = info.rankerCaption;
-    $("rankTierCaption").hidden = !info.rankerCaption;
-  }
+  if ($("rankTierPill")) $("rankTierPill").textContent = info.pillLabel;
 
   if ($("rankMoveHint")) $("rankMoveHint").hidden = expired;
 
@@ -2833,19 +2799,18 @@ function wireEvents() {
   });
 
   function updateOptionsDirty() {
-    if ($("s1DraftNotice")) $("s1DraftNotice").hidden = true;
     state.stage1OptionsDirty = optionsChanged(currentChoices()) ||
       $("s1ParentDiscussedCheck").checked !== Boolean(state.submission?.parentDiscussed);
     persistCurrentDraft();
     updateChoiceStatus();
   }
+  function selectCombination(choice) {
+    if (choice !== "third") $("ext3Select").value = "";
+    if (choice !== "fourth") $("ext4Select").value = "";
+    showCombination(false, choice);
+  }
   $("electiveCombination")?.addEventListener("change", event => {
-    const choice = event.target.value;
-    for (const [id, value] of [["ext3Select", "third"], ["ext4Select", "fourth"]]) {
-      const el = $(id);
-      el.parentElement.hidden = choice !== value;
-      if (el.parentElement.hidden) el.value = "";
-    }
+    selectCombination(event.target.value);
     updateOptionsDirty();
     renderRankRows();
   });
@@ -2869,11 +2834,11 @@ function wireEvents() {
   });
 
   $("btnResetDefaultOrder").addEventListener("click", () => {
-    if ($("s1DraftNotice")) $("s1DraftNotice").hidden = true;
     state.orderedSubjects = normalizeOfferedSubjects(state.config && state.config.offeredSubjects);
     const savedOrder = decodeSubmissionOrder(state.submission, state.orderedSubjects) || state.orderedSubjects;
     state.stage1Dirty = state.orderedSubjects.some((subject, i) => savedOrder[i] !== subject);
-    persistCurrentDraft();
+    if (state.config?.phase) selectCombination("main");
+    updateOptionsDirty();
     renderRankRows();
   });
   $("btnSubmitStage1").addEventListener("click", handleSubmitStage1);

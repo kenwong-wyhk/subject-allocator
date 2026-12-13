@@ -1485,8 +1485,7 @@ assert.equal(ext3Info.primaryCount, 2);
 assert.equal(ext3Info.hasExternal3rd, true);
 assert.equal(ext3Info.tierLabel, "Top 2");
 assert.equal(ext3Info.pillLabel, "Top 2 choices (External 3rd)");
-assert.ok(ext3Info.rankerCaption.includes("ERS"));
-assert.ok(ext3Info.rankerCaption.includes("1 free block"));
+assert.equal(ext3Info.ext3, "ERS");
 assert.ok(ext3Info.dividerLabel.includes("3rd to 10th"));
 assert.equal(ext3Info.dividerExtLabel, "External 3rd: ERS");
 assert.equal(ext3Info.slipPrimaryNote, "Top 2");
@@ -1503,7 +1502,7 @@ assert.equal(ext4Only.primaryCount, 3);
 assert.equal(ext4Only.hasExternal3rd, false);
 assert.equal(ext4Only.tierLabel, "Top 3");
 assert.equal(ext4Only.pillLabel, "Top 3 choices");
-assert.ok(ext4Only.rankerCaption.includes("External 4th: VA"));
+assert.equal(ext4Only.receiptLoadLabel, "Top 3 + VA (External 4th)");
 assert.ok(ext4Only.dividerLabel.includes("4th to 10th"));
 assert.equal(ext4Only.slipPrimaryNote, "Top 3");
 assert.equal(classifyRankRow(3, ext4Only.primaryCount).isPrimary, true);
@@ -1513,7 +1512,7 @@ assert.equal(classifyRankRow(4, ext4Only.primaryCount).isReserve, true);
 const restored = describePrimaryHighlight("None", {{}}, 10, "");
 assert.equal(restored.primaryCount, 3);
 assert.equal(restored.tierLabel, "Top 3");
-assert.ok(restored.rankerCaption.includes("4th to 10th"));
+assert.ok(restored.dividerLabel.includes("4th to 10th"));
 
 // Both External 3rd + External 4th -> Top 2 highlighted, both noted in receipt
 const bothExt = describePrimaryHighlight("Music", {{}}, 10, "VA");
@@ -1554,7 +1553,9 @@ console.log("NODE_PRIMARY_HIGHLIGHT_OK");
 
         # 2. Static markup, CSS classes, and interactive event wiring checks
         stu_html = (REPO_ROOT / "firebase" / "public" / "index.html").read_text(encoding="utf-8")
-        for tok in ("rankTierBanner", "rankTierPill", "rankTierCaption", "ext3Select", "ext4Select", "rankList"):
+        for tok in ("s1DraftNotice", "rankTierCaption", "Choose Music, ERS or PE"):
+            self.assertNotIn(tok, stu_html)
+        for tok in ("rankTierBanner", "rankTierPill", "ext3Select", "ext4Select", "rankList"):
             self.assertIn(tok, stu_html)
 
         stu_css = (REPO_ROOT / "firebase" / "public" / "css" / "student.css").read_text(encoding="utf-8")
