@@ -1,7 +1,7 @@
 // Standalone annual selection workflow on the local simulator.
 const assert = require("node:assert/strict");
 
-module.exports = async function annualSelection(page) {
+module.exports = async function annualSelection(page, advance) {
   page.on("dialog", dialog => dialog.accept());
   const click = selector => page.locator(selector).click();
   const action = async (path, task) => {
@@ -14,11 +14,16 @@ module.exports = async function annualSelection(page) {
     data: { seed_sample: true, include_results: false, include_final: false },
   });
   assert.ok(reset.ok());
+  await advance("2026-10-10T08:00:00+08:00");
   await page.goto("/");
   await click("#btnSourcePortal");
-  await page.selectOption("#collectionStage", "form_a");
+  assert.equal(await page.locator("#collectionStage, #portalStageSelect").count(), 0);
+  await page.fill("#portalS1DeadlineInput", "2026-11-20T17:00");
+  await page.fill("#officialDeadline", "2027-05-21T17:00");
+  await page.fill("#appealDeadline", "2027-07-31T17:00");
   const opened = await action("portal/push-config", () => click("#btnPortalPushConfigOnly"));
   assert.equal(opened.config.stage, "form_a");
+  assert.match(opened.config.officialDeadline, /^2027-05-21T09:00/);
   const { schoolYear, offeredSubjects } = opened.config;
   const student = await page.context().newPage();
   await student.setViewportSize({ width: 390, height: 844 });
@@ -36,9 +41,42 @@ module.exports = async function annualSelection(page) {
   await student.selectOption("#ext4Select", "VA");
   await submit();
   assert.match(await student.innerText("#s1ReceiptMeta"), /VA/);
-  await page.selectOption("#collectionStage", "form_b");
-  await action("portal/push-config", () => click("#btnPortalPushConfigOnly"));
-  await visit();
+  await advance("2026-11-21T17:00:00+08:00");
+  await student.reload();
+  await student.waitForSelector("#s1ReceiptBanner");
+  assert.ok(await student.isDisabled("#btnSubmitStage1"));
+  await action("portal/pull-stage1", () => click("#btnPortalPullStage1"));
+  await click("#btnContinueStage2");
+  const trial = await action("solve", () => click("#btnRunOptimize"));
+  assert.equal(trial.scenarios[0].allocation_mode, "cohort_satisfaction");
+  assert.ok(await page.isHidden("#publishTimetables"));
+  async function report(ext) {
+    const [file] = await Promise.all([page.waitForEvent("download"), click("#schoolReport")]);
+    assert.equal(await file.failure(), null);
+    assert.ok(file.suggestedFilename().endsWith(ext));
+  }
+  await report(".xlsx");
+  await advance("2027-01-20T12:00:00+08:00");
+  await click("#btnToggleSetup");
+  const importMarks = () => action("parse-order", () => page.setInputFiles("#orderFileInput", {
+    name: "priority.csv", mimeType: "text/csv",
+    buffer: Buffer.from(["ID," + offeredSubjects.join(","), ...[1, 2, 3].map(i =>
+      "26000" + i + "," + offeredSubjects.map(() => 4 - i).join(","))].join("\n")),
+  }));
+  await importMarks();
+  await page.waitForSelector("#btnClearOrder:enabled");
+  const january = await action("solve", () => click("#btnRunOptimize"));
+  assert.equal(january.scenarios[0].allocation_mode, "strict_merit");
+  await report(".zip");
+  await action("portal/publish-round1", () => click("#publishTimetables"));
+  await student.reload();
+  await student.waitForSelector("#resultsPanel");
+  await advance("2027-05-01T00:00:00+08:00");
+  await student.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await student.waitForSelector("#electiveCombination");
+  await page.reload();
+  await click("#btnStage1");
+  await click("#btnSourcePortal");
   assert.equal(await student.inputValue("#electiveCombination"), "main");
   assert.ok(await student.isHidden("#s1ReceiptBanner"));
   await submit();
@@ -50,6 +88,7 @@ module.exports = async function annualSelection(page) {
     });
     assert.ok(reply.ok(), await reply.text());
   }
+  await advance("2027-07-10T10:00:00+08:00");
   const data = await action("portal/pull-stage1", () => click("#btnPortalPullStage1"));
   assert.equal(data.submitted_count, 3);
   assert.equal(data.cohort.selection_phase, "form_b");
@@ -58,26 +97,30 @@ module.exports = async function annualSelection(page) {
   assert.equal(await page.getAttribute("#btnModeMerit", "aria-pressed"), "true");
   await click("#btnRunOptimize");
   await page.waitForSelector('#globalAlertMessage:has-text("F.3")');
-  const csv = ["ID," + offeredSubjects.join(","), ...[1, 2, 3].map(i =>
-    "26000" + i + "," + offeredSubjects.map(() => 4 - i).join(","))].join("\n");
-  await action("parse-order", () => page.setInputFiles("#orderFileInput", {
-    name: "order.csv", mimeType: "text/csv", buffer: Buffer.from(csv),
-  }));
+  await importMarks();
   await page.waitForSelector("#btnClearOrder:enabled");
   const result = await action("solve", () => click("#btnRunOptimize"));
   assert.equal(result.scenarios[0].allocation_mode, "strict_merit");
+  await report(".zip");
+  const released = await action("portal/publish-round1", () => click("#publishTimetables"));
+  assert.equal(released.stage, "allocated");
   await click("#btnProceedStage2");
   await page.waitForSelector("#s2AppealsBand");
-  const released = await action("portal/publish-round1", () => click("#btnPortalPublishRound1"));
-  assert.equal(released.stage, "allocated");
-  await page.waitForSelector("#btnOpenFormC");
-  const change = await action("portal/push-config", () => click("#btnOpenFormC"));
-  assert.equal(change.config.stage, "form_c");
+  const view = await page.context().newPage();
+  await view.goto("/student?student=260001");
+  await view.waitForSelector("#appealPanel");
+  await advance("2027-08-01T10:00:00+08:00");
+  await view.reload();
+  await view.waitForSelector("#resultsPanel");
+  assert.ok(await view.isHidden("#appealPanel"));
   await click("#btnStage4");
   assert.ok(await page.isDisabled("#btnS2PrioMax"));
   const final = await action("stage2/solve", () => click("#btnS2RunOptimize"));
   assert.equal(final.appeal_priority_mode, "merit_priority");
   await click("#btnProceedStage5");
+  const [classFiles] = await Promise.all([page.waitForEvent("download"), click("#finalClassReports")]);
+  assert.equal(await classFiles.failure(), null);
+  assert.equal(classFiles.suggestedFilename(), "Confirmed_allocation_by_class.zip");
   const confirmation = await action("portal/publish-final", () => click("#btnPortalPublishFinal"));
   assert.equal(confirmation.stage, "completed");
   console.log("School cycle from the desktop controls through merit allocation and confirmation passed.");

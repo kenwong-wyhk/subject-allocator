@@ -12,12 +12,15 @@ Double-click `Start Subject Allocator.bat` to start the local server on port `87
 
 ## Annual subject selection
 
-Deploying the portal leaves the current collection window and deadline in place. A teacher chooses when to switch forms. The original single-round windows remain available under **Legacy choices**, **Legacy results**, **Legacy appeals** and **Legacy final**.
+In **1. Choices → Student portal**, check the school year and subjects, enter the three Hong Kong deadlines, and use **Save roster & dates**. If the roster is already on the portal, use **Save deadlines**. The school year determines both opening dates. The portal follows the calendar with the desktop app closed. Deploying the software alone leaves existing collections unchanged.
 
-1. In **1. Choices → Student portal**, check the school year and subject order. Under **Selection window**, choose **Form A · Mock choices** or start with **Form B · Official choices** if the mock exercise is complete. Set a Hong Kong deadline. Use **Push roster & open** for a new roster and leave **Include file choices** off unless importing responses intentionally. Use **Open & save** if the roster is already online.
-2. After the deadline, leave that form selected and use **Pull choices**. Generate the allocation in Stage 2 and publish the mock results in Stage 3. Students submit Form B separately. The order of subjects is fixed for the year.
-3. For July revisions, open **Form B · Amendments** and set its deadline. Pull again to apply amendments while retaining the original Form B submissions. Load F.3 marks or subject priorities locally, generate the official allocation with three blocks, and publish the July allocation in Stage 3.
-4. In Stage 3 set the change deadline and select **Open Form C**. After the deadline, use **Pull Form C requests**. Check all decisions in Stage 4, then publish the confirmed allocation in Stage 5.
+1. **October and November** — Mock choices open on 1 October. Students can revise their ranking until the mock deadline.
+2. **November** — Use **Pull choices**, then **Estimate staffing** without a marksheet. The staffing workbook lists group numbers by block, enrolment and capacity without student names. Use it to discuss staffing with management. The preference trial stays local.
+3. **January** — With the mock choices loaded, import mid-year marks or ranks. Generate and review the mock allocation and publish it to students. Download **Class reports** and share each form teacher’s own workbook.
+4. **May** — A fresh official ranking opens on 1 May. Students can still refer to published mock results. Mock choices never carry over. Pull the official choices after the deadline.
+5. **July** — Import the approved academic marks or ranks for the year. Generate, review and publish the allocation and download the class reports. Publication opens appeals automatically until the appeal deadline. Pull appeals in Stage 3, review decisions in Stage 4 and publish the confirmed timetables in Stage 5.
+
+Students can read only their own results. The class ZIP contains separate workbooks and stays on the teacher’s computer. Share only the corresponding class file with each teacher. Save the committee workfile before closing the desktop app.
 
 Official places and changes require academic merit priority. The ICT formula is **4 × Computer Literacy + English + Mathematics**. Students can take three main electives, two main electives plus one external third, or three main electives plus one external fourth. VA is an external fourth elective only. Music, ERS and PE can be external third or fourth electives.
 

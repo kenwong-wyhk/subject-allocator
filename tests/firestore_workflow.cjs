@@ -204,9 +204,16 @@ module.exports = async function firestoreWorkflow(page, host) {
   // All three school forms use the same year and roster, with separate records.
   const prefix = "selection/" + seed.config.schoolYear + "/";
   const readForm = form => read(prefix + form + "/" + id);
-  await configure("form_a");
+  const schedule = (stage, may = false, expired = false) => {
+    const at = minutes => new Date(Date.now() + minutes * 60000);
+    return write("config/public", {
+      ...seed.config, stage, mockOpens: at(-60), stage1Deadline: at(may ? -35 : 10),
+      officialOpens: at(may ? -15 : 20), officialDeadline: at(expired ? -5 : 30), stage2Deadline: at(60),
+    });
+  };
+  await schedule("form_a");
   await open("#stage1Panel");
-  assert.match(await page.innerText("#stageBannerTitle"), /Form A/);
+  assert.match(await page.innerText("#stageBannerTitle"), /Mock choices/);
   assert.ok(await page.isHidden("#s1ReceiptBanner"));
   await page.selectOption("#electiveCombination", "third");
   await page.selectOption("#ext3Select", "Music");
@@ -219,7 +226,7 @@ module.exports = async function firestoreWorkflow(page, host) {
   await configure("mock_results");
   await open("#resultsPanel");
   assert.match(await page.innerText("#stageBannerTitle"), /Mock/);
-  await configure("form_b");
+  await schedule("mock_results", true);
   await open("#stage1Panel");
   assert.ok(await page.isVisible("#resultsPanel"));
   assert.ok(await page.isHidden("#s1ReceiptBanner"));
@@ -232,6 +239,19 @@ module.exports = async function firestoreWorkflow(page, host) {
   const may = await readForm("formB");
   assert.equal(may.fields.external4th.stringValue, "VA");
   assert.deepEqual(await readForm("formA"), mock);
+  await schedule("mock_results", true, true);
+  const blocked = await page.evaluate(async ({ prefix, id }) => {
+    const { sdk, db } = window.emulatorTest;
+    const ref = sdk.doc(db, prefix + "formB", id);
+    const prior = (await sdk.getDoc(ref)).data();
+    return Promise.all(["formA", "formB", "amendments"].map(async name => {
+      try {
+        await sdk.setDoc(sdk.doc(db, prefix + name, id), { ...prior, updatedAt: sdk.serverTimestamp() });
+        return "allowed";
+      } catch (err) { return err.code; }
+    }));
+  }, { prefix, id });
+  assert.deepEqual(blocked, Array(3).fill("permission-denied"));
   await configure("amendment");
   await open("#stage1Panel");
   assert.equal(await page.inputValue("#ext4Select"), "VA");
@@ -266,9 +286,9 @@ module.exports = async function firestoreWorkflow(page, host) {
   await configure("allocated");
   await open("#resultsPanel");
   assert.ok(await page.isHidden("#appealPanel"));
-  await configure("form_c");
+  await schedule("allocated", true, true);
   await open("#appealPanel");
-  assert.match(await page.innerText("#stageBannerTitle"), /Form C/);
+  assert.match(await page.innerText("#stageBannerTitle"), /appeals/);
   await page.selectOption("#appealDropSelect", { index: 1 });
   await page.selectOption("#appealAddSelect", { index: 1 });
   await page.fill("#appealNoteInput", note);
@@ -280,6 +300,6 @@ module.exports = async function firestoreWorkflow(page, host) {
   await open("#resultsPanel");
   assert.ok(await page.isHidden("#appealPanel"));
   assert.match(await page.innerText("#stageBannerTitle"), /Confirmed/);
-  console.log("Annual Form A, mock release, Form B, amendments, July allocation, Form C and confirmation passed.");
+  console.log("Scheduled mock, official, appeal and confirmation flows plus legacy amendments passed.");
   console.log("Firestore emulator passed student saves, 1–20 subjects, staff imports, privacy, appeals and audit logs.");
 };

@@ -131,34 +131,28 @@
                 <input id="portalIncludeChoicesCheck" type="checkbox" disabled>
                 <span>Include file choices</span>
               </label>
-              <button id="btnPortalPushRoster" type="button" class="btn" title="Upload active student names, classes, and emails (no marks or ranks)">Push roster &amp; open</button>
+              <button id="btnPortalPushRoster" type="button" class="btn" title="Upload active student names, classes, and emails (no marks or ranks)">Save roster &amp; dates</button>
             </div>
           </div>
 
           <div class="portal-settings-row">
             <div class="field">
-              <label class="field__label" for="collectionStage">Selection window</label>
-              <select id="collectionStage" class="select" aria-describedby="phaseHelp">
-                <optgroup label="School selection cycle">
-                  <option value="form_a">Form A · Mock choices</option>
-                  <option value="mock_results">Mock results</option>
-                  <option value="form_b">Form B · Official choices</option>
-                  <option value="amendment">Form B · Amendments</option>
-                  <option value="allocated">July allocation</option>
-                  <option value="form_c">Form C · Subject changes</option>
-                  <option value="completed">Confirmed allocation</option>
-                </optgroup>
-                <option value="closed">Closed</option>
-                <option value="stage1_open">Legacy choices</option>
-                <option value="round1_published">Legacy results</option>
-                <option value="stage2_open">Legacy appeals</option>
-                <option value="final_published">Legacy final</option>
-              </select>
+              <label class="field__label" for="portalS1DeadlineInput">Mock deadline · HKT</label>
+              <input id="portalS1DeadlineInput" class="input" type="datetime-local" required>
             </div>
             <div class="field">
-              <label class="field__label" for="portalS1DeadlineInput">Deadline (HKT)</label>
-              <input id="portalS1DeadlineInput" class="input" type="datetime-local">
+              <label class="field__label" for="officialDeadline">Official deadline · HKT</label>
+              <input id="officialDeadline" class="input" type="datetime-local" required>
             </div>
+            <div class="field">
+              <label class="field__label" for="appealDeadline">Appeal deadline · HKT</label>
+              <input id="appealDeadline" class="input" type="datetime-local" required>
+            </div>
+            <button id="btnPortalPushConfigOnly" type="button" class="btn">Save deadlines</button>
+            <button id="btnPortalRefreshStatus" type="button" class="btn btn--ghost">Refresh</button>
+          </div>
+          <p id="phaseHelp" class="field__helper" aria-live="polite"></p>
+          <div class="portal-settings-row">
             <div class="field portal-field--grow">
               <label class="field__label" for="portalAnnouncementInput">Banner notice (optional)</label>
               <input id="portalAnnouncementInput" class="input" type="text" maxlength="600" placeholder="Submit choices before Friday 5:00 pm">
@@ -167,11 +161,7 @@
               <input id="portalAskMathCheck" type="checkbox" checked>
               <span>Math module (M1/M2)</span>
             </label>
-            <button id="btnPortalPushConfigOnly" type="button" class="btn">Open &amp; save</button>
-            <button id="btnPortalRefreshStatus" type="button" class="btn btn--ghost">Refresh</button>
           </div>
-
-          <p id="phaseHelp" class="field__helper" aria-live="polite"></p>
 
           <!-- Live Progress KPIs -->
           <div id="portalKpiRow" class="kpi-row kpi-row--five"></div>
@@ -815,6 +805,8 @@
             <p id="optimalityNote" class="optimality-note"></p>
           </div>
           <div class="export-bar">
+            <button id="schoolReport" class="btn" type="button" hidden>Class reports</button>
+            <button id="publishTimetables" class="btn btn--primary" type="button" hidden>Publish results</button>
             <button id="btnDownloadXlsx" type="button" class="btn">Excel (.xlsx)</button>
             <button id="btnDownloadZip" type="button" class="btn">CSV (.zip)</button>
             <button id="btnDownloadStudentsCsv" type="button" class="btn btn--ghost">Students</button>
@@ -1119,7 +1111,7 @@
             <h3 id="releaseHeading">Release Round 1 &amp; accept appeals</h3>
             <div class="inline-controls inline-controls--wide">
               <div class="field field--flex">
-                <label class="field__label" for="portalS2DeadlineInput">Form C / appeals deadline (HKT)</label>
+                <label class="field__label" for="portalS2DeadlineInput">Appeal deadline (HKT)</label>
                 <input id="portalS2DeadlineInput" class="input" type="datetime-local">
               </div>
             </div>
@@ -1139,7 +1131,6 @@
               <span class="tag">0 portal appeals</span>
             </div>
             <div class="inline-controls">
-              <button id="btnOpenFormC" type="button" class="btn" hidden>Open Form C</button>
               <button id="btnPortalPullStage2" type="button" class="btn" disabled>Pull portal appeals</button>
               <span id="bridgeS2PullMeta" class="field__helper">Needs Round 1 baseline</span>
             </div>
@@ -1734,6 +1725,7 @@
               <span>Close appeals and show final results to students</span>
             </label>
             <div class="inline-controls">
+              <button id="finalClassReports" type="button" class="btn" hidden>Class reports (.zip)</button>
               <button id="btnPortalPublishFinal" type="button" class="btn" disabled>Publish final result</button>
                 <span id="bridgeS2PubMeta" class="field__helper" role="status">Needs Round 1 or Final result</span>
             </div>
@@ -1913,37 +1905,12 @@
               <label class="field__label" for="portalYearInput">School year</label>
               <input id="portalYearInput" class="input" type="text" value="2026-2027" placeholder="2026-2027">
             </div>
-            <div class="field">
-              <label class="field__label" for="portalStageSelect">Portal stage</label>
-              <select id="portalStageSelect" class="select" aria-describedby="phaseModalHelp">
-                <optgroup label="School selection cycle">
-                  <option value="form_a">Form A · Mock choices</option>
-                  <option value="mock_results">Mock results</option>
-                  <option value="form_b">Form B · Official choices</option>
-                  <option value="amendment">Form B · Amendments</option>
-                  <option value="allocated">July allocation</option>
-                  <option value="form_c">Form C · Subject changes</option>
-                  <option value="completed">Confirmed allocation</option>
-                </optgroup>
-                <option value="closed">Closed</option>
-                <option value="stage1_open">Legacy choices</option>
-                <option value="round1_published">Round 1 published</option>
-                <option value="stage2_open">Stage 2 appeals</option>
-                <option value="final_published">Final published</option>
-              </select>
-            </div>
           </div>
-
           <div class="inline-controls">
-            <div class="field" id="phaseDeadlineField">
-              <label class="field__label" for="phaseDeadline">Deadline (HKT)</label>
-              <input id="phaseDeadline" class="input" type="datetime-local">
-            </div>
-            <button id="btnPortalApplyStageModal" type="button" class="btn btn--sm">Update stage</button>
             <button id="btnPortalTestConnection" type="button" class="btn btn--sm">Test connection</button>
             <button id="btnPortalRefreshModal" type="button" class="btn btn--ghost btn--sm">Refresh</button>
           </div>
-          <p id="phaseModalHelp" class="field__helper" aria-live="polite"></p>
+          <p class="field__helper">Set the three deadlines in Choices → Student portal.</p>
 
           <div class="portal-settings-row">
             <div class="field portal-field--grow">

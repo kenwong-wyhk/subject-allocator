@@ -555,7 +555,7 @@ function updateHeaderStatus() {
         badge.textContent = `${part.activeAll.length} roster only`;
       } else {
         const offered = getStage1OfferedSubjects() || [];
-        badge.textContent = `${part.activeAll.length} students, ${offered.length} subj`;
+        badge.textContent = `${part.activeAll.length} student${part.activeAll.length === 1 ? "" : "s"}, ${offered.length} subj`;
       }
     } else {
       badge.textContent = "No cohort";
@@ -1744,7 +1744,7 @@ function updateStage1FormulaOffStates() {
 
 function applyOrder(orderData, { preserveFormulaOpen = false, markStale = false } = {}) {
   state.order = orderData;
-  if (orderData?.active) setAllocationMode("strict_merit");
+  if (orderData?.active || state.cohort?.scheduled) setAllocationMode("strict_merit");
   syncFormulaDraftFromOrder(state.orderFormulaDraft, orderData);
   if (markStale) {
     setStage1ResultsStale(true);
@@ -2691,7 +2691,10 @@ function renderS1DemandSummary() {
 
   if (emptyEl) emptyEl.hidden = hasRanked;
   if (contentEl) contentEl.hidden = !hasRanked;
-  if (btnCont) btnCont.disabled = !hasRanked;
+  if (btnCont) {
+    btnCont.disabled = !hasRanked;
+    btnCont.textContent = state.cohort?.scheduled ? "Continue to allocation" : "Continue to Round 1";
+  }
   $("btnReviewDemand").hidden = !hasRanked;
 
   if (!hasRanked) {
@@ -3438,7 +3441,26 @@ function updateScoringTargetLabels() {
   updateModeDescription();
 }
 
+function planningTrial() {
+  return state.cohort?.scheduled && !officialCohort() && !state.order?.active;
+}
+
+function solveLabel() {
+  if (!state.cohort?.scheduled) return "Generate 1st round result";
+  return planningTrial() ? "Estimate staffing" : officialCohort() ? "Generate July result" : "Generate mock result";
+}
+
 function updateModeDescription() {
+  $("btnModeMerit").closest(".field").hidden = Boolean(state.cohort?.scheduled);
+  $("r1StageHeading").textContent = "2. " + solveLabel();
+  if (!state.solving) $("btnRunOptimize").textContent = solveLabel();
+  if (state.cohort?.scheduled) {
+    $("modeDescription").textContent = planningTrial()
+      ? "November planning uses preferences only. Import mid-year marks or ranks in January to generate mock results."
+      : officialCohort() ? "July uses the approved marks or ranks you import. Academic merit takes priority."
+      : "The mock allocation uses mid-year academic merit. Clear the marksheet to return to staffing estimates.";
+    return;
+  }
   const scoring = $("scoringTargetToggle").querySelector('[aria-pressed="true"]');
   const priority = state.allocationMode === "strict_merit"
     ? "Strict merit follows the priority order for each subject."
@@ -3447,7 +3469,8 @@ function updateModeDescription() {
 }
 
 function setAllocationMode(mode) {
-  if (officialCohort()) mode = "strict_merit";
+  if (state.cohort?.scheduled) mode = planningTrial() ? "cohort_satisfaction" : "strict_merit";
+  else if (officialCohort()) mode = "strict_merit";
   const changed = state.allocationMode !== mode;
   state.allocationMode = mode;
   $("btnModeCohort").setAttribute("aria-pressed", String(mode === "cohort_satisfaction"));
@@ -3504,7 +3527,7 @@ async function handleRunOptimize() {
   clearAlert();
 
   if (officialCohort() && !state.order?.active) {
-    showAlert("Academic merit required", "Load the F.3 marksheet or subject priority order for Form B.");
+    showAlert("Academic merit required", "Load the approved F.3 marksheet or subject ranks for July.");
     return;
   }
   const names = state.blockNames.map((name) => name.toLowerCase());
@@ -3570,6 +3593,7 @@ async function handleRunOptimize() {
       subjects: cohort.subjects,
       selection_version: cohort.selection_version,
       selection_phase: cohort.selection_phase,
+      scheduled: cohort.scheduled,
       config,
       order: state.order && state.order.active ? state.order : null,
     };
@@ -3623,7 +3647,7 @@ async function handleRunOptimize() {
   } finally {
     state.solving = false;
     updateR1CohortBanner();
-    btn.textContent = "Generate 1st round result";
+    btn.textContent = solveLabel();
     $("loadingState").hidden = true;
   }
 }
@@ -3764,8 +3788,8 @@ function renderScenarioStrip() {
           </button>
           <div class="scenario-card__footer">
             ${active
-              ? `<span class="tag tag--accent">Selected for Stage 3</span>`
-              : `<button type="button" class="btn btn--sm" data-select-stage3-slug="${escapeHtml(sc.slug)}">Use for Stage 3</button>`}
+              ? `<span class="tag tag--accent">${state.cohort?.scheduled ? "Selected" : "Selected for Stage 3"}</span>`
+              : `<button type="button" class="btn btn--sm" data-select-stage3-slug="${escapeHtml(sc.slug)}">${state.cohort?.scheduled ? "Select timetable" : "Use for Stage 3"}</button>`}
           </div>
         </div>
       `;
@@ -3831,6 +3855,13 @@ function renderActiveScenarioViews(sc) {
   const k = sc.n_blocks;
   const ms = getScenarioMissStats(sc);
   $("optimalityNote").textContent = formatOptimalityNote(sc);
+  const scheduled = Boolean(state.cohort?.scheduled);
+  $("resultsHeading").textContent = !scheduled ? "Round 1 results" : sc.planning_only ? "Staffing estimate" :
+    officialCohort() ? "July allocation" : "Mock allocation";
+  $("schoolReport").hidden = !scheduled;
+  $("schoolReport").textContent = sc.planning_only ? "Staffing report (.xlsx)" : "Class reports (.zip)";
+  $("publishTimetables").hidden = !scheduled || sc.planning_only;
+  $("btnProceedStage2").hidden = scheduled && !officialCohort();
 
   // 1. KPI stat row
   const worstDetail = ms.worstMiss > 0 ? `+${ms.worstMiss} miss` : "All primary";
@@ -6209,7 +6240,7 @@ function clearPortalFeedback() {
 function setPortalTarget(target) {
   const next = target === "firebase" ? "firebase" : "simulator";
   if (state.portal.target !== next) {
-    windowEdited = false;
+    datesEdited = false;
     state.portal.status = null;
     state.stage5.publishedSource = null;
     clearPortalFeedback();
@@ -6360,7 +6391,7 @@ function isoToDatetimeLocal(iso) {
   if (!iso) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
-  // Both deadline fields are labelled HKT, even when the browser is elsewhere.
+  // All deadline fields are labelled HKT, even when the browser is elsewhere.
   return new Date(d.getTime() + 8 * 60 * 60 * 1000).toISOString().slice(0, 16);
 }
 
@@ -6372,13 +6403,9 @@ function datetimeLocalToIso(val) {
 }
 
 const PHASE_HELP = {
-  form_a: "November · Practice choices are separate from the official Form B.",
-  mock_results: "Release the mock allocation from Stage 3. It remains visible alongside Form B.",
-  form_b: "May · Students submit a fresh official ranking. Form A does not count.",
-  amendment: "July · Each amendment replaces the effective choices and keeps the original Form B on file.",
-  allocated: "Publish the July allocation from Stage 3. Open Form C separately in August.",
-  form_c: "August · Students may apply for a subject change. Pull requests in Stage 3.",
-  completed: "Publish confirmed allocations from Stage 5 after reviewing Form C.",
+  form_a: "Mock choices", mock_results: "Mock results published", form_b: "Official choices",
+  amendment: "Choice amendments", allocated: "July allocation published", form_c: "Appeals",
+  completed: "Confirmed allocation",
 };
 
 function officialCohort() {
@@ -6386,72 +6413,65 @@ function officialCohort() {
   return Boolean(phase && !["form_a", "mock_results"].includes(phase));
 }
 
-let windowEdited = false;
+let datesEdited = false;
 
-function syncSelectionWindow(stage, config = null) {
-  if (config && windowEdited) return;
-  if (!$("collectionStage")) return;
-  const select = $("portalStageSelect");
-  if (stage) select.value = stage;
-  $("collectionStage").value = select.value;
-  const hint = PHASE_HELP[select.value];
-  const accepting = ["form_a", "form_b", "amendment", "form_c", "stage1_open", "stage2_open"].includes(select.value);
-  const formC = ["form_c", "stage2_open"].includes(select.value);
-  const deadline = $(formC ? "portalS2DeadlineInput" : "portalS1DeadlineInput");
-  if (config && hint) {
-    $("portalYearInput").value = config.schoolYear || $("portalYearInput").value;
-    deadline.value = isoToDatetimeLocal(formC ? config.stage2Deadline : config.stage1Deadline);
-  } else if (!config && hint && !formC && state.portal.status?.stage !== select.value) {
-    deadline.value = "";
-  }
-  $("portalS1DeadlineInput").disabled = !accepting;
-  $("phaseDeadlineField").hidden = !accepting;
-  $("phaseDeadline").value = deadline.value;
-  if (formC) $("portalS1DeadlineInput").value = deadline.value;
-  $("phaseHelp").textContent = $("phaseModalHelp").textContent =
-    hint || (select.value === "closed" ? "Students cannot submit while the portal is closed." : "Legacy single-round records. Use Form A or B for a new cycle.");
-  $("btnPortalPushConfigOnly").textContent = accepting ? "Open & save" : "Apply stage";
-  $("btnPortalPushRoster").textContent = accepting ? "Push roster & open" : "Push roster & apply";
+function loadDeadlines(config) {
+  if (datesEdited) return;
+  if (config.schoolYear) $("portalYearInput").value = config.schoolYear;
+  const scheduled = config.mockOpens || config.annualSchedule;
+  $("portalS1DeadlineInput").value = scheduled ? isoToDatetimeLocal(config.stage1Deadline) : "";
+  $("officialDeadline").value = scheduled ? isoToDatetimeLocal(config.officialDeadline) : "";
+  $("appealDeadline").value = scheduled ? isoToDatetimeLocal(config.stage2Deadline) : "";
+  $("portalS2DeadlineInput").value = isoToDatetimeLocal(config.stage2Deadline);
 }
 
 function renderSchoolRelease() {
   const phase = state.portal.status?.stage;
+  const config = state.portal.status?.config || {};
   const annual = Boolean(PHASE_HELP[phase]);
+  const scheduled = Boolean(config.mockOpens);
   const mock = ["form_a", "mock_results"].includes(phase);
+  let hint = "Mock choices open 1 October. Official choices open 1 May. Publishing the July allocation opens appeals.";
+  if (scheduled) {
+    const t = Date.now();
+    if (phase === "form_a" && t > Date.parse(config.stage1Deadline)) {
+      hint = "Mock choices closed. Estimate staffing now, then import mid-year results in January.";
+    } else if (phase === "mock_results") {
+      hint = "Students can see their mock timetable. Official choices open on 1 May.";
+    } else if (phase === "form_b") {
+      hint = t > Date.parse(config.officialDeadline)
+        ? "Official choices closed. Pull choices and import approved July marks or ranks."
+        : "Students can update their official choices until the deadline.";
+    } else if (phase === "form_c") {
+      hint = "Students can appeal their July allocation until the appeal deadline.";
+    } else if (phase === "allocated") {
+      hint = "Appeals closed. Pull the requests and review decisions before confirming results.";
+    } else if (phase === "completed") {
+      hint = "Students can view their confirmed allocation.";
+    }
+    hint = config.schoolYear + " · " + hint;
+  }
+  $("phaseHelp").textContent = hint;
+  $("btnPortalPullStage1").textContent = !scheduled ? "Pull choices" : mock ? "Pull mock choices" : "Pull official choices";
+  $("s2SetupHeading").textContent = scheduled ? "3. Review appeals" : "3. Publish 1st round & accept appeals";
   $("portalFlipRound1Check").closest("label").hidden = annual;
   $("portalFlipFinalCheck").closest("label").hidden = annual;
-  $("btnOpenFormC").hidden = phase !== "allocated";
-  $("releaseHeading").textContent = !annual ? "Release Round 1 & accept appeals" :
-    mock ? "Mock allocation" : "July allocation and Form C";
+  $("releaseHeading").textContent = scheduled ? "Appeals" : !annual ? "Release Round 1 & accept appeals" :
+    mock ? "Mock allocation" : "July allocation and appeals";
+  $("btnPortalPublishRound1").hidden = scheduled;
   $("btnPortalPublishRound1").textContent = !annual ? "Publish Round 1" :
     mock ? "Publish mock results" : "Publish July allocation";
-  $("btnPortalPullStage2").textContent = annual ? "Pull Form C requests" : "Pull portal appeals";
-  $("btnPortalPublishFinal").textContent = annual ? "Confirm allocation after Form C" : "Publish final result";
-  $("portalS2DeadlineInput").closest(".field").hidden = mock;
+  $("btnPortalPullStage2").textContent = annual ? "Pull appeals" : "Pull portal appeals";
+  $("btnPortalPublishFinal").textContent = annual ? "Publish confirmed allocation" : "Publish final result";
+  $("portalS2DeadlineInput").closest(".field").hidden = scheduled || mock;
   $("btnPortalClear").disabled = annual;
 }
 
-function initSelectionWindows() {
-  for (const id of ["collectionStage", "portalStageSelect"]) {
-    $(id).addEventListener("change", e => {
-      windowEdited = true;
-      syncSelectionWindow(e.target.value);
-    });
+function initDeadlines() {
+  for (const id of ["portalS1DeadlineInput", "officialDeadline", "appealDeadline", "portalYearInput"]) {
+    $(id).addEventListener("input", () => { datesEdited = true; });
   }
-  for (const id of ["phaseDeadline", "portalS1DeadlineInput", "portalS2DeadlineInput"]) {
-    $(id).addEventListener("input", event => {
-      windowEdited = true;
-      const formC = ["form_c", "stage2_open"].includes($("portalStageSelect").value);
-      if (!formC && id === "portalS2DeadlineInput") return;
-      if (formC) $("portalS2DeadlineInput").value = event.target.value;
-      $("portalS1DeadlineInput").value = $("phaseDeadline").value = event.target.value;
-    });
-  }
-  $("btnOpenFormC").addEventListener("click", () => {
-    syncSelectionWindow("form_c");
-    handlePortalPushConfigOnly();
-  });
-  syncSelectionWindow("form_a");
+  renderSchoolRelease();
 }
 
 function collectPortalSettingsFromForm() {
@@ -6473,9 +6493,10 @@ function collectPortalSettingsFromForm() {
     askMathModule: Boolean($("portalAskMathCheck").checked),
     m1Cap: parseMathCapInput($("portalM1CapInput") ? $("portalM1CapInput").value : state.m1Cap, DEFAULT_MATH_CAP),
     m2Cap: parseMathCapInput($("portalM2CapInput") ? $("portalM2CapInput").value : state.m2Cap, DEFAULT_MATH_CAP),
-    stage: $("portalStageSelect").value || "closed",
+    annualSchedule: true,
+    officialDeadline: datetimeLocalToIso($("officialDeadline").value),
     stage1Deadline: datetimeLocalToIso($("portalS1DeadlineInput").value),
-    stage2Deadline: datetimeLocalToIso($("portalS2DeadlineInput").value),
+    stage2Deadline: datetimeLocalToIso($("appealDeadline").value),
     announcement: $("portalAnnouncementInput").value.trim(),
   };
 }
@@ -6496,7 +6517,7 @@ function applyPortalConfigToForm(cfg) {
 
   const ps = cfg.portalSettings || {};
   if (ps.schoolYear) $("portalYearInput").value = ps.schoolYear;
-  syncSelectionWindow(cfg.hasConfigFile ? ps.stage : "form_a", ps);
+  loadDeadlines(ps);
   if (getStage1OfferedSubjects() !== null) {
     syncPortalSubjectsField();
   } else if (Array.isArray(ps.offeredSubjects) && ps.offeredSubjects.length > 0) {
@@ -6518,11 +6539,6 @@ function applyPortalConfigToForm(cfg) {
   }
   if ($("portalM2CapInput")) {
     $("portalM2CapInput").value = String(parseMathCapInput(ps.m2Cap, state.m2Cap ?? DEFAULT_MATH_CAP));
-  }
-  if (!windowEdited) {
-    $("portalS2DeadlineInput").value = isoToDatetimeLocal(ps.stage2Deadline);
-    $("portalS1DeadlineInput").value = $("phaseDeadline").value =
-      isoToDatetimeLocal(["form_c", "stage2_open"].includes(ps.stage) ? ps.stage2Deadline : ps.stage1Deadline);
   }
   syncAnnouncementInputs(ps.announcement || "");
 
@@ -6718,8 +6734,7 @@ function renderPortalStatus(data, statusTarget = state.portal.target) {
   updateHeaderStatus();
 
   const stageNames = {
-    ...Object.fromEntries(Array.from($("portalStageSelect").options)
-      .filter(option => PHASE_HELP[option.value]).map(option => [option.value, option.textContent])),
+    ...PHASE_HELP,
     closed: "Closed",
     stage1_open: "Stage 1 Open",
     round1_published: "Round 1 Published",
@@ -6728,12 +6743,13 @@ function renderPortalStatus(data, statusTarget = state.portal.target) {
   };
 
   if (data.config && data.config.stage) {
-    syncSelectionWindow(data.config.stage, data.config);
+    loadDeadlines(data.config);
   }
   if (data.config && typeof data.config.announcement === "string" && !$("portalAnnouncementInput").value) {
     syncAnnouncementInputs(data.config.announcement);
   }
   renderSchoolRelease();
+  refreshPortalBridgeUI();
   const s3StatsEl = $("s3PortalAppealStats");
   if (s3StatsEl) {
     const apCnt = Number(data.appeals_count || 0);
@@ -7037,8 +7053,20 @@ function refreshPortalBridgeUI() {
       : "Needs Round 1 baseline";
   }
 
+  const selected = getActiveScenario();
+  const phase = state.portal.status?.stage;
+  const released = ["allocated", "form_c", "completed"].includes(phase);
+  if (state.cohort?.scheduled) {
+    $("publishTimetables").hidden = !selected || selected.planning_only || released;
+    const action = officialCohort() ? "Publish July allocation" : "Publish mock results";
+    $("publishTimetables").textContent = action + (state.portal.target === "firebase" ? " to students" : " in simulator");
+    $("publishTimetables").disabled = state.portal.publishing || state.resultsStale;
+    $("btnProceedStage2").hidden = !officialCohort() || !released;
+  }
   const s5Src = getStage5ActiveSource();
+  $("finalClassReports").hidden = !s5Src?.payload?.selection_version || s5Src.kind !== "final";
   const blocker = finalPublishBlocker(s5Src);
+  $("finalClassReports").disabled = Boolean(blocker);
   if ($("btnPortalPublishFinal")) $("btnPortalPublishFinal").disabled = state.portal.publishing || Boolean(blocker);
   if ($("bridgeS2PubMeta")) {
     $("bridgeS2PubMeta").classList.toggle("field__helper--error", Boolean(blocker && s5Src));
@@ -7075,7 +7103,7 @@ async function handlePortalPushConfigOnly() {
       config: settings,
       admin_emails: admins,
     });
-    if (reqTarget === state.portal.target && $("portalStageSelect").value === settings.stage) windowEdited = false;
+    if (reqTarget === state.portal.target) datesEdited = false;
     const pushedOffered = Array.isArray(res.config && res.config.offeredSubjects)
       ? [...res.config.offeredSubjects]
       : [...(settings.offeredSubjects || [])];
@@ -7090,8 +7118,8 @@ async function handlePortalPushConfigOnly() {
       });
     }
     showPortalFeedback(
-      "Stage updated",
-      `Set to ${$("portalStageSelect").selectedOptions[0].textContent} (${pushedOffered.length} subjects).`
+      "Deadlines saved",
+      `The portal will follow the ${settings.schoolYear} schedule for ${pushedOffered.length} subjects.`
     );
     await handlePortalRefreshStatus(true);
   } catch (err) {
@@ -7137,7 +7165,7 @@ async function handlePortalPushRosterAndConfig() {
           }
         : {}),
     });
-    if (reqTarget === state.portal.target && $("portalStageSelect").value === settings.stage) windowEdited = false;
+    if (reqTarget === state.portal.target) datesEdited = false;
     const pushedOffered = [...settings.offeredSubjects];
     if (reqTarget === "firebase") {
       state.portal.remoteOfferedSubjects = pushedOffered;
@@ -7145,7 +7173,7 @@ async function handlePortalPushRosterAndConfig() {
     } else {
       state.portal.lastSyncedLocalOfferedKey = JSON.stringify(pushedOffered);
       broadcastPortalChange("roster_config", {
-        stage: settings.stage,
+        stage: res.config?.stage,
         offeredSubjects: pushedOffered,
       });
     }
@@ -7215,11 +7243,12 @@ async function handlePortalPullStage1() {
   }
 }
 
-async function handlePortalPublishRound1() {
+async function handlePortalPublishRound1(event) {
+  const direct = event?.currentTarget?.id === "publishTimetables";
   if (state.portal.publishing) return;
   clearAlert();
   clearPortalFeedback();
-  const bl = state.stage2.baseline;
+  const bl = direct ? null : state.stage2.baseline;
   const sc = bl ? state.stage2.baselineScenario : getActiveScenario();
   if (isRound1Outdated() || (!sc && !bl)) {
     showAlert("No Round 1 result", "Solve Stage 2 or upload a Round 1 workbook before publishing.");
@@ -7232,7 +7261,7 @@ async function handlePortalPublishRound1() {
   const deadlineIso = datetimeLocalToIso($("portalS2DeadlineInput") ? $("portalS2DeadlineInput").value : "");
   const announce = ($("s3AnnouncementInput") ? $("s3AnnouncementInput").value : $("portalAnnouncementInput").value).trim();
   syncAnnouncementInputs(announce);
-  const btn = $("btnPortalPublishRound1");
+  const btn = $(direct ? "publishTimetables" : "btnPortalPublishRound1");
   state.portal.publishing = true;
   const prevTxt = btn.textContent;
   if (btn) {
@@ -7267,7 +7296,7 @@ async function handlePortalPublishRound1() {
     }
     const syncedN = Number(res.roster_synced_count || 0);
     const rosterNote = syncedN > 0 ? ` (synced ${syncedN} student${syncedN === 1 ? "" : "s"} to roster)` : "";
-    const stgMsg = PHASE_HELP[res.stage] || (flip === "stage2_open" ? "Portal is now open for Stage 2 appeals." : "Portal set to Round 1 published.");
+    const stgMsg = direct && res.stage === "allocated" ? "Appeals are open until the saved deadline." : PHASE_HELP[res.stage] || (flip === "stage2_open" ? "Portal is now open for Stage 2 appeals." : "Portal set to Round 1 published.");
     const simHint = reqTarget === "simulator" ? " Switch to Live Firebase in Portal settings to publish online." : "";
     showPortalFeedback(
       res.stage === "mock_results" ? "Mock results published" : res.stage === "allocated" ? "July allocation published" : "Round 1 published",
@@ -7347,9 +7376,9 @@ function finalPublishBlocker(src) {
   if (src.kind === "upload") return "Roster export only. This file has no verifiable appeal history. Load a new Final audit workbook or generate Final.";
   const phase = state.portal.status?.stage;
   if (PHASE_HELP[phase]) {
-    if (!["allocated", "form_c", "completed"].includes(phase)) return "Publish the July allocation from Stage 3 first.";
+    if (!["allocated", "form_c", "completed"].includes(phase)) return "Publish the July allocation first.";
     if (src.kind !== "final" || !src.payload.merit_active || src.payload.appeal_priority_mode !== "merit_priority") {
-      return "Generate Final with academic merit priority in Stage 4 to confirm Form C.";
+      return "Generate Final with academic merit priority in Stage 4 to confirm appeals.";
     }
   }
   const pending = state.stage2.appeals.length;
@@ -8551,6 +8580,16 @@ function init() {
   });
   $("btnLoadSampleEmpty").addEventListener("click", handleLoadSample);
   $("btnToggleSetup").addEventListener("click", () => setSetupCollapsed(!state.setupCollapsed));
+  for (const id of ["schoolReport", "finalClassReports"]) {
+    $(id).addEventListener("click", async () => {
+      const result = id === "schoolReport" ? getActiveScenario() : getStage5ActiveSource()?.payload;
+      if (!result || $(id).disabled) return;
+      try {
+        await downloadExport("/api/export/school", { result }, result.planning_only ? "Staffing.xlsx" : "Classes.zip");
+      } catch (err) { showAlert("Report unavailable", err.message); }
+    });
+  }
+  $("publishTimetables").addEventListener("click", handlePortalPublishRound1);
   $("btnProceedStage2").addEventListener("click", () => {
     const sc = getActiveScenario();
     if (sc) proceedToStage2FromScenario(sc.slug);
@@ -8638,6 +8677,7 @@ function init() {
   });
   $("btnClearOrder").addEventListener("click", () => {
     state.order = null;
+    if (state.cohort?.scheduled) setAllocationMode("strict_merit");
     state.orderRawFile = null;
     state.orderFormulaDraft = createEmptyFormulaDraft();
     $("orderPasteInput").value = "";
@@ -8916,7 +8956,6 @@ function init() {
     // The selected school phase controls which submissions are opened.
     handlePortalPushConfigOnly();
   });
-  $("btnPortalApplyStageModal").addEventListener("click", handlePortalPushConfigOnly);
   $("btnPortalPushRoster").addEventListener("click", () => {
     handlePortalPushRosterAndConfig();
   });
@@ -8972,7 +9011,7 @@ function init() {
 
   // Apply initial stage visibility
   setActiveStage(state.activeStage, false);
-  initSelectionWindows();
+  initDeadlines();
   initWorkfiles();
   if (state.portal.openOnInit) {
     state.portal.openOnInit = false;

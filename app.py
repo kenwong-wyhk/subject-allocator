@@ -22,6 +22,7 @@ from typing import Any
 from allocator import selection_cycle as cycle
 from allocator.appeals import AppealConflictError, solve_appeals
 from allocator.exporter import (
+    class_reports, staffing_report,
     build_comparison_csv_bytes,
     build_csv_zip_bytes,
     build_rosters_csv_bytes,
@@ -891,6 +892,19 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                     self._dispatch_stage2_export(path, body["result"], kind)
                 else:
                     raise ValueError("Missing 'run_id' or 'result' in Stage 2 export request.")
+            elif path == "/api/export/school":
+                body = self._read_json_body()
+                result = body["result"]
+                if result.get("planning_only"):
+                    self._send_bytes(staffing_report(result), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                     filename="Staffing_forecast.xlsx")
+                else:
+                    final = "appeal_priority_mode" in result
+                    cycle.check_merit(result, changes=final)
+                    title = "Confirmed allocation" if final else (
+                        "Mock allocation" if result.get("selection_phase") in cycle.MOCK else "July allocation")
+                    self._send_bytes(class_reports(result, title), "application/zip",
+                                     filename=title.replace(" ", "_") + "_by_class.zip")
             elif path in ("/api/export/xlsx", "/api/export/csv", "/api/export/zip"):
                 body = self._read_json_body()
                 body_cfg = body.get("config") if isinstance(body.get("config"), dict) else None
@@ -1138,6 +1152,13 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         elif "m2Cap" in body and "m2_cap" not in config and "m2Cap" not in config:
             config["m2_cap"] = body["m2Cap"]
 
+        scheduled = bool(body.get("scheduled") and body.get("selection_version"))
+        planning = scheduled and body.get("selection_phase") in cycle.MOCK and not (order_data or {}).get("active")
+        if scheduled:
+            config["allocation_mode"] = "cohort_satisfaction" if planning else "strict_merit"
+            if planning:
+                order_data = None
+                config["f4_repeaters"] = []
         result = solve_scenarios(
             students=students,
             subjects=subjects,
@@ -1146,7 +1167,9 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         )
         if body.get("selection_version"):
             for scenario in result["scenarios"]:
-                if body.get("selection_phase") not in cycle.MOCK:
+                if scheduled:
+                    scenario["planning_only"] = planning
+                if body.get("selection_phase") not in cycle.MOCK or (scheduled and not planning):
                     cycle.check_order(order_data, scenario["students"], scenario["offered_subjects"])
                     cycle.check_merit(scenario)
                 scenario["selection_version"] = body["selection_version"]

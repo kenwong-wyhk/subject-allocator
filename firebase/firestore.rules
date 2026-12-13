@@ -358,6 +358,7 @@ service cloud.firestore {
           'm1Cap',
           'm2Cap',
           'stage',
+          'mockOpens', 'officialOpens', 'officialDeadline',
           'stage1Deadline',
           'stage2Deadline',
           'announcement'
@@ -401,12 +402,16 @@ service cloud.firestore {
 
     function choiceWindow(year, form, studentId) {
       let cfg = publicConfig();
-      return cfg.schoolYear == year
-        && (cfg.stage1Deadline == null || request.time <= cfg.stage1Deadline)
+      return cfg.schoolYear == year && ('mockOpens' in cfg
+        ? (cfg.stage in ['form_a', 'mock_results']
+          && ((form == 'formA' && cfg.stage == 'form_a'
+            && request.time >= cfg.mockOpens && request.time <= cfg.stage1Deadline)
+            || (form == 'formB' && request.time >= cfg.officialOpens && request.time <= cfg.officialDeadline)))
+        : (cfg.stage1Deadline == null || request.time <= cfg.stage1Deadline)
         && ((form == 'formA' && cfg.stage == 'form_a')
           || (form == 'formB' && cfg.stage == 'form_b')
           || (form == 'amendments' && cfg.stage == 'amendment'
-            && exists(/databases/$(database)/documents/selection/$(year)/formB/$(studentId))));
+            && exists(/databases/$(database)/documents/selection/$(year)/formB/$(studentId)))));
     }
 
     match /selection/{year}/settings/subjects {
@@ -438,8 +443,10 @@ service cloud.firestore {
 
       function changeWindow() {
         return currentStudent(year, studentId)
-          && publicConfig().stage == 'form_c'
-          && (publicConfig().stage2Deadline == null || request.time <= publicConfig().stage2Deadline)
+          && ('mockOpens' in publicConfig()
+            ? publicConfig().stage == 'allocated' && request.time <= publicConfig().stage2Deadline
+            : publicConfig().stage == 'form_c'
+              && (publicConfig().stage2Deadline == null || request.time <= publicConfig().stage2Deadline))
           && exists(/databases/$(database)/documents/selection/$(year)/results/$(studentId));
       }
       allow create, update: if changeWindow() && keepsOneExternal() && isValidAppeal(studentId);

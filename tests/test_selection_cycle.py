@@ -1,6 +1,12 @@
 """Exercise the annual workflow with a synthetic roster and a contested seat."""
 
 import unittest
+from io import BytesIO
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from allocator.exporter import class_reports, staffing_report
+from allocator.parsers import read_xlsx_sheets
 
 from allocator import selection_cycle as cycle
 from allocator.appeals import solve_appeals
@@ -53,6 +59,74 @@ class TestSelectionCycle(unittest.TestCase):
         scenario["selection_version"] = cohort["selection_version"]
         return scenario, order
 
+    def test_scheduled_year(self):
+        schedule = dict(annualSchedule=True, schoolYear=self.year, offeredSubjects=self.subjects,
+                        stage1Deadline="2026-11-20T17:00+08:00", officialDeadline="2027-05-21T17:00+08:00",
+                        stage2Deadline="2027-07-31T17:00+08:00")
+        with self.assertRaises(ValueError):
+            push_portal_config(self.store, {**schedule, "officialDeadline": "2027-04-30T10:00Z"})
+        push_portal_config(self.store, schedule)
+        self.cfg = self.store.get_doc("config/public")
+        with patch.object(cycle, "now") as clock:
+            clock.return_value = cycle.instant("2026-09-30T15:59:59Z")
+            with self.assertRaises(PermissionError):
+                self.send()
+            clock.return_value = cycle.instant("2026-09-30T16:00Z")
+            for sid in ("260001", "260002", "260003"):
+                self.send(sid)
+            mock, order = self.allocate()
+            with self.assertRaisesRegex(ValueError, "deadline"):
+                publish_round1_results(self.store, mock)
+            clock.return_value = cycle.instant("2027-01-18T11:00Z")
+            with self.assertRaises(PermissionError):
+                self.send()
+            with self.assertRaisesRegex(ValueError, "merit"):
+                publish_round1_results(self.store, {**mock, "allocation_mode": "cohort_satisfaction"})
+            publish_round1_results(self.store, mock)
+            push_portal_config(self.store, schedule)
+            self.assertEqual(fetch_submission_status(self.store)["stage"], "mock_results")
+            clock.return_value = cycle.instant("2027-04-30T16:00Z")
+            self.assertEqual(fetch_submission_status(self.store)["submitted_count"], 0)
+            self.assertEqual(fetch_submission_status(self.store)["stage"], "form_b")
+            with self.assertRaises(ValueError):
+                self.send()
+            for sid in ("260001", "260002", "260003"):
+                self.send(sid, phase="form_b")
+            july, order = self.allocate()
+            clock.return_value = cycle.instant("2027-07-05T09:00Z")
+            with self.assertRaisesRegex(ValueError, "current online"):
+                publish_round1_results(self.store, mock)
+            publish_round1_results(self.store, july)
+            self.assertEqual(fetch_submission_status(self.store)["stage"], "form_c")
+            baseline = baseline_from_stage1_scenario(july, order)
+            result = solve_appeals(baseline, [], appeal_priority_mode="merit_priority")
+            with self.assertRaisesRegex(ValueError, "deadline"):
+                publish_final_results(self.store, result, baseline=baseline)
+            clock.return_value = cycle.instant("2027-07-31T09:00:01Z")
+            self.assertEqual(fetch_submission_status(self.store)["stage"], "allocated")
+            publish_final_results(self.store, result, baseline=baseline)
+            self.assertEqual(fetch_submission_status(self.store)["stage"], "completed")
+
+    def test_shareable_reports(self):
+        for sid in ("260001", "260002", "260003"):
+            self.send(sid)
+        result, _ = self.allocate()
+        result["students"][0]["class"] = "3B"
+        result["students"][0]["name"] = "Only in B"
+        result["students"][1]["name"] = "Only in A"
+        forecast = read_xlsx_sheets(staffing_report(result))[0][1]
+        self.assertNotIn("Only in", str(forecast))
+        self.assertEqual(next(r[1] for r in forecast if r[0] == "Total"), result["n_classes"])
+        with ZipFile(BytesIO(class_reports(result, "Mock allocation"))) as archive:
+            self.assertEqual(len(archive.namelist()), 2)
+            for filename in archive.namelist():
+                rows = read_xlsx_sheets(archive.read(filename))[0][1]
+                group = "A" if "3A" in filename else "B"
+                self.assertIn("Only in " + group, str(rows))
+                self.assertNotIn("Only in " + ("B" if group == "A" else "A"), str(rows))
+                for label in ("Order", "Rank", "Marks", "260001"):
+                    self.assertNotIn(label, str(rows))
+
     def test_subject_combinations_and_order(self):
         for invalid in (dict(external3rd="VA"), dict(external3rd="PE", external4th="VA"),
                         dict(external4th="Other"), dict(parentDiscussed=False), dict(phase="form_b")):
@@ -77,7 +151,7 @@ class TestSelectionCycle(unittest.TestCase):
         self.send("260002", external3rd="Music")
         before = self.store.get_doc("selection/2026-2027/formB/260001")
         self.open_phase("amendment")
-        with self.assertRaisesRegex(ValueError, "existing Form B"):
+        with self.assertRaisesRegex(ValueError, "existing official"):
             self.send("260003")
         self.send(external4th="PE")
         self.assertEqual(self.store.get_doc("selection/2026-2027/formB/260001"), before)

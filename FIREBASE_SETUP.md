@@ -126,37 +126,16 @@ https://<your-project-id>.web.app
 
 ---
 
-## Step 6: Annual School Workflow (Stage 1 → Stage 2)
+## Step 6 — Annual school schedule
 
-1. **Before Stage 1 Opens**:
-   - Load your F3 roster (with optional email column; otherwise defaults to `s<studentId>@wahyan.edu.hk`) in Stage 1, and mark any F3 repeaters / leaving students as **Excluded** so they are skipped.
-   - Open **`Student Portal · Firebase Sync`** → click **`Sign in with Google (@wahyan.edu.hk)`** → target switches automatically to **Live Firebase**.
-   - Set **Active portal stage** to **`Stage 1 Open (Preferences)`**, set **Stage 1 deadline**, **Offered subjects**, and optional **Announcement**.
-   - Click **`Push Roster & Config`**.
-   - Share `https://<your-project-id>.web.app` with students.
+Deploying Hosting and Firestore rules leaves the existing live dates and student records in place. To start a new school schedule, follow the [annual workflow](README.md#annual-subject-selection) in the desktop workbench. Confirm the Firebase target and the school year in **Portal settings** before saving dates.
 
-2. **Monitor Submissions Live**:
-   - Click **`Refresh live progress`** to check per-class completion (`3W 35/35`, etc.) and use **`Copy missing emails`** to remind pending students.
+- In **1. Choices → Student portal**, enter all three deadlines in Hong Kong time. Mock choices open on 1 October in the first year. Official choices open on 1 May in the second year. Firestore checks the time of each submission, including updates and withdrawals.
+- Use **Save roster & dates** for a new roster. Upload only active students. The default email format is `s<studentId>@wahyan.edu.hk`. Leave **Include file choices** off unless importing responses intentionally. Use **Save deadlines** to update an existing schedule.
+- After each deadline pull responses into the desktop app. The app saves a backup in `portal_backups/`. The November staffing estimate uses preferences alone and cannot be released to students. Import mid-year results for the January mock allocation and approved marks or ranks for July. Keep the committee workfile private.
+- Review and publish each allocation from the results screen. Students see only their own timetable. Share each form teacher’s individual workbook from the class reports ZIP. Publishing July results opens appeals until the saved appeal deadline. Pull and review requests before publishing confirmed results.
 
-3. **Close Stage 1 & Run Local Optimization**:
-   - Switch **Active portal stage** to **`Closed`** → click **`Update stage & config`**.
-   - Click **`Pull Stage 1 Submissions → Optimizer`** (automatically saves a timestamped UTF-8 BOM backup CSV to gitignored `portal_backups/` and loads the cohort into Stage 1).
-   - In **Stage 1**, attach your local **Master Marksheet** (stays 100% on your Mac!), configure blocks/caps/F4 repeaters, and click **Run exact optimization**.
-
-4. **Publish Round 1 Results**:
-   - In **`Student Portal · Firebase Sync`**, choose the finalized scenario in **Publish Round 1 Results** and click **`Publish Round 1 Results → Portal`** (automatically flips stage to `round1_published` if checked).
-
-5. **Open Stage 2 Drop/Add Appeals**:
-   - Set **Active portal stage** to **`Stage 2 Appeals Open`**, set **Stage 2 deadline**, and click **`Update stage & config`**.
-   - When the appeal window closes, set stage back to **`Round 1 Published`** (read-only) or **`Closed`**.
-   - Carry your published scenario into **Stage 2** (or reload its saved Excel workbook).
-   - Click **`Pull Stage 2 Appeals → Queue`** (validates every request against Round 1 and forces `override = auto`).
-   - Run **Stage 2 appeal optimization** locally (applying any teacher `Force Approve` / `Force Reject` overrides locally as needed).
-
-6. **Publish Final Results**:
-   - Click **`Publish Final Results → Portal`** (flips stage to `final_published` if checked). Every student sees only their own final `X1..XK` timetable blocks and a sanitized appeal status/explanation (no classmate swap names, no merit ranks, no cut-offs).
-
----
+Scheduled records use `selection/{schoolYear}/` with separate collections for mock and official submissions, timetables, appeals and confirmations. The table above describes the original single-round paths, which remain supported for existing data. No scheduled server job or open desktop session is needed to enforce dates.
 
 ## Transfer to Another Mac or Windows PC
 

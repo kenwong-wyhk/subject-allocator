@@ -1,25 +1,80 @@
-"""Academic-year storage and school policy for the online Forms A, B and C."""
+"""School calendar, submission storage and publication policy."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import re
+from datetime import datetime, timezone
 
 
 PHASES = {
-    "form_a": "Form A · Mock choices",
+    "form_a": "Mock choices",
     "mock_results": "Mock results",
-    "form_b": "Form B · Official choices",
-    "amendment": "Form B · Amendments",
+    "form_b": "Official choices",
+    "amendment": "Choice amendments",
     "allocated": "July allocation",
-    "form_c": "Form C · Subject changes",
+    "form_c": "Appeals",
     "completed": "Confirmed allocation",
 }
 CHOICES = ("form_a", "form_b", "amendment")
 MOCK = ("form_a", "mock_results")
 EXTERNAL_THIRD = ("Music", "ERS", "PE")
 EXTERNAL_FOURTH = ("VA", *EXTERNAL_THIRD)
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def instant(value):
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def calendar_dates(config):
+    """Derive opening dates from the academic year, at midnight in Hong Kong."""
+    collection(config, "submissions")  # validates the academic year
+    start, end = config["schoolYear"].split("-")
+    opens = {"mockOpens": f"{start}-10-01T00:00:00+08:00",
+             "officialOpens": f"{end}-05-01T00:00:00+08:00"}
+    keys = ("mockOpens", "stage1Deadline", "officialOpens", "officialDeadline", "stage2Deadline")
+    values = {**config, **opens}
+    if not all(values.get(k) for k in keys):
+        raise ValueError("Set the mock, official and appeal deadlines in Hong Kong time.")
+    times = [instant(values[k]) for k in keys]
+    if any(a >= b for a, b in zip(times, times[1:])) or times[-1] >= instant(f"{end}-10-01T00:00:00+08:00"):
+        raise ValueError("Check the school year. Mock choices open 1 October, official choices open 1 May and appeals close last, before the next October.")
+    return opens
+
+
+def current(config):
+    """Resolve a scheduled year at read time. Only publishing advances the stored milestone."""
+    if not (config or {}).get("mockOpens"):
+        return config
+    phase = config["stage"]
+    when = now()
+    if phase == "allocated" and when <= instant(config["stage2Deadline"]):
+        phase = "form_c"
+    elif phase in MOCK and when >= instant(config["officialOpens"]):
+        phase = "form_b"
+    return {**config, "stage": phase}
+
+
+def check_date(config, *, publishing=False, final=False):
+    if not config.get("mockOpens"):
+        return
+    phase = config["stage"]
+    when = now()
+    key = "stage2Deadline" if final or phase == "form_c" else (
+        "stage1Deadline" if phase in MOCK else "officialDeadline")
+    deadline = instant(config[key])
+    if publishing:
+        if when <= deadline:
+            raise ValueError("Wait until the submission deadline has passed before publishing.")
+        if not final and phase == "form_b" and when >= instant(config["stage2Deadline"]):
+            raise ValueError("Set a future appeal deadline before publishing the July allocation.")
+    elif when < instant(config["mockOpens"]) or when > deadline:
+        raise PermissionError("Submissions are closed for this date.")
 
 
 def is_cycle(config):
@@ -77,7 +132,7 @@ def prepare_phase(client, config):
         "allocated": "results", "form_c": "results", "completed": "finalResults",
     }.get(phase)
     if required and not client.list_doc_ids(collection(config, required)):
-        raise ValueError("No records for this phase yet. Submit Form B before amendments and publish results before opening Form C.")
+        raise ValueError("No records for this phase yet. Collect official choices before amendments and publish results before accepting appeals.")
     # A numeric ranking can only be interpreted against the exact original subject order.
     path = collection(config, "settings") + "/subjects"
     existing = client.get_doc(path)
@@ -89,15 +144,20 @@ def prepare_phase(client, config):
 
 def publication_target(config, result, final=False):
     phase = config["stage"]
+    check_date(config, publishing=True, final=final)
     if not final and phase in MOCK:
+        if config.get("mockOpens"):
+            check_merit(result)
         return "mock_results"
+    if config.get("mockOpens") and not final and phase != "form_b":
+        raise ValueError("The July allocation is already published. Review appeals before confirming it.")
     if final:
         if phase not in ("allocated", "form_c", "completed"):
-            raise ValueError("Publish the July allocation before confirming Form C results.")
+            raise ValueError("Publish the July allocation before confirming the appeal results.")
         check_merit(result, changes=True)
         return "completed"
     if phase not in ("form_b", "amendment", "allocated"):
-        raise ValueError("Only Form B choices can be published as the July allocation.")
+        raise ValueError("Only official choices can be published as the July allocation after the choice deadline.")
     check_merit(result)
     return "allocated"
 
@@ -105,7 +165,7 @@ def publication_target(config, result, final=False):
 def submissions(client, config):
     """Amendments supersede individual May submissions without rewriting them."""
     original = client.list_docs(collection(config, "submissions"))
-    if not is_cycle(config) or config["stage"] in (*MOCK, "form_b"):
+    if not is_cycle(config) or config.get("mockOpens") or config["stage"] in (*MOCK, "form_b"):
         return original
     merged = {row["studentId"]: row for row in original}
     for row in client.list_docs(collection(config, "amendments")):
@@ -133,12 +193,14 @@ def student_records(client, config, sid):
     def read(name):
         return client.get_doc(f"{collection(config, name)}/{sid}")
 
+    published_mock = (config or {}).get("stage") == "mock_results"
+    config = current(config)
     phase = (config or {}).get("stage")
     original = read("submissions")
-    amended = read("amendments") if phase in ("amendment", "allocated", "form_c", "completed") else None
+    amended = read("amendments") if not (config or {}).get("mockOpens") and phase in ("amendment", "allocated", "form_c", "completed") else None
     result = read("results")
     if phase in ("form_b", "amendment"):
-        result = read("mockResults")
+        result = read("mockResults") if not config.get("mockOpens") or published_mock else None
     return {
         "submission": amended or original, "amended": bool(amended),
         "result": result, "appeal": read("appeals"),
@@ -164,7 +226,7 @@ def check_merit(result, *, changes=False):
     if formula is not None and re.sub(r"\s+", "", formula).upper() != "4*CL+ENG+MATH":
         raise ValueError("Restore the ICT formula to 4 × Computer Literacy + English + Mathematics.")
     if any(a.get("override") not in (None, "", "auto") for a in result.get("appeal_audit", [])):
-        raise ValueError("Remove manual overrides and rerun Form C with academic merit priority.")
+        raise ValueError("Remove manual overrides and rerun appeals with academic merit priority.")
 
 
 def check_order(order, students, subjects):
@@ -183,10 +245,10 @@ def check_order(order, students, subjects):
 
 
 def check_july_assignments(client, config, documents):
-    """Reject stale or unrelated Form C baselines before writing any results."""
+    """Reject stale or unrelated appeal baselines before writing any results."""
     july = {r["studentId"]: r for r in client.list_docs(collection({**config, "stage": "allocated"}, "results"))}
     if set(july) != {doc["studentId"] for _, doc in documents}:
-        raise ValueError("Form C students must match the published July allocation.")
+        raise ValueError("Students appealing must match the published July allocation.")
     for _, doc in documents:
         original = july[doc["studentId"]]
         if any(original.get(k) != doc.get(k) for k in ("round1Assignments", "round1FreeBlock", "round1MathModule")):

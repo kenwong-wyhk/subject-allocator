@@ -12,18 +12,31 @@ const DRAFT_STORAGE_PREFIX = "subject_allocator_s1_draft_v1";
 const FIREBASE_REFRESH_MIN_INTERVAL_MS = 5000;
 
 const SCHOOL_PHASES = {
-  form_a: ["stage1_open", "Form A · Mock choices", "This is a practice submission. Submit Form B separately when official selection opens."],
-  mock_results: ["round1_published", "Mock results", "These results are for planning. They do not reserve places."],
-  form_b: ["stage1_open", "Form B · Official choices", "Submit your official choices here, even if you completed Form A."],
-  amendment: ["stage1_open", "Form B · Amend choices", "Your existing Form B remains valid unless you submit an amendment."],
-  allocated: ["round1_published", "July allocation", "Your allocated subjects are shown below. Use Form C when the change window opens."],
-  form_c: ["stage2_open", "Form C · Subject change", "Review your July allocation and explain the change you are requesting. Your current allocation stands until the school confirms a change."],
+  form_a: ["stage1_open", "Mock choices", "Use this ranking for the mock allocation. You’ll submit your official choices separately in May."],
+  mock_results: ["round1_published", "Mock results", "This timetable uses mid-year results. It does not reserve places."],
+  form_b: ["stage1_open", "Official choices", "Submit your official ranking even if you took part in the mock allocation."],
+  amendment: ["stage1_open", "Amend choices", "Your existing ranking remains valid unless you submit a change."],
+  allocated: ["round1_published", "July allocation", "Discuss your timetable with your parents and form teacher."],
+  form_c: ["stage2_open", "July allocation and appeals", "Discuss the result with your parents and form teacher. If you need a change, submit an appeal below. Your current allocation stands until a change is confirmed."],
   completed: ["final_published", "Confirmed allocation", "The school has completed its review of subject changes."],
 };
 
 function portalConfig(raw) {
   if (!raw || !Object.hasOwn(SCHOOL_PHASES, raw.stage)) return raw;
-  return { ...raw, phase: raw.stage, stage: SCHOOL_PHASES[raw.stage][0] };
+  let phase = raw.stage;
+  const scheduled = Boolean(raw.mockOpens);
+  const now = Date.now();
+  if (scheduled && ["form_a", "mock_results"].includes(phase) && now >= toDateObj(raw.officialOpens).getTime()) {
+    phase = "form_b";
+  } else if (scheduled && phase === "allocated" && !isDeadlinePassed(raw.stage2Deadline)) {
+    phase = "form_c";
+  }
+  const upcoming = scheduled && phase === "form_a" && now < toDateObj(raw.mockOpens).getTime();
+  return {
+    ...raw, phase, upcoming, mockPublished: raw.stage === "mock_results",
+    stage: upcoming ? "closed" : SCHOOL_PHASES[phase][0],
+    stage1Deadline: scheduled && phase === "form_b" ? raw.officialDeadline : raw.stage1Deadline,
+  };
 }
 
 function recordPath(cfg, name) {
@@ -45,8 +58,8 @@ async function readStudentRecords(cfg, sid) {
   };
   const [original, amendment, result, appeal] = await Promise.all([
     read("submissions"),
-    ["amendment", "allocated", "form_c", "completed"].includes(cfg.phase) ? read("amendments") : null,
-    cfg.phase === "form_a" ? null : read("results"), read("appeals"),
+    !cfg.mockOpens && ["amendment", "allocated", "form_c", "completed"].includes(cfg.phase) ? read("amendments") : null,
+    cfg.phase === "form_a" || (cfg.mockOpens && cfg.phase === "form_b" && !cfg.mockPublished) ? null : read("results"), read("appeals"),
   ]);
   return { submission: amendment || original, amended: Boolean(amendment), result, appeal };
 }
@@ -566,6 +579,8 @@ function buildConfigFingerprint(cfg) {
   if (!cfg) return "";
   return JSON.stringify({
     stage: cfg.phase || cfg.stage || "",
+    upcoming: Boolean(cfg.upcoming),
+    officialOpens: toDateObj(cfg.officialOpens)?.toISOString() || "",
     schoolYear: cfg.schoolYear || "",
     offeredSubjects: normalizeOfferedSubjects(cfg.offeredSubjects),
     external3rdOptions: Array.isArray(cfg.external3rdOptions) ? cfg.external3rdOptions : null,
@@ -937,7 +952,17 @@ function startCountdown(deadlineVal) {
   }
 }
 
+let calendarTimer;
 function renderWorkspace(options = {}) {
+  clearTimeout(calendarTimer);
+  if (state.config?.mockOpens) {
+    // Focus also refreshes the page. Cover an open tab crossing an opening or release.
+    calendarTimer = setTimeout(function refreshCalendar() {
+      if (!state.student || !state.config?.mockOpens) return;
+      calendarTimer = setTimeout(refreshCalendar, 60000);
+      if (!document.hidden) refreshPortalMetadataSilently("calendar");
+    }, 60000);
+  }
   const cfg = state.config || {};
   const stu = state.student || {};
   const stage = cfg.stage || "closed";
@@ -970,13 +995,13 @@ function renderWorkspace(options = {}) {
   pillEl.className = pillMeta.cls;
   $("stageYearTag").textContent = cfg.schoolYear || "";
   $("stageYearTag").hidden = true;
-  const phase = SCHOOL_PHASES[cfg.phase];
+  const phase = cfg.upcoming ? ["closed", "Mock choices open on 1 October", "Come back in October to rank your subjects."] : SCHOOL_PHASES[cfg.phase];
   $("stageBannerTitle").textContent = phase?.[1] || STAGE_TITLES[stage] || STAGE_TITLES.closed;
   const missingOriginal = cfg.phase === "amendment" && !state.submission;
   if ($("phaseGuidance")) {
     $("phaseGuidance").hidden = !phase;
     $("phaseGuidance").textContent = missingOriginal
-      ? "No original Form B was found. Contact the school before requesting an amendment."
+      ? "No official submission was found. Contact the school before requesting an amendment."
       : phase?.[2] || "";
   }
   if ($("selectionGuide")) $("selectionGuide").hidden = !phase;
@@ -1565,7 +1590,7 @@ function renderStage1Ranker({
     setConsentError("s1", "");
   }
 
-  $("btnSubmitStage1").textContent = ({ form_a: "Submit Form A", form_b: "Submit Form B", amendment: "Save amendment" })[cfg.phase] || "Save choices";
+  $("btnSubmitStage1").textContent = ({ form_a: "Submit mock choices", form_b: "Submit official choices", amendment: "Save amendment" })[cfg.phase] || "Save choices";
   $("btnResetDefaultOrder").disabled = expired;
   $("btnResetDefaultOrder").hidden = expired;
   $("btnSubmitStage1").hidden = expired;
@@ -1626,7 +1651,7 @@ function updateChoiceStatus() {
   const edited = state.stage1Dirty || state.stage1OptionsDirty;
   const pill = $("s1ReceiptPill");
   if (saved) {
-    const label = cfg.phase === "amendment" ? (state.amended ? "Amended" : "Original Form B") : "Saved";
+    const label = cfg.phase === "amendment" ? (state.amended ? "Amended" : "Original choices") : "Saved";
     pill.textContent = stale ? "Update needed" : edited ? "Last saved" : label;
     pill.className = stale || edited ? "pill pill--warn" : "pill pill--success";
   }
@@ -2344,14 +2369,14 @@ function renderAppealPanel() {
     $("appealReceiptBanner").hidden = false;
 
     badge.hidden = true;
-    $("btnSubmitAppeal").textContent = state.config.phase ? "Update Form C" : "Update appeal";
+    $("btnSubmitAppeal").textContent = "Update appeal";
   } else {
     if (appealMathSel) appealMathSel.value = "";
     $("appealNoteInput").value = "";
     $("appealPair2Disclosure").open = false;
     $("appealReceiptBanner").hidden = true;
     badge.hidden = true;
-    $("btnSubmitAppeal").textContent = state.config.phase ? "Submit Form C" : "Submit appeal";
+    $("btnSubmitAppeal").textContent = "Submit appeal";
   }
 
   updateAppealNoteCounter();

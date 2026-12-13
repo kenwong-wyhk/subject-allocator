@@ -804,6 +804,52 @@ def _package_xlsx_sheets(sheets: list[tuple[str, str]]) -> bytes:
     return out.getvalue()
 
 
+def staffing_report(scenario: dict) -> bytes:
+    """Aggregate the chosen timetable without student identities, marks or ranks."""
+    blocks = scenario["block_names"]
+    rows = [["Elective staffing forecast", "Preference trial"],
+            ["Students", len(scenario["students"])],
+            ["Subject", "Groups", "Enrolled", "Capacity", "Spare places", *[f"{b} groups" for b in blocks]]]
+    sections = [entry for name in blocks for entry in scenario["blocks"][name]]
+    for subject in scenario["offered_subjects"]:
+        groups = [g for g in sections if g["subject"] == subject]
+        occupied = sum(g["enrolled"] for g in groups)
+        seats = sum(g["cap"] for g in groups)
+        rows.append([subject, len(groups), occupied, seats, seats - occupied,
+                     *[sum(g["block"] == b for g in groups) for b in blocks]])
+    rows.append(["Total", *[sum(r[i] for r in rows[3:]) for i in range(1, len(rows[2]))]])
+    end = len(rows)
+    rows.extend([[], ["Block", "Teaching group", "Enrolled", "Capacity"]])
+    for g in sections:
+        rows.append([g["block"], g["section_label"], g["enrolled"], g["cap"]])
+    return _package_xlsx_sheets([("Staffing", build_worksheet_xml(rows, {1, 3, end + 2}, {end}))])
+
+
+def class_reports(result: dict, title: str) -> bytes:
+    """One self-contained workbook per form class, with only its own timetables."""
+    groups = {}
+    for student in result["students"]:
+        name = str(student.get("class") or "").strip()
+        if not name:
+            raise ValueError("Check missing class names before sharing results.")
+        groups.setdefault(name, []).append(student)
+    if not groups:
+        raise ValueError("There are no timetables to share.")
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+        for i, (name, students) in enumerate(sorted(groups.items()), 1):
+            rows = [[title, name], ["No.", "Name", "姓名", *result["block_names"], "External", "Maths module"]]
+            for st in sorted(students, key=lambda item: int(item.get("num") or 0)):
+                slots = {a["block"]: a.get("subject") or "Free" for a in st["assignments"]}
+                rows.append([st.get("num"), st.get("name"), st.get("chi_name"),
+                             *[slots[b] for b in result["block_names"]],
+                             st.get("external_elective"), st.get("assigned_math_module")])
+            filename = re.sub(r"[^\w-]+", "_", name)[:48]
+            data = _package_xlsx_sheets([("Timetables", build_worksheet_xml(rows, {2}, {1}))])
+            archive.writestr(f"{i:02}_{filename}_{title.replace(' ', '_')}.xlsx", data)
+    return output.getvalue()
+
+
 def verify_xlsx_bytes(data: bytes) -> list[tuple[str, int]]:
     """Parse every XML part inside .xlsx bytes and return [(sheet_name, row_count), ...]."""
     out: list[tuple[str, int]] = []

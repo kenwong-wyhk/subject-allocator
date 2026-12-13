@@ -236,7 +236,8 @@ FORBIDDEN_SENSITIVE_KEYS = frozenset(
     }
 )
 
-TIMESTAMP_FIELD_NAMES = frozenset(
+SCHEDULE_KEYS = frozenset({"mockOpens", "officialOpens", "officialDeadline"})
+TIMESTAMP_FIELD_NAMES = SCHEDULE_KEYS | frozenset(
     {
         "stage1Deadline",
         "stage2Deadline",
@@ -678,7 +679,14 @@ def sanitize_public_config_doc(config: dict[str, Any]) -> dict[str, Any]:
         "announcement": announcement,
     }
     cycle.validate_config(doc)
-    if set(doc.keys()) - ALLOWED_PUBLIC_CONFIG_KEYS:
+    if config.get("mockOpens") or config.get("annualSchedule"):
+        if stage not in ("form_a", "mock_results", "allocated", "completed"):
+            raise ValueError("Invalid publication milestone for the annual schedule.")
+        if config.get("officialDeadline"):
+            doc["officialDeadline"] = FirestoreTimestamp(config["officialDeadline"])
+        for key, value in cycle.calendar_dates(doc).items():
+            doc[key] = FirestoreTimestamp(value)
+    if set(doc.keys()) - ALLOWED_PUBLIC_CONFIG_KEYS - SCHEDULE_KEYS:
         raise PrivacyViolationError("Unexpected key in public config document.")
     assert_outbound_safe(doc, context="config/public")
     return doc
@@ -1559,7 +1567,7 @@ class LocalPortalStore:
         return stu
 
     def _check_window(self, expected_stage: str, deadline_field: str) -> dict[str, Any]:
-        pub = self.get_doc("config/public")
+        pub = cycle.current(self.get_doc("config/public"))
         if not pub:
             raise PermissionError("Portal configuration is not initialized.")
         allowed = cycle.CHOICES if expected_stage == "stage1_open" else ("form_c",)
@@ -1567,6 +1575,9 @@ class LocalPortalStore:
             raise PermissionError(
                 f"Portal window is currently '{STAGE_LABELS.get(pub.get('stage', 'closed'), pub.get('stage'))}'."
             )
+        if pub.get("mockOpens"):
+            cycle.check_date(pub)
+            return pub
         dl = _parse_iso_dt(pub.get(deadline_field))
         if dl is not None and datetime.now(timezone.utc) > dl:
             raise PermissionError("The submission deadline has passed.")
@@ -1626,7 +1637,7 @@ class LocalPortalStore:
                 raise ValueError("The form has changed. Refresh before submitting.")
             if pub["stage"] == "amendment":
                 if not self.get_doc(f"{collection}/{stu['studentId']}"):
-                    raise ValueError("An amendment requires an existing Form B submission.")
+                    raise ValueError("An amendment requires an existing official submission.")
                 collection = cycle.collection(pub, "amendments")
         path = f"{collection}/{stu['studentId']}"
         existing = self.get_doc(path)
@@ -1837,6 +1848,19 @@ def push_portal_config(
     admin_emails: list[str] | None = None,
 ) -> dict[str, Any]:
     """Push sanitized `/config/public` (and optionally `/config/admins`) to Firestore."""
+    if config.get("annualSchedule"):
+        previous = client.get_doc("config/public") or {}
+        same_year = previous.get("schoolYear") == config.get("schoolYear")
+        stage = "form_a"
+        if same_year and cycle.is_cycle(previous):
+            stage = previous["stage"]
+            if stage == "form_c":
+                stage = "allocated"
+            elif stage in ("form_b", "amendment"):
+                if stage == "amendment" or client.list_doc_ids(cycle.collection(previous, "amendments")):
+                    raise ValueError("Finish the existing amended allocation before scheduling another year.")
+                stage = "mock_results" if client.list_doc_ids(cycle.collection(previous, "mockResults")) else "form_a"
+        config = {**config, "stage": stage}
     clean_pub = sanitize_public_config_doc(config)
     old_offered = (
         normalize_offered_subjects((client.get_doc("config/public") or {}).get("offeredSubjects") or [])
@@ -1961,10 +1985,11 @@ def push_submissions_from_cohort(
     )
     excl_set = {_clean_student_id(x) for x in (excluded_ids or []) if _clean_student_id(x)}
 
-    config = client.get_doc("config/public") or {}
+    config = cycle.current(client.get_doc("config/public")) or {}
+    cycle.check_date(config)
     destination = cycle.collection(config, "submissions")
     if cycle.is_cycle(config) and config["stage"] not in ("form_a", "form_b"):
-        raise ValueError("Import file choices only while Form A or B is open.")
+        raise ValueError("Import file choices only while choices are open.")
     existing_ids: set[str] = set()
     if not overwrite_existing:
         if hasattr(client, "list_doc_ids"):
@@ -2149,7 +2174,7 @@ def fetch_submission_status(
     roster_students: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Return per-class submitted vs pending counts and missing students list."""
-    pub_cfg = client.get_doc("config/public")
+    pub_cfg = cycle.current(client.get_doc("config/public"))
     if roster_students is not None:
         roster = [
             d
@@ -2317,7 +2342,7 @@ def pull_stage1_submissions(
     backup_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Pull Stage 1 choices from Firestore and build a clean Stage 1 cohort + backup CSV."""
-    pub_cfg = client.get_doc("config/public") or {}
+    pub_cfg = cycle.current(client.get_doc("config/public")) or {}
     pub_offered = normalize_offered_subjects(pub_cfg.get("offeredSubjects") or [])
     offered = normalize_offered_subjects(subjects if subjects is not None else pub_offered)
     if not offered:
@@ -2469,6 +2494,7 @@ def pull_stage1_submissions(
     if cycle.is_cycle(pub_cfg):
         cohort["selection_version"] = cycle.receipt_version(pub_cfg, raw_subs)
         cohort["selection_phase"] = pub_cfg["stage"]
+        cohort["scheduled"] = bool(pub_cfg.get("mockOpens"))
         cohort["selection_year"] = pub_cfg["schoolYear"]
         out_filename = f"{pub_cfg['schoolYear']}_{pub_cfg['stage']}_{out_filename}"
     backup_path_str: str | None = None
@@ -2582,7 +2608,7 @@ def publish_round1_results(
     students = scenario.get("students") or []
     if not students:
         raise ValueError("Scenario contains no student assignments to publish.")
-    config = client.get_doc("config/public") or {}
+    config = cycle.current(client.get_doc("config/public")) or {}
     if cycle.is_cycle(config) or scenario.get("selection_version"):
         cycle.check_source(client, config, scenario.get("selection_version"))
         flip_stage = cycle.publication_target(config, scenario)
@@ -2765,7 +2791,7 @@ def publish_final_results(
     students = stage2_result.get("students") or []
     if not students:
         raise ValueError("Stage 2 result contains no student assignments to publish.")
-    config = client.get_doc("config/public") or {}
+    config = cycle.current(client.get_doc("config/public")) or {}
     version = stage2_result.get("selection_version") or (baseline or {}).get("selection_version")
     if cycle.is_cycle(config):
         flip_stage = cycle.publication_target(config, stage2_result, final=True)

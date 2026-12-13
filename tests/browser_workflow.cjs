@@ -269,7 +269,12 @@ with tempfile.TemporaryDirectory() as root:
                            portal_backups_dir=Path(root)/"backups") as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         print(server.server_port, flush=True)
-        sys.stdin.read()
+        # Advance only the test server's school calendar, never the computer clock.
+        from datetime import datetime
+        for line in sys.stdin:
+            instant = datetime.fromisoformat(line.strip())
+            app.cycle.now = lambda: instant
+            print("advanced", flush=True)
         server.shutdown()
 `], { cwd: __dirname + "/..", stdio: ["pipe", "pipe", "inherit"] });
   let browser;
@@ -299,7 +304,18 @@ with tempfile.TemporaryDirectory() as root:
     await require("./workbench_integrity.cjs")(await context.newPage());
     await require("./desktop_recovery.cjs")(await context.newPage());
     await require("./student_recovery.cjs")(await context.newPage());
-    await require("./annual_selection.cjs")(await context.newPage());
+    const year = await browser.newContext({ baseURL, timezoneId: "America/New_York" });
+    year.setDefaultTimeout(12000);
+    year.on("weberror", err => { console.error(err.message); errors.push(err.message); });
+    await year.route("**/*", route => new URL(route.request().url()).origin === baseURL &&
+      route.request().postDataJSON()?.target !== "firebase" ? route.continue() : route.abort());
+    await require("./annual_selection.cjs")(await year.newPage(), async datetime => {
+      const advanced = new Promise(resolve => lines.once("line", resolve));
+      server.stdin.write(datetime + "\n");
+      assert.equal(await advanced, "advanced");
+      await year.clock.setFixedTime(new Date(datetime));
+    });
+    await year.close();
     if (process.env.FIRESTORE_EMULATOR_HOST) {
       await require("./firestore_workflow.cjs")(await context.newPage(), process.env.FIRESTORE_EMULATOR_HOST);
     }
