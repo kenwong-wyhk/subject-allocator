@@ -10,6 +10,17 @@ Double-click `Start Subject Allocator.command` to start the local server on port
 ### Windows Double-Click Launcher
 Double-click `Start Subject Allocator.bat` to start the local server on port `8765` and open your browser automatically (requires **Python 3.10+** from [python.org/downloads](https://www.python.org/downloads/) with **"Add python.exe to PATH"** checked).
 
+## Annual subject selection
+
+Deploying the portal leaves the current collection window and deadline in place. A teacher chooses when to switch forms. The original single-round windows remain available under **Legacy choices**, **Legacy results**, **Legacy appeals** and **Legacy final**.
+
+1. In **1. Choices → Student portal**, check the school year and subject order. Under **Selection window**, choose **Form A · Mock choices** or start with **Form B · Official choices** if the mock exercise is complete. Set a Hong Kong deadline. Use **Push roster & open** for a new roster and leave **Include file choices** off unless importing responses intentionally. Use **Open & save** if the roster is already online.
+2. After the deadline, leave that form selected and use **Pull choices**. Generate the allocation in Stage 2 and publish the mock results in Stage 3. Students submit Form B separately. The order of subjects is fixed for the year.
+3. For July revisions, open **Form B · Amendments** and set its deadline. Pull again to apply amendments while retaining the original Form B submissions. Load F.3 marks or subject priorities locally, generate the official allocation with three blocks, and publish the July allocation in Stage 3.
+4. In Stage 3 set the change deadline and select **Open Form C**. After the deadline, use **Pull Form C requests**. Check all decisions in Stage 4, then publish the confirmed allocation in Stage 5.
+
+Official places and changes require academic merit priority. The ICT formula is **4 × Computer Literacy + English + Mathematics**. Students can take three main electives, two main electives plus one external third, or three main electives plus one external fourth. VA is an external fourth elective only. Music, ERS and PE can be external third or fourth electives.
+
 ## Saving and publishing from the desktop workbench
 
 - Use **Workfile → Save workfile** before closing or refreshing the desktop browser. Finish entries and apply any marksheet edits first. Check the download completed and keep the `.allocator.json` file in a restricted committee folder. It can include student details, marksheets, decisions and appeal notes.
@@ -44,8 +55,8 @@ python3 app.py --port 8765 --no-browser
 python3 cli.py choices.numbers \
   --blocks X1,X2,X3 \
   --cap 32 \
-  --classes VA=0..1 \
-  --mode cohort_satisfaction \
+  --classes Phy=1..2 \
+  --mode strict_merit \
   --out-dir ./allocation_output
 ```
 With an optional per-subject allocation order file:

@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from allocator import selection_cycle as cycle
 from allocator.appeals import AppealConflictError, solve_appeals
 from allocator.exporter import (
     build_comparison_csv_bytes,
@@ -678,9 +679,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             payload = {
                 "config": strip_for_json(store.get_doc("config/public")),
                 "student": stu,
-                "submission": store.get_doc(f"submissions/{sid}"),
-                "result": store.get_doc(f"results/{sid}"),
-                "appeal": store.get_doc(f"appeals/{sid}"),
+                **cycle.student_records(store, store.get_doc("config/public"), sid),
             }
             assert_outbound_safe(payload, context=f"student-portal/me/{sid}")
             self._send_json(payload)
@@ -1145,6 +1144,13 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             config=config,
             order_data=order_data,
         )
+        if body.get("selection_version"):
+            for scenario in result["scenarios"]:
+                if body.get("selection_phase") not in cycle.MOCK:
+                    cycle.check_order(order_data, scenario["students"], scenario["offered_subjects"])
+                    cycle.check_merit(scenario)
+                scenario["selection_version"] = body["selection_version"]
+                scenario["selection_phase"] = body.get("selection_phase")
         run_id = _store_run(result)
         _store_run_inputs(
             run_id,
@@ -1212,6 +1218,9 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             order_data=body.get("order"),
             cohort_data=body.get("cohort"),
         )
+        if scenario.get("selection_phase"):
+            baseline["selection_phase"] = scenario["selection_phase"]
+            baseline["selection_version"] = scenario.get("selection_version")
         self._send_json({"baseline": baseline})
 
     def _handle_stage2_parse_round1(self) -> None:
@@ -1328,6 +1337,9 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         appeals = body.get("appeals") or []
         block_swap_mode = str(body.get("block_swap_mode") or "allow_block_swaps")
         appeal_priority_mode = str(body.get("appeal_priority_mode") or "max_appeals")
+        if baseline.get("selection_phase") in cycle.PHASES and baseline["selection_phase"] not in cycle.MOCK:
+            cycle.check_order(baseline.get("order"), baseline["students"], baseline["subjects"])
+            appeal_priority_mode = "merit_priority"
         class_caps_override = body.get("class_caps_override")
         raw_m1_cap = body.get("m1_cap") if "m1_cap" in body else body.get("m1Cap")
         raw_m2_cap = body.get("m2_cap") if "m2_cap" in body else body.get("m2Cap")
@@ -1340,6 +1352,8 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             m1_cap=raw_m1_cap,
             m2_cap=raw_m2_cap,
         )
+        if baseline.get("selection_version"):
+            result["selection_version"] = baseline["selection_version"]
         run_id = _store_stage2_run(result)
         result["run_id"] = run_id
         self._send_json(result)
@@ -1744,6 +1758,11 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         ):
             return
         cur_cfg = client.get_doc("config/public") or {}
+        if cycle.is_cycle(cur_cfg):
+            if has_announce:
+                cur_cfg["announcement"] = str(body.get("announcement") or "").strip()[:600]
+                client.patch_doc("config/public", sanitize_public_config_doc(cur_cfg))
+            return
         if extra_deadline is not None:
             cur_cfg["stage2Deadline"] = extra_deadline or None
         if has_announce:
@@ -1988,7 +2007,9 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         store = self._portal_store()
         cfg = store.get_doc("config/public") or {}
         cfg["stage"] = stage
-        saved = store.patch_doc("config/public", sanitize_public_config_doc(cfg))
+        clean = sanitize_public_config_doc(cfg)
+        cycle.prepare_phase(store, clean)
+        saved = store.patch_doc("config/public", clean)
         self._send_json({"ok": True, "config": strip_for_json(saved)})
 
     def _handle_student_portal_submit_stage1(self) -> None:

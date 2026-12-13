@@ -1,0 +1,156 @@
+"""Exercise the annual workflow with a synthetic roster and a contested seat."""
+
+import unittest
+
+from allocator import selection_cycle as cycle
+from allocator.appeals import solve_appeals
+from allocator.exporter import build_stage2_xlsx_bytes
+from allocator.publication import parse_saved_result
+from allocator.firebase_sync import (
+    LocalPortalStore, check_portal_appeal_decisions, fetch_submission_status,
+    publish_final_results, publish_round1_results, pull_stage1_submissions,
+    pull_stage2_appeals, push_portal_config, push_roster,
+)
+from allocator.parsers import baseline_from_stage1_scenario, parse_allocation_order
+from allocator.solver import solve_scenarios
+
+
+class TestSelectionCycle(unittest.TestCase):
+    def setUp(self):
+        self.store = LocalPortalStore()
+        self.subjects = ["Phy", "Chem", "Bio", "ICT"]
+        self.year = "2026-2027"
+        push_roster(self.store, [
+            {"id_str": str(260000+i), "class": "3A", "num": i, "name": f"Student {i}"}
+            for i in (1, 2, 3)
+        ])
+        self.open_phase("form_a")
+
+    def open_phase(self, phase, **extra):
+        config = {"stage": phase, "schoolYear": self.year, "offeredSubjects": self.subjects, **extra}
+        push_portal_config(self.store, config)
+        self.cfg = self.store.get_doc("config/public")
+
+    def send(self, sid="260001", **changes):
+        return self.store.student_submit_stage1(sid, {
+            "phase": self.cfg["stage"], "schoolYear": self.year, "parentDiscussed": True,
+            "ranks": [1, 2, 3, 4], **changes,
+        })
+
+    def allocate(self):
+        cohort = pull_stage1_submissions(self.store)["cohort"]
+        order = parse_allocation_order(
+            b"ID,Phy,Chem,Bio,ICT\n260001,3,1,1,1\n260002,2,2,2,2\n260003,1,3,3,3\n",
+            "priority.csv", cohort["students"], cohort["subjects"])
+        config = {
+            "block_names": ["X1", "X2", "X3"], "allocation_mode": "strict_merit",
+            "subjects_config": [
+                {"subject": s, "min_classes": 1, "max_classes": 1, "max_class_size": 1 if s == "Phy" else 3,
+                 "block_rule": "spread", "allowed_blocks": [0, 1, 2]} for s in self.subjects
+            ],
+        }
+        scenario = solve_scenarios(cohort["students"], cohort["subjects"], config, order)["scenarios"][0]
+        scenario["selection_version"] = cohort["selection_version"]
+        return scenario, order
+
+    def test_subject_combinations_and_order(self):
+        for invalid in (dict(external3rd="VA"), dict(external3rd="PE", external4th="VA"),
+                        dict(external4th="Other"), dict(parentDiscussed=False), dict(phase="form_b")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.send(**invalid)
+        self.send(external4th="VA")
+        self.send("260002", external3rd="Music")
+        self.send("260003")
+        rows = pull_stage1_submissions(self.store)["cohort"]["students"]
+        self.assertEqual(rows[0]["external_4th"], ["VA"])
+        self.assertEqual(rows[1]["external_3rd"], ["Music"])
+        with self.assertRaisesRegex(ValueError, "subject order"):
+            self.open_phase("form_b", offeredSubjects=self.subjects[::-1])
+        with self.assertRaisesRegex(ValueError, "external"):
+            self.open_phase("form_b", offeredSubjects=self.subjects + ["VA"])
+
+    def test_amendments_and_academic_years(self):
+        self.send(external3rd="ERS")
+        self.open_phase("form_b")
+        self.assertEqual(fetch_submission_status(self.store)["submitted_count"], 0)
+        self.send(external4th="VA")
+        self.send("260002", external3rd="Music")
+        before = self.store.get_doc("selection/2026-2027/formB/260001")
+        self.open_phase("amendment")
+        with self.assertRaisesRegex(ValueError, "existing Form B"):
+            self.send("260003")
+        self.send(external4th="PE")
+        self.assertEqual(self.store.get_doc("selection/2026-2027/formB/260001"), before)
+        rows = pull_stage1_submissions(self.store)["cohort"]["students"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["external_4th"], ["PE"])
+        self.assertEqual(rows[1]["external_3rd"], ["Music"])
+        self.assertEqual(self.store.get_doc("selection/2026-2027/formA/260001")["external3rd"], "ERS")
+        self.year = "2027-2028"
+        self.open_phase("form_a")
+        self.assertEqual(fetch_submission_status(self.store)["submitted_count"], 0)
+
+    def test_publish_and_change(self):
+        for sid in ("260001", "260002", "260003"):
+            self.send(sid)
+        mock, _ = self.allocate()
+        self.assertEqual(publish_round1_results(self.store, mock)["stage"], "mock_results")
+        self.open_phase("form_b")
+        for sid in ("260001", "260002", "260003"):
+            self.send(sid)
+        with self.assertRaisesRegex(ValueError, "current online form"):
+            publish_round1_results(self.store, mock)
+        scenario, order = self.allocate()
+        for wrong in (dict(allocation_mode="cohort_satisfaction"), dict(merit_value_type="fallback_order"),
+                      dict(active_formulas={"ICT": "AVG"}), dict(justified_envy_count=1)):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                publish_round1_results(self.store, {**scenario, **wrong})
+        self.assertEqual(self.store.list_docs("selection/2026-2027/results"), [])
+        self.open_phase("amendment")
+        self.send(external4th="VA")
+        with self.assertRaisesRegex(ValueError, "current online form"):
+            publish_round1_results(self.store, scenario)
+        scenario, order = self.allocate()
+        winners = [s["id_str"] for s in scenario["students"] if any(
+            a["subject"] == "Phy" for a in s["assignments"])]
+        self.assertEqual(winners, ["260003"])
+        self.assertEqual(publish_round1_results(self.store, scenario)["stage"], "allocated")
+        baseline = baseline_from_stage1_scenario(scenario, order)
+        self.open_phase("form_c")
+        self.store.student_submit_appeal("260001", {
+            "phase": "form_c", "schoolYear": self.year, "parentDiscussed": True,
+            "dropSubject": "ICT", "addSubject": "Phy", "note": "I would like to study Physics at university.",
+        })
+        requests = pull_stage2_appeals(self.store, baseline)["appeals"]
+        self.assertEqual(len(requests), 1)
+        with self.assertRaisesRegex(ValueError, "no matching"):
+            check_portal_appeal_decisions(self.store, baseline, [])
+        result = solve_appeals(baseline, requests, appeal_priority_mode="merit_priority")
+        check_portal_appeal_decisions(self.store, baseline, result["appeal_audit"])
+        with self.assertRaisesRegex(ValueError, "academic merit"):
+            publish_final_results(self.store, {**result, "appeal_priority_mode": "max_appeals"}, baseline=baseline)
+        result["selection_version"] = scenario["selection_version"]
+        original = baseline["students"][0]["round1_assignments"][0]
+        saved = parse_saved_result(build_stage2_xlsx_bytes(result), "final.xlsx")
+        self.assertEqual(saved["stage2_result"]["selection_version"], scenario["selection_version"])
+        self.open_phase("stage1_open")
+        with self.assertRaisesRegex(ValueError, "matching school year"):
+            publish_round1_results(self.store, scenario)
+        with self.assertRaisesRegex(ValueError, "matching school year"):
+            publish_final_results(self.store, saved["stage2_result"], baseline=saved["baseline"])
+        self.assertEqual(self.store.list_docs("results"), [])
+        self.open_phase("form_c")
+        with self.assertRaisesRegex(ValueError, "current online form"):
+            publish_final_results(self.store, {**result, "selection_version": "stale"}, baseline=baseline)
+        two = {**result["students"][0], "external_3rd": ["PE"], "external_4th": ["VA"]}
+        with self.assertRaisesRegex(ValueError, "one external"):
+            publish_final_results(self.store, {**result, "students": [two]}, baseline=baseline)
+        bad = {**original, "subject": "Other"}
+        baseline["students"][0]["round1_assignments"][0] = bad
+        with self.assertRaisesRegex(ValueError, "differs from the July"):
+            publish_final_results(self.store, result, baseline=baseline)
+        self.assertEqual(self.store.list_docs("selection/2026-2027/finalResults"), [])
+        self.assertEqual(publish_final_results(self.store, saved["stage2_result"], baseline=saved["baseline"])["stage"], "completed")
+        for collection in ("results", "mockResults", "finalResults"):
+            self.assertEqual(len(self.store.list_docs("selection/2026-2027/" + collection)), 3)
+        self.assertEqual(self.store.list_docs("results"), [])

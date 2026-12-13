@@ -266,8 +266,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--appeal-priority",
         choices=["max_appeals", "merit_priority"],
-        default="max_appeals",
-        help="Stage 2 Toggle B: 'max_appeals' (default) or 'merit_priority'",
+        default="merit_priority",
+        help="Appeal priority defaults to academic merit (merit_priority)",
     )
     parser.add_argument(
         "--block-cap",
@@ -319,8 +319,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--mode",
         choices=["cohort_satisfaction", "strict_merit"],
-        default="cohort_satisfaction",
-        help="Allocation mode (default: cohort_satisfaction)",
+        default="strict_merit",
+        help="Allocation mode (default: strict_merit)",
     )
     parser.add_argument(
         "--scoring",

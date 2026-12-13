@@ -11,6 +11,67 @@ const PORTAL_BROADCAST_CHANNEL = "subject-allocator-portal";
 const DRAFT_STORAGE_PREFIX = "subject_allocator_s1_draft_v1";
 const FIREBASE_REFRESH_MIN_INTERVAL_MS = 5000;
 
+const SCHOOL_PHASES = {
+  form_a: ["stage1_open", "Form A · Mock choices", "This is a practice submission. Submit Form B separately when official selection opens."],
+  mock_results: ["round1_published", "Mock results", "These results are for planning. They do not reserve places."],
+  form_b: ["stage1_open", "Form B · Official choices", "Submit your official choices here, even if you completed Form A."],
+  amendment: ["stage1_open", "Form B · Amend choices", "Your existing Form B remains valid unless you submit an amendment."],
+  allocated: ["round1_published", "July allocation", "Your allocated subjects are shown below. Use Form C when the change window opens."],
+  form_c: ["stage2_open", "Form C · Subject change", "Review your July allocation and explain the change you are requesting. Your current allocation stands until the school confirms a change."],
+  completed: ["final_published", "Confirmed allocation", "The school has completed its review of subject changes."],
+};
+
+function portalConfig(raw) {
+  if (!raw || !Object.hasOwn(SCHOOL_PHASES, raw.stage)) return raw;
+  return { ...raw, phase: raw.stage, stage: SCHOOL_PHASES[raw.stage][0] };
+}
+
+function recordPath(cfg, name) {
+  if (!cfg.phase) return name;
+  const mock = ["form_a", "mock_results"].includes(cfg.phase);
+  if (name === "submissions") name = mock ? "formA" : "formB";
+  if (name === "results") {
+    if (mock || ["form_b", "amendment"].includes(cfg.phase)) name = "mockResults";
+    else if (cfg.phase === "completed") name = "finalResults";
+  }
+  return `selection/${cfg.schoolYear}/${name}`;
+}
+
+async function readStudentRecords(cfg, sid) {
+  const { db, fsMod } = state.fb;
+  const read = async name => {
+    const snap = await fsMod.getDoc(fsMod.doc(db, recordPath(cfg, name), sid));
+    return snap.exists() ? snap.data() : null;
+  };
+  const [original, amendment, result, appeal] = await Promise.all([
+    read("submissions"),
+    ["amendment", "allocated", "form_c", "completed"].includes(cfg.phase) ? read("amendments") : null,
+    cfg.phase === "form_a" ? null : read("results"), read("appeals"),
+  ]);
+  return { submission: amendment || original, amended: Boolean(amendment), result, appeal };
+}
+
+function applyStudentRecords(records) {
+  state.submission = records.submission;
+  state.amended = Boolean(records.amended);
+  state.submissionRawSubmittedAt = records.submission?.submittedAt || null;
+  state.result = records.result;
+  state.appeal = records.appeal;
+  state.appealRawSubmittedAt = records.appeal?.submittedAt || null;
+}
+
+function showCombination(expired) {
+  const el = $("electiveCombination");
+  if (!el) return;
+  const annual = Boolean(state.config?.phase);
+  el.parentElement.hidden = !annual;
+  el.disabled = expired;
+  const third = $("ext3Select"), fourth = $("ext4Select");
+  el.value = third.value ? "third" : fourth.value ? "fourth" : "main";
+  third.parentElement.hidden = annual && el.value !== "third";
+  fourth.parentElement.hidden = annual && el.value !== "fourth";
+}
+
 const STAGE_TITLES = {
   closed: "Portal closed",
   stage1_open: "Subject choices",
@@ -383,20 +444,16 @@ async function loadLocalStudent(studentId) {
   try {
     const data = await apiJson(`/api/student-portal/me?student_id=${encodeURIComponent(studentId)}`);
     state.simStudentId = data.student.studentId;
-    state.config = data.config;
+    state.config = portalConfig(data.config);
     state.student = data.student;
-    state.submission = data.submission;
-    state.submissionRawSubmittedAt = data.submission ? data.submission.submittedAt : null;
-    state.result = data.result;
-    state.appeal = data.appeal;
-    state.appealRawSubmittedAt = data.appeal ? data.appeal.submittedAt : null;
+    applyStudentRecords(data);
     state.stage1Dirty = false;
     state.stage1OptionsDirty = false;
 
     $("simStudentSelect").value = state.simStudentId;
     $("simLoginSelect").value = state.simStudentId;
     if (state.config && state.config.stage) {
-      $("simStageSelect").value = state.config.stage;
+      $("simStageSelect").value = state.config.phase || state.config.stage;
     }
 
     const url = new URL(window.location.href);
@@ -445,7 +502,7 @@ async function loadFirebaseStudent(user, explicitStudentId = null) {
       setOnlyView("signInView");
       return;
     }
-    state.config = pubSnap.data();
+    state.config = portalConfig(pubSnap.data());
 
     const candidateId = explicitStudentId || inferStudentIdFromEmail(email);
     if (!candidateId) {
@@ -493,17 +550,7 @@ async function loadFirebaseStudent(user, explicitStudentId = null) {
     state.student = stuSnap.data();
     const sid = state.student.studentId || candidateId;
 
-    const [subSnap, resSnap, apSnap] = await Promise.all([
-      getDoc(doc(db, "submissions", sid)).catch(() => null),
-      getDoc(doc(db, "results", sid)).catch(() => null),
-      getDoc(doc(db, "appeals", sid)).catch(() => null),
-    ]);
-
-    state.submission = subSnap && subSnap.exists() ? subSnap.data() : null;
-    state.submissionRawSubmittedAt = state.submission ? state.submission.submittedAt : null;
-    state.result = resSnap && resSnap.exists() ? resSnap.data() : null;
-    state.appeal = apSnap && apSnap.exists() ? apSnap.data() : null;
-    state.appealRawSubmittedAt = state.appeal ? state.appeal.submittedAt : null;
+    applyStudentRecords(await readStudentRecords(state.config, sid));
     state.stage1Dirty = false;
     state.stage1OptionsDirty = false;
     state.lastRemoteRefreshAt = Date.now();
@@ -518,7 +565,7 @@ async function loadFirebaseStudent(user, explicitStudentId = null) {
 function buildConfigFingerprint(cfg) {
   if (!cfg) return "";
   return JSON.stringify({
-    stage: cfg.stage || "",
+    stage: cfg.phase || cfg.stage || "",
     schoolYear: cfg.schoolYear || "",
     offeredSubjects: normalizeOfferedSubjects(cfg.offeredSubjects),
     external3rdOptions: Array.isArray(cfg.external3rdOptions) ? cfg.external3rdOptions : null,
@@ -697,6 +744,8 @@ async function refreshPortalMetadataSilently(trigger = "focus") {
 
       if (superseded()) return;
       const prevAppealDraft = prevStage === "stage2_open" ? captureAppealFormDraft() : null;
+      data.config = portalConfig(data.config);
+      const sameForm = data.config?.phase === state.config?.phase && data.config?.schoolYear === state.config?.schoolYear;
       const nextFingerprint = buildLocalPayloadFingerprint(data);
       if (nextFingerprint === prevFingerprint) return;
 
@@ -708,19 +757,15 @@ async function refreshPortalMetadataSilently(trigger = "focus") {
       const keepInProgressOrder =
         prevStage === "stage1_open" &&
         data.config &&
-        data.config.stage === "stage1_open" &&
+        sameForm && data.config.stage === "stage1_open" &&
         prevOrdered.length > 0 &&
         (state.stage1Dirty || !subChanged);
 
-      state.config = data.config;
+      state.config = portalConfig(data.config);
       state.student = data.student;
-      state.submission = data.submission;
-      state.submissionRawSubmittedAt = data.submission ? data.submission.submittedAt : null;
-      state.result = data.result;
-      state.appeal = data.appeal;
-      state.appealRawSubmittedAt = data.appeal ? data.appeal.submittedAt : null;
+      applyStudentRecords(data);
       if (state.config && state.config.stage && $("simStageSelect")) {
-        $("simStageSelect").value = state.config.stage;
+        $("simStageSelect").value = state.config.phase || state.config.stage;
       }
 
       renderWorkspace({
@@ -728,11 +773,11 @@ async function refreshPortalMetadataSilently(trigger = "focus") {
           preserveInProgress: keepInProgressOrder,
           prevOffered,
           prevOrdered,
-          prevOptions,
+          prevOptions: sameForm ? prevOptions : null,
         },
       });
       if (
-        prevAppealDraft &&
+        sameForm && prevAppealDraft &&
         state.config &&
         state.config.stage === "stage2_open" &&
         nextAppealStamp === prevAppealStamp
@@ -760,7 +805,7 @@ async function refreshPortalMetadataSilently(trigger = "focus") {
       const pubSnap = await fsMod.getDoc(fsMod.doc(db, "config", "public"));
       state.lastRemoteRefreshAt = Date.now();
       if (superseded() || !pubSnap.exists()) return;
-      const nextCfg = pubSnap.data();
+      const nextCfg = portalConfig(pubSnap.data());
       if (buildConfigFingerprint(nextCfg) === buildConfigFingerprint(state.config)) return;
 
       const prevStage = state.config && state.config.stage;
@@ -769,42 +814,25 @@ async function refreshPortalMetadataSilently(trigger = "focus") {
       const prevOptions = stage1RefreshOptions();
       const prevAppealDraft = prevStage === "stage2_open" ? captureAppealFormDraft() : null;
 
-      state.config = nextCfg;
-      const sid = state.student && state.student.studentId;
-      if (sid && nextCfg.stage !== prevStage) {
-        const { doc, getDoc } = fsMod;
-        if (["round1_published", "stage2_open", "final_published"].includes(nextCfg.stage)) {
-          const [resSnap, apSnap] = await Promise.all([
-            getDoc(doc(db, "results", sid)).catch(() => null),
-            nextCfg.stage === "stage2_open" ? getDoc(doc(db, "appeals", sid)).catch(() => null) : Promise.resolve(null),
-          ]);
-          if (resSnap) {
-            state.result = resSnap.exists() ? resSnap.data() : null;
-          }
-          if (apSnap) {
-            state.appeal = apSnap.exists() ? apSnap.data() : null;
-            state.appealRawSubmittedAt = state.appeal ? state.appeal.submittedAt : null;
-          }
-        } else if (nextCfg.stage === "stage1_open") {
-          const subSnap = await getDoc(doc(db, "submissions", sid)).catch(() => null);
-          if (subSnap && subSnap.exists()) {
-            state.submission = subSnap.data();
-            state.submissionRawSubmittedAt = state.submission.submittedAt;
-          }
-        }
+      const sameForm = nextCfg.phase === state.config.phase && nextCfg.schoolYear === state.config.schoolYear;
+      if (!sameForm || nextCfg.stage !== prevStage) {
+        const records = await readStudentRecords(nextCfg, state.student.studentId);
+        if (superseded()) return;
+        applyStudentRecords(records);
       }
+      state.config = nextCfg;
       renderWorkspace({
         stage1Refresh: {
           preserveInProgress:
             prevStage === "stage1_open" &&
-            nextCfg.stage === "stage1_open" &&
+            sameForm && nextCfg.stage === "stage1_open" &&
             prevOrdered.length > 0,
           prevOffered,
           prevOrdered,
-          prevOptions,
+          prevOptions: sameForm ? prevOptions : null,
         },
       });
-      if (prevAppealDraft && nextCfg.stage === "stage2_open") {
+      if (sameForm && prevAppealDraft && nextCfg.stage === "stage2_open") {
         restoreAppealFormDraft(prevAppealDraft);
       }
     } catch (_) {
@@ -942,7 +970,16 @@ function renderWorkspace(options = {}) {
   pillEl.className = pillMeta.cls;
   $("stageYearTag").textContent = cfg.schoolYear || "";
   $("stageYearTag").hidden = true;
-  $("stageBannerTitle").textContent = STAGE_TITLES[stage] || STAGE_TITLES.closed;
+  const phase = SCHOOL_PHASES[cfg.phase];
+  $("stageBannerTitle").textContent = phase?.[1] || STAGE_TITLES[stage] || STAGE_TITLES.closed;
+  const missingOriginal = cfg.phase === "amendment" && !state.submission;
+  if ($("phaseGuidance")) {
+    $("phaseGuidance").hidden = !phase;
+    $("phaseGuidance").textContent = missingOriginal
+      ? "No original Form B was found. Contact the school before requesting an amendment."
+      : phase?.[2] || "";
+  }
+  if ($("selectionGuide")) $("selectionGuide").hidden = !phase;
 
   const ann = String(cfg.announcement || "").trim();
   $("stageAnnouncement").textContent = ann;
@@ -958,14 +995,15 @@ function renderWorkspace(options = {}) {
 
   // Panel visibility
   $("closedPanel").hidden = stage !== "closed";
-  $("stage1Panel").hidden = stage !== "stage1_open";
-  $("resultsPanel").hidden = !["round1_published", "stage2_open", "final_published"].includes(stage);
+  $("stage1Panel").hidden = stage !== "stage1_open" || missingOriginal;
+  const showMock = ["form_b", "amendment"].includes(cfg.phase) && Boolean(state.result);
+  $("resultsPanel").hidden = !showMock && !["round1_published", "stage2_open", "final_published"].includes(stage);
   $("appealPanel").hidden = stage !== "stage2_open";
 
   if (stage === "stage1_open") {
     renderStage1Ranker(options.stage1Refresh || {});
   }
-  if (["round1_published", "stage2_open", "final_published"].includes(stage)) {
+  if (!$("resultsPanel").hidden) {
     renderResultsPanel(stage);
   }
   if (stage === "stage2_open") {
@@ -1157,7 +1195,8 @@ function getSubmissionStamp(sub) {
 function getDraftStorageKey(studentId) {
   const sid = String(studentId ?? "").trim();
   if (!sid) return null;
-  return `${DRAFT_STORAGE_PREFIX}:${state.mode}:${sid}`;
+  const form = state.config?.phase ? `:${state.config.schoolYear}:${state.config.phase}` : "";
+  return `${DRAFT_STORAGE_PREFIX}:${state.mode}${form}:${sid}`;
 }
 
 function readLocalDraft(studentId) {
@@ -1201,7 +1240,11 @@ function clearStudentDraft() {
   const key = getDraftStorageKey(state.student?.studentId);
   if (!key) return;
   try {
-    window.localStorage.removeItem(key);
+    const prefix = `${DRAFT_STORAGE_PREFIX}:${state.mode}:`;
+    const suffix = `:${state.student.studentId}`;
+    for (const name of Object.keys(window.localStorage)) {
+      if (name.startsWith(prefix) && name.endsWith(suffix)) window.localStorage.removeItem(name);
+    }
   } catch (_) {
     // Storage may be unavailable in a private browsing session.
   }
@@ -1487,6 +1530,7 @@ function renderStage1Ranker({
     $("ext4Select").value = "";
   }
   $("ext4Select").disabled = expired;
+  showCombination(expired);
 
   // Compact saved receipt strip
   if (state.submission) {
@@ -1500,9 +1544,10 @@ function renderStage1Ranker({
     );
     const savedTopList = savedOrdered.slice(0, recInfo.primaryCount).map((x) => x.subj).join(", ");
     const timeStr = formatTimeShort(ts);
-    const extPart = savedExt3 ? ` + ${savedExt3}` : "";
+    const extPart = savedExt3 ? ` + ${savedExt3}` : savedExt4 ? ` + ${savedExt4} (4th)` : "";
+    const mathPart = normalizeMathChoice(state.submission.mathModule);
     const metaEl = $("s1ReceiptMeta");
-    metaEl.textContent = [timeStr, savedTopList ? `${savedTopList}${extPart}` : ""].filter(Boolean).join(": ");
+    metaEl.textContent = [timeStr, savedTopList ? `${savedTopList}${extPart}` : "", mathPart].filter(Boolean).join(" · ");
     metaEl.title = `Saved ${formatDateTime(ts)} (ID: ${state.student.studentId})`;
     $("s1ReceiptBanner").hidden = false;
   } else {
@@ -1514,13 +1559,13 @@ function renderStage1Ranker({
     const nextParentDiscussed =
       prevOptions && prevOptions.parentDiscussed !== undefined
         ? Boolean(prevOptions.parentDiscussed)
-        : Boolean(state.submission && state.submission.parentDiscussed === true);
+        : Boolean(state.submission?.parentDiscussed && (cfg.phase !== "amendment" || state.amended));
     s1ConsentCheck.checked = nextParentDiscussed;
     s1ConsentCheck.disabled = expired;
     setConsentError("s1", "");
   }
 
-  $("btnSubmitStage1").textContent = "Save choices";
+  $("btnSubmitStage1").textContent = ({ form_a: "Submit Form A", form_b: "Submit Form B", amendment: "Save amendment" })[cfg.phase] || "Save choices";
   $("btnResetDefaultOrder").disabled = expired;
   $("btnResetDefaultOrder").hidden = expired;
   $("btnSubmitStage1").hidden = expired;
@@ -1581,7 +1626,8 @@ function updateChoiceStatus() {
   const edited = state.stage1Dirty || state.stage1OptionsDirty;
   const pill = $("s1ReceiptPill");
   if (saved) {
-    pill.textContent = stale ? "Update needed" : edited ? "Last saved" : "Saved";
+    const label = cfg.phase === "amendment" ? (state.amended ? "Amended" : "Original Form B") : "Saved";
+    pill.textContent = stale ? "Update needed" : edited ? "Last saved" : label;
     pill.className = stale || edited ? "pill pill--warn" : "pill pill--success";
   }
   if (expired) {
@@ -1806,6 +1852,13 @@ async function handleSubmitStage1() {
   }
   const ext3 = normalizeExternalChoice($("ext3Select").value);
   const ext4 = normalizeExternalChoice($("ext4Select").value);
+  if (state.config.phase) {
+    const combination = $("electiveCombination")?.value;
+    if (!combination || Boolean(ext3) !== (combination === "third") || Boolean(ext4) !== (combination === "fourth")) {
+      showAlert("Check your electives", "Select the external subject for your chosen combination, or choose three school electives.");
+      return;
+    }
+  }
   if (ext3 && ext4 && ext3.toLowerCase() === ext4.toLowerCase()) {
     showAlert("Duplicate external elective", `You cannot select ${ext3} as both your External 3rd and External 4th elective.`);
     return;
@@ -1832,12 +1885,15 @@ async function handleSubmitStage1() {
   btn.textContent = "Saving…";
 
   try {
-    const isUpdate = Boolean(state.submission);
+    const amending = state.config.phase === "amendment";
+    const isUpdate = Boolean(state.submission) && (!amending || state.amended);
     if (state.mode === "local") {
       const resp = await apiJson("/api/student-portal/submit-stage1", {
         method: "POST",
         body: JSON.stringify({
           student_id: state.student.studentId,
+          phase: state.config.phase,
+          schoolYear: state.config.schoolYear,
           email: state.student.email,
           ranks: check.ranks,
           mathModule,
@@ -1850,7 +1906,7 @@ async function handleSubmitStage1() {
       state.submissionRawSubmittedAt = resp.submission.submittedAt;
     } else {
       const { db, fsMod } = state.fb;
-      const { doc, setDoc, addDoc, collection, getDoc, serverTimestamp } = fsMod;
+      const { doc, writeBatch, collection, getDoc, serverTimestamp } = fsMod;
       const sid = state.student.studentId;
       const email = state.authUser.email;
 
@@ -1865,7 +1921,9 @@ async function handleSubmitStage1() {
         submittedAt: isUpdate && state.submissionRawSubmittedAt ? state.submissionRawSubmittedAt : serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
-      await setDoc(doc(db, "submissions", sid), payload);
+      const ref = doc(db, recordPath(state.config, amending ? "amendments" : "submissions"), sid);
+      const batch = writeBatch(db);
+      batch.set(ref, payload);
 
       const primaryCount = getPrimaryChoiceCount(ext3, state.config, state.orderedSubjects.length);
       const topChoices = state.orderedSubjects.slice(0, primaryCount).join(", ");
@@ -1873,22 +1931,24 @@ async function handleSubmitStage1() {
         `Top ${primaryCount} in-school: ${topChoices}` +
         (ext3 ? ` | Ext3: ${ext3}` : "") +
         (ext4 ? ` | Ext4: ${ext4}` : "");
-      await addDoc(collection(db, "auditLogs"), {
+      batch.set(doc(collection(db, "auditLogs")), {
         studentId: sid,
         email,
         action: isUpdate ? "stage1_update" : "stage1_submit",
-        stage: "stage1_open",
+        stage: state.config.phase || "stage1_open",
         summary: summary.slice(0, 400),
         createdAt: serverTimestamp(),
       });
 
-      const fresh = await getDoc(doc(db, "submissions", sid));
+      await batch.commit();
+      const fresh = await getDoc(ref);
       state.submission = fresh.exists() ? fresh.data() : { ...payload, submittedAt: new Date(), updatedAt: new Date() };
       state.submissionRawSubmittedAt = state.submission.submittedAt;
     }
 
     state.stage1Dirty = false;
     state.stage1OptionsDirty = false;
+    state.amended = amending;
     persistCurrentDraft();
     renderStage1Ranker();
     showInView($("s1ReceiptBanner"));
@@ -2063,7 +2123,10 @@ function renderResultsPanel(stage) {
   const isFinal = stage === "final_published";
 
   $("resultsHeading").textContent = isFinal ? "Final timetable" : "Round 1 timetable";
-  $("resultsHeading").classList.toggle("visually-hidden", stage !== "stage2_open");
+  if (state.config.phase && !isFinal) {
+    $("resultsHeading").textContent = ["allocated", "form_c"].includes(state.config.phase) ? "July allocation" : "Mock timetable";
+  }
+  $("resultsHeading").classList.toggle("visually-hidden", !state.config.phase && stage !== "stage2_open");
 
   if (!res || (!Array.isArray(res.round1Assignments) && !Array.isArray(res.finalAssignments))) {
     $("resultMissingNote").hidden = false;
@@ -2126,7 +2189,7 @@ function renderResultsPanel(stage) {
     });
     const hasMathDiff = showMathTile && r1MathMod !== finMathMod;
     if (r1List.length > 0 && (hasSlotDiff || hasMathDiff)) {
-      $("round1SlotsHeading").textContent = "Round 1";
+      $("round1SlotsHeading").textContent = state.config.phase ? "July allocation" : "Round 1";
       $("round1SlotsHeading").hidden = false;
       renderSlotTiles($("round1SlotsGrid"), r1List, null, {
         show: showMathTile,
@@ -2206,7 +2269,7 @@ function renderAppealPanel() {
   otherOffered.forEach((s) => {
     addOpts.push(`<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`);
   });
-  if (!hasFree) {
+  if (!hasFree && !(cfg.phase && state.submission?.external4th)) {
     addOpts.push(`<option value="${ADD_EXTERNAL_3RD}">External 3rd (free block)</option>`);
   }
   $("appealAddSelect").innerHTML = addOpts.join("");
@@ -2281,14 +2344,14 @@ function renderAppealPanel() {
     $("appealReceiptBanner").hidden = false;
 
     badge.hidden = true;
-    $("btnSubmitAppeal").textContent = "Update appeal";
+    $("btnSubmitAppeal").textContent = state.config.phase ? "Update Form C" : "Update appeal";
   } else {
     if (appealMathSel) appealMathSel.value = "";
     $("appealNoteInput").value = "";
     $("appealPair2Disclosure").open = false;
     $("appealReceiptBanner").hidden = true;
     badge.hidden = true;
-    $("btnSubmitAppeal").textContent = "Submit appeal";
+    $("btnSubmitAppeal").textContent = state.config.phase ? "Submit Form C" : "Submit appeal";
   }
 
   updateAppealNoteCounter();
@@ -2459,6 +2522,8 @@ async function handleSubmitAppeal(event) {
         method: "POST",
         body: JSON.stringify({
           student_id: state.student.studentId,
+          phase: state.config.phase,
+          schoolYear: state.config.schoolYear,
           email: state.student.email,
           dropSubject,
           addSubject,
@@ -2494,7 +2559,7 @@ async function handleSubmitAppeal(event) {
         updatedAt: serverTimestamp(),
       };
       const batch = writeBatch(db);
-      const appealRef = doc(db, "appeals", sid);
+      const appealRef = doc(db, recordPath(state.config, "appeals"), sid);
       batch.set(appealRef, payload);
 
       const summaryParts = [];
@@ -2513,7 +2578,7 @@ async function handleSubmitAppeal(event) {
         studentId: sid,
         email,
         action: isUpdate ? "stage2_update" : "stage2_submit",
-        stage: "stage2_open",
+        stage: state.config.phase || "stage2_open",
         summary: summary.slice(0, 400),
         createdAt: serverTimestamp(),
       });
@@ -2552,6 +2617,8 @@ async function handleWithdrawAppeal() {
         method: "POST",
         body: JSON.stringify({
           student_id: state.student.studentId,
+          phase: state.config.phase,
+          schoolYear: state.config.schoolYear,
           email: state.student.email,
         }),
       });
@@ -2560,12 +2627,12 @@ async function handleWithdrawAppeal() {
       const { doc, writeBatch, collection, serverTimestamp } = fsMod;
       const sid = state.student.studentId;
       const batch = writeBatch(db);
-      batch.delete(doc(db, "appeals", sid));
+      batch.delete(doc(db, recordPath(state.config, "appeals"), sid));
       batch.set(doc(collection(db, "auditLogs")), {
         studentId: sid,
         email: state.authUser.email,
         action: "stage2_withdraw",
-        stage: "stage2_open",
+        stage: state.config.phase || "stage2_open",
         summary: "Withdrew Stage 2 drop/add appeal.",
         createdAt: serverTimestamp(),
       });
@@ -2729,6 +2796,16 @@ function wireEvents() {
     persistCurrentDraft();
     updateChoiceStatus();
   }
+  $("electiveCombination")?.addEventListener("change", event => {
+    const choice = event.target.value;
+    for (const [id, value] of [["ext3Select", "third"], ["ext4Select", "fourth"]]) {
+      const el = $(id);
+      el.parentElement.hidden = choice !== value;
+      if (el.parentElement.hidden) el.value = "";
+    }
+    updateOptionsDirty();
+    renderRankRows();
+  });
   $("mathModuleSelect").addEventListener("change", updateOptionsDirty);
 
   $("ext3Select").addEventListener("change", () => {

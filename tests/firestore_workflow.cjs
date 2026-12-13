@@ -201,5 +201,85 @@ module.exports = async function firestoreWorkflow(page, host) {
   const logs = (await read("auditLogs?pageSize=1000")).documents
     .filter(d => d.fields.studentId.stringValue === id).map(d => d.fields.action.stringValue).sort();
   assert.deepEqual(logs, ["stage1_submit", "stage1_update", "stage2_submit", "stage2_update", "stage2_withdraw"]);
+  // All three school forms use the same year and roster, with separate records.
+  const prefix = "selection/" + seed.config.schoolYear + "/";
+  const readForm = form => read(prefix + form + "/" + id);
+  await configure("form_a");
+  await open("#stage1Panel");
+  assert.match(await page.innerText("#stageBannerTitle"), /Form A/);
+  assert.ok(await page.isHidden("#s1ReceiptBanner"));
+  await page.selectOption("#electiveCombination", "third");
+  await page.selectOption("#ext3Select", "Music");
+  assert.ok(await page.isHidden("#ext4Select"));
+  await page.check("#s1ParentDiscussedCheck");
+  await save("#btnSubmitStage1", "#stage1Panel");
+  const mock = await readForm("formA");
+  assert.equal(mock.fields.external3rd.stringValue, "Music");
+  await write(prefix + "mockResults/" + id, { ...seed.result, studentId: id });
+  await configure("mock_results");
+  await open("#resultsPanel");
+  assert.match(await page.innerText("#stageBannerTitle"), /Mock/);
+  await configure("form_b");
+  await open("#stage1Panel");
+  assert.ok(await page.isVisible("#resultsPanel"));
+  assert.ok(await page.isHidden("#s1ReceiptBanner"));
+  assert.equal(await page.inputValue("#electiveCombination"), "main");
+  assert.equal(await page.isChecked("#s1ParentDiscussedCheck"), false);
+  await page.selectOption("#electiveCombination", "fourth");
+  await page.selectOption("#ext4Select", "VA");
+  await page.check("#s1ParentDiscussedCheck");
+  await save("#btnSubmitStage1", "#stage1Panel");
+  const may = await readForm("formB");
+  assert.equal(may.fields.external4th.stringValue, "VA");
+  assert.deepEqual(await readForm("formA"), mock);
+  await configure("amendment");
+  await open("#stage1Panel");
+  assert.equal(await page.inputValue("#ext4Select"), "VA");
+  assert.equal(await page.isChecked("#s1ParentDiscussedCheck"), false);
+  await page.selectOption("#electiveCombination", "main");
+  await page.check("#s1ParentDiscussedCheck");
+  await save("#btnSubmitStage1", "#stage1Panel");
+  assert.equal((await readForm("amendments")).fields.external4th.stringValue, "");
+  assert.deepEqual(await readForm("formB"), may);
+
+  const checks = await page.evaluate(async ({ prefix, id }) => {
+    const { sdk, db } = window.emulatorTest;
+    const prior = (await sdk.getDoc(sdk.doc(db, prefix + "amendments", id))).data();
+    const submit = async (path, extra) => {
+      try {
+        await sdk.setDoc(sdk.doc(db, path, id), { ...prior, updatedAt: sdk.serverTimestamp(), ...extra });
+        return "ok";
+      } catch (error) {
+        if (/maximum of 1000 expressions/.test(error.message)) throw error;
+        return error.code;
+      }
+    };
+    return [
+      await submit(prefix + "formB", {}),
+      await submit(prefix + "amendments", { external3rd: "VA" }),
+      await submit(prefix + "amendments", { external3rd: "Music", external4th: "VA" }),
+      await submit("selection/2030-2031/amendments", {}),
+    ];
+  }, { prefix, id });
+  assert.deepEqual(checks, Array(4).fill("permission-denied"));
+  await write(prefix + "results/" + id, { ...seed.result, studentId: id });
+  await configure("allocated");
+  await open("#resultsPanel");
+  assert.ok(await page.isHidden("#appealPanel"));
+  await configure("form_c");
+  await open("#appealPanel");
+  assert.match(await page.innerText("#stageBannerTitle"), /Form C/);
+  await page.selectOption("#appealDropSelect", { index: 1 });
+  await page.selectOption("#appealAddSelect", { index: 1 });
+  await page.fill("#appealNoteInput", note);
+  await page.check("#s2ParentDiscussedCheck");
+  await save("#btnSubmitAppeal", "#appealPanel");
+  assert.equal((await readForm("appeals")).fields.note.stringValue, note);
+  await write(prefix + "finalResults/" + id, { ...seed.result, studentId: id });
+  await configure("completed");
+  await open("#resultsPanel");
+  assert.ok(await page.isHidden("#appealPanel"));
+  assert.match(await page.innerText("#stageBannerTitle"), /Confirmed/);
+  console.log("Annual Form A, mock release, Form B, amendments, July allocation, Form C and confirmation passed.");
   console.log("Firestore emulator passed student saves, 1–20 subjects, staff imports, privacy, appeals and audit logs.");
 };

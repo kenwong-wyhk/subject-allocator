@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import selection_cycle as cycle
 from .parsers import (
     ADD_EXTERNAL_3RD,
     DEFAULT_MATH_MODULE_CAP,
@@ -50,6 +51,7 @@ DEFAULT_SCHOOL_DOMAIN = "wahyan.edu.hk"
 DEFAULT_BOOTSTRAP_ADMIN = "kenwong@wahyan.edu.hk"
 
 VALID_PORTAL_STAGES = (
+    *cycle.PHASES,
     "closed",
     "stage1_open",
     "round1_published",
@@ -58,6 +60,7 @@ VALID_PORTAL_STAGES = (
 )
 
 STAGE_LABELS = {
+    **cycle.PHASES,
     "closed": "Closed",
     "stage1_open": "Stage 1 · Preference Collection Open",
     "round1_published": "Round 1 Results Published",
@@ -674,6 +677,7 @@ def sanitize_public_config_doc(config: dict[str, Any]) -> dict[str, Any]:
         "stage2Deadline": s2_ts,
         "announcement": announcement,
     }
+    cycle.validate_config(doc)
     if set(doc.keys()) - ALLOWED_PUBLIC_CONFIG_KEYS:
         raise PrivacyViolationError("Unexpected key in public config document.")
     assert_outbound_safe(doc, context="config/public")
@@ -1395,6 +1399,8 @@ class LocalPortalStore:
 
     def _split_path(self, doc_path: str) -> tuple[str, str]:
         parts = [p for p in doc_path.strip("/").split("/") if p]
+        if len(parts) == 4 and parts[0] == "selection":
+            return "/".join(parts[:-1]), parts[-1]
         if len(parts) != 2:
             raise ValueError(f"Expected 'collection/docId' path, got '{doc_path}'.")
         return parts[0], parts[1]
@@ -1501,6 +1507,9 @@ class LocalPortalStore:
         """Update local `/config/public.offeredSubjects` and normalize stored submissions."""
         new_offered = normalize_offered_subjects(offered_subjects)
         existing = self.get_doc("config/public")
+        if cycle.is_cycle(existing):
+            return {"ok": True, "config": existing, "offeredSubjects": existing["offeredSubjects"],
+                    "previousOfferedSubjects": existing["offeredSubjects"], "normalized_submissions": 0}
         old_offered = normalize_offered_subjects((existing or {}).get("offeredSubjects") or [])
         base: dict[str, Any] = (
             dict(existing)
@@ -1553,7 +1562,8 @@ class LocalPortalStore:
         pub = self.get_doc("config/public")
         if not pub:
             raise PermissionError("Portal configuration is not initialized.")
-        if pub.get("stage") != expected_stage:
+        allowed = cycle.CHOICES if expected_stage == "stage1_open" else ("form_c",)
+        if pub.get("stage") not in (expected_stage, *allowed):
             raise PermissionError(
                 f"Portal window is currently '{STAGE_LABELS.get(pub.get('stage', 'closed'), pub.get('stage'))}'."
             )
@@ -1607,7 +1617,19 @@ class LocalPortalStore:
             )
 
         now = utc_now_iso()
-        existing = self.get_doc(f"submissions/{stu['studentId']}")
+        cycle.validate_combination(pub, ext3, ext4)
+        collection = cycle.collection(pub, "submissions")
+        if cycle.is_cycle(pub):
+            if not payload.get("parentDiscussed"):
+                raise ValueError("Confirm the discussion with your parent or guardian.")
+            if payload.get("phase") != pub["stage"] or payload.get("schoolYear") != pub["schoolYear"]:
+                raise ValueError("The form has changed. Refresh before submitting.")
+            if pub["stage"] == "amendment":
+                if not self.get_doc(f"{collection}/{stu['studentId']}"):
+                    raise ValueError("An amendment requires an existing Form B submission.")
+                collection = cycle.collection(pub, "amendments")
+        path = f"{collection}/{stu['studentId']}"
+        existing = self.get_doc(path)
         doc: dict[str, Any] = {
             "studentId": stu["studentId"],
             "email": stu["email"],
@@ -1623,7 +1645,7 @@ class LocalPortalStore:
             doc["parentDiscussed"] = True
         elif existing and isinstance(existing.get("parentDiscussed"), bool):
             doc["parentDiscussed"] = existing["parentDiscussed"]
-        self.patch_doc(f"submissions/{stu['studentId']}", doc)
+        self.patch_doc(path, doc)
 
         base_blocks_raw = pub.get("inSchoolBlocks") or pub.get("blockCount") or 3
         try:
@@ -1645,7 +1667,7 @@ class LocalPortalStore:
                 "studentId": stu["studentId"],
                 "email": stu["email"],
                 "action": "stage1_update" if existing else "stage1_submit",
-                "stage": "stage1_open",
+                "stage": pub["stage"],
                 "summary": f"Top {primary_k} in-school: {', '.join(top_choices)}"
                 + (f" | Ext3: {ext3}" if ext3 else "")
                 + (f" | Ext4: {ext4}" if ext4 else ""),
@@ -1679,7 +1701,16 @@ class LocalPortalStore:
             raise ValueError("Both Drop and Add subjects are required for an elective change.")
 
         math_ap = ""
-        res_doc = self.get_doc(f"results/{stu['studentId']}")
+        res_doc = self.get_doc(f"{cycle.collection(pub, 'results')}/{stu['studentId']}")
+        if cycle.is_cycle(pub):
+            if not res_doc or payload.get("phase") != pub["stage"] or payload.get("schoolYear") != pub["schoolYear"]:
+                raise ValueError("Refresh your July allocation before applying for a change.")
+            if ADD_EXTERNAL_3RD in (add_s, add_2):
+                submission = cycle.student_records(self, pub, stu["studentId"])["submission"] or {}
+                if submission.get("external4th"):
+                    raise ValueError("A fourth external elective cannot be combined with an external third.")
+            if payload.get("parentDiscussed") is not True:
+                raise ValueError("Confirm the discussion with your parent or guardian.")
         r1_math = normalize_assigned_math_module(res_doc.get("round1MathModule") if res_doc else "")
         if raw_math_ap:
             if res_doc is not None and "round1MathModule" in res_doc:
@@ -1733,7 +1764,8 @@ class LocalPortalStore:
             )
 
         now = utc_now_iso()
-        existing = self.get_doc(f"appeals/{stu['studentId']}")
+        path = f"{cycle.collection(pub, 'appeals')}/{stu['studentId']}"
+        existing = self.get_doc(path)
         doc: dict[str, Any] = {
             "studentId": stu["studentId"],
             "email": stu["email"],
@@ -1751,7 +1783,7 @@ class LocalPortalStore:
             doc["parentDiscussed"] = True
         elif existing and isinstance(existing.get("parentDiscussed"), bool):
             doc["parentDiscussed"] = existing["parentDiscussed"]
-        self.patch_doc(f"appeals/{stu['studentId']}", doc)
+        self.patch_doc(path, doc)
         sum_parts: list[str] = []
         if has_elec:
             e_part = f"{drop_s} -> {add_s}"
@@ -1768,7 +1800,7 @@ class LocalPortalStore:
                 "studentId": stu["studentId"],
                 "email": stu["email"],
                 "action": "stage2_update" if existing else "stage2_submit",
-                "stage": "stage2_open",
+                "stage": pub["stage"],
                 "summary": " | ".join(sum_parts)[:400],
                 "createdAt": now,
             },
@@ -1777,8 +1809,8 @@ class LocalPortalStore:
 
     def student_withdraw_appeal(self, student_id: str, email: str | None = None) -> bool:
         stu = self._require_student(student_id, email=email)
-        self._check_window("stage2_open", "stage2Deadline")
-        deleted = self.delete_doc(f"appeals/{stu['studentId']}")
+        pub = self._check_window("stage2_open", "stage2Deadline")
+        deleted = self.delete_doc(f"{cycle.collection(pub, 'appeals')}/{stu['studentId']}")
         if deleted:
             self.create_doc(
                 "auditLogs",
@@ -1786,7 +1818,7 @@ class LocalPortalStore:
                     "studentId": stu["studentId"],
                     "email": stu["email"],
                     "action": "stage2_withdraw",
-                    "stage": "stage2_open",
+                    "stage": pub["stage"],
                     "summary": "Withdrew Stage 2 drop/add appeal.",
                     "createdAt": utc_now_iso(),
                 },
@@ -1811,9 +1843,11 @@ def push_portal_config(
         if isinstance(client, LocalPortalStore)
         else []
     )
+    cycle.prepare_phase(client, clean_pub)
     saved_pub = client.patch_doc("config/public", clean_pub)
     if (
         isinstance(client, LocalPortalStore)
+        and not cycle.is_cycle(clean_pub)
         and old_offered
         and clean_pub["offeredSubjects"]
         and old_offered != clean_pub["offeredSubjects"]
@@ -1927,15 +1961,19 @@ def push_submissions_from_cohort(
     )
     excl_set = {_clean_student_id(x) for x in (excluded_ids or []) if _clean_student_id(x)}
 
+    config = client.get_doc("config/public") or {}
+    destination = cycle.collection(config, "submissions")
+    if cycle.is_cycle(config) and config["stage"] not in ("form_a", "form_b"):
+        raise ValueError("Import file choices only while Form A or B is open.")
     existing_ids: set[str] = set()
     if not overwrite_existing:
         if hasattr(client, "list_doc_ids"):
-            for doc_id in client.list_doc_ids("submissions"):
+            for doc_id in client.list_doc_ids(destination):
                 esid = _clean_student_id(doc_id)
                 if esid:
                     existing_ids.add(esid)
         else:
-            for existing_doc in client.list_docs("submissions"):
+            for existing_doc in client.list_docs(destination):
                 esid = _clean_student_id(existing_doc.get("studentId"))
                 if esid:
                     existing_ids.add(esid)
@@ -2004,6 +2042,11 @@ def push_submissions_from_cohort(
 
         ext3 = _extract_first_external(st, "external3rd", "external_3rd")
         ext4 = _extract_first_external(st, "external4th", "external_4th")
+        try:
+            cycle.validate_combination(config, ext3, ext4)
+        except ValueError:
+            skipped_invalid += 1
+            continue
         raw_math = (
             st.get("mathModule")
             if st.get("mathModule") not in (None, "")
@@ -2032,7 +2075,7 @@ def push_submissions_from_cohort(
             raise PrivacyViolationError("Submission document keys do not match whitelist.")
         assert_outbound_safe(doc, context=f"submissions/{sid}")
         seen_ids.add(sid)
-        items.append((f"submissions/{sid}", doc))
+        items.append((f"{destination}/{sid}", doc))
 
     written = client.batch_write_docs(items)
     return {
@@ -2057,6 +2100,8 @@ def clear_portal_data(
 
     Strictly preserves `/auditLogs` (append-only) and `/config/admins`.
     """
+    if cycle.is_cycle(client.get_doc("config/public")):
+        raise ValueError("Clear portal is unavailable during an annual selection cycle. Use a new school year to start fresh.")
     target_collections = ["students", "submissions", "appeals"]
     if clear_results:
         target_collections.insert(2, "results")
@@ -2114,8 +2159,8 @@ def fetch_submission_status(
     else:
         roster = client.list_docs("students")
 
-    submissions = client.list_docs("submissions")
-    appeals = client.list_docs("appeals")
+    submissions = cycle.submissions(client, pub_cfg)
+    appeals = client.list_docs(cycle.collection(pub_cfg, "appeals"))
 
     sub_by_id: dict[str, dict[str, Any]] = {}
     for sub in submissions:
@@ -2293,7 +2338,9 @@ def pull_stage1_submissions(
     )
     roster_by_id = {_clean_student_id(r.get("studentId")): r for r in roster_sorted if _clean_student_id(r.get("studentId"))}
 
-    raw_subs = client.list_docs("submissions")
+    if cycle.is_cycle(pub_cfg) and pub_offered != offered:
+        raise ValueError("Subject order differs from the active form. Restore the portal subject order first.")
+    raw_subs = cycle.submissions(client, pub_cfg)
     valid_subs: dict[str, dict[str, Any]] = {}
     invalid_subs: list[dict[str, Any]] = []
     m = len(offered)
@@ -2305,6 +2352,11 @@ def pull_stage1_submissions(
             continue
         if sid not in roster_by_id:
             invalid_subs.append({"studentId": sid, "reason": "Not found in portal roster"})
+            continue
+        try:
+            cycle.validate_combination(pub_cfg, sub.get("external3rd"), sub.get("external4th"))
+        except ValueError as exc:
+            invalid_subs.append({"studentId": sid, "reason": str(exc)})
             continue
         int_ranks: list[int] | None = None
         err_reason = ""
@@ -2414,6 +2466,11 @@ def pull_stage1_submissions(
         cohort["validation"]["extra_elective_students"] = extra_cnt
         cohort["suggested_config"] = suggest_subject_config(c_subjs, cohort["demand"], n_blocks=3, default_cap=32)
 
+    if cycle.is_cycle(pub_cfg):
+        cohort["selection_version"] = cycle.receipt_version(pub_cfg, raw_subs)
+        cohort["selection_phase"] = pub_cfg["stage"]
+        cohort["selection_year"] = pub_cfg["schoolYear"]
+        out_filename = f"{pub_cfg['schoolYear']}_{pub_cfg['stage']}_{out_filename}"
     backup_path_str: str | None = None
     if backup_dir is not None:
         bdir = Path(backup_dir)
@@ -2525,6 +2582,13 @@ def publish_round1_results(
     students = scenario.get("students") or []
     if not students:
         raise ValueError("Scenario contains no student assignments to publish.")
+    config = client.get_doc("config/public") or {}
+    if cycle.is_cycle(config) or scenario.get("selection_version"):
+        cycle.check_source(client, config, scenario.get("selection_version"))
+        flip_stage = cycle.publication_target(config, scenario)
+        if scenario.get("n_blocks") != 3:
+            raise ValueError("The school cycle requires three elective blocks.")
+    destination = cycle.collection(config, "results")
 
     roster_synced = (
         ensure_roster_for_students(client, students, email_map=email_map, domain=school_domain)
@@ -2536,7 +2600,7 @@ def publish_round1_results(
     items: list[tuple[str, dict[str, Any]]] = []
     for st in students:
         clean_doc = sanitize_result_doc(st, is_final=False, published_at=pub_ts)
-        items.append((f"results/{clean_doc['studentId']}", clean_doc))
+        items.append((f"{destination}/{clean_doc['studentId']}", clean_doc))
 
     written = client.batch_write_docs(items)
 
@@ -2552,7 +2616,7 @@ def publish_round1_results(
         if existing_cfg is not None:
             old_offered = normalize_offered_subjects(existing_cfg.get("offeredSubjects") or [])
             existing_cfg["stage"] = flip_stage
-            if scen_offered:
+            if scen_offered and not cycle.is_cycle(config):
                 existing_cfg["offeredSubjects"] = scen_offered
             if scen_m1_cap is not None:
                 existing_cfg["m1Cap"] = normalize_math_module_cap(scen_m1_cap, default=DEFAULT_MATH_MODULE_CAP)
@@ -2602,7 +2666,7 @@ def pull_stage2_appeals(
     if not baseline or not baseline.get("students"):
         raise ValueError("Load a Round 1 baseline before pulling Stage 2 appeals.")
 
-    docs = client.list_docs("appeals")
+    docs = client.list_docs(cycle.collection(client.get_doc("config/public"), "appeals"))
     docs_sorted = sorted(
         docs,
         key=lambda d: (str(d.get("submittedAt") or ""), str(d.get("studentId") or "")),
@@ -2675,7 +2739,7 @@ def check_portal_appeal_decisions(
         pending = sum(not resolved(ap) for ap in submitted)
     else:
         # A bare Round 1 scenario cannot account for any outstanding appeals.
-        pending = len(client.list_docs("appeals"))
+        pending = len(client.list_docs(cycle.collection(client.get_doc("config/public"), "appeals")))
     if pending:
         raise ValueError(
             f"{pending} portal appeal(s) have no matching decision. Pull appeals and generate Final before publishing."
@@ -2701,6 +2765,13 @@ def publish_final_results(
     students = stage2_result.get("students") or []
     if not students:
         raise ValueError("Stage 2 result contains no student assignments to publish.")
+    config = client.get_doc("config/public") or {}
+    version = stage2_result.get("selection_version") or (baseline or {}).get("selection_version")
+    if cycle.is_cycle(config):
+        flip_stage = cycle.publication_target(config, stage2_result, final=True)
+    if version or (baseline or {}).get("selection_phase"):
+        cycle.check_source(client, config, version)
+    destination = cycle.collection({**config, "stage": flip_stage} if cycle.is_cycle(config) else config, "results")
     ids = {_clean_student_id(st.get("id_str") or st.get("id") or st.get("studentId")) for st in students}
     if not all(ids) or len(ids) != len(students):
         raise ValueError("Every final timetable must have a unique student ID.")
@@ -2713,12 +2784,6 @@ def publish_final_results(
     if flip_stage and flip_stage not in VALID_PORTAL_STAGES:
         raise ValueError(f"Invalid flip_stage '{flip_stage}'.")
 
-    roster_synced = (
-        ensure_roster_for_students(client, students, email_map=email_map, domain=school_domain)
-        if ensure_roster
-        else 0
-    )
-
     pub_ts = normalize_iso_timestamp(published_at or utc_now_iso())
 
     r1_by_id: dict[str, dict[str, Any]] = {}
@@ -2730,7 +2795,8 @@ def publish_final_results(
 
     existing_by_id: dict[str, dict[str, Any]] = {}
     if not r1_by_id:
-        for ex in client.list_docs("results"):
+        for ex in client.list_docs(cycle.collection({**config, "stage": "allocated"}, "results")
+                                   if cycle.is_cycle(config) else "results"):
             eid = _clean_student_id(ex.get("studentId"))
             if eid:
                 existing_by_id[eid] = ex
@@ -2752,8 +2818,15 @@ def publish_final_results(
             appeal_audit_items=audit_by_id.get(sid),
             published_at=pub_ts,
         )
-        items.append((f"results/{clean_doc['studentId']}", clean_doc))
+        items.append((f"{destination}/{clean_doc['studentId']}", clean_doc))
 
+    if cycle.is_cycle(config):
+        cycle.check_july_assignments(client, config, items)
+    roster_synced = (
+        ensure_roster_for_students(client, students, email_map=email_map, domain=school_domain)
+        if ensure_roster
+        else 0
+    )
     written = client.batch_write_docs(items)
 
     stage_updated: str | None = None

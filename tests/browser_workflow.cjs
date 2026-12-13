@@ -54,6 +54,9 @@ async function exerciseStaff(page) {
   assert.equal(await page.evaluate(() => document.activeElement.dataset.blockIdx), "1");
   await secondName.fill("X2");
   await click("#btnStage2");
+  // Start from a known mode even when the sample includes a marksheet.
+  await click("#btnModeCohort");
+  assert.equal(await page.locator("#btnModeCohort").getAttribute("aria-pressed"), "true");
   // Delay the response deterministically while changing the allocation mode.
   let finish;
   const release = new Promise(resolve => { finish = resolve; });
@@ -296,6 +299,7 @@ with tempfile.TemporaryDirectory() as root:
     await require("./workbench_integrity.cjs")(await context.newPage());
     await require("./desktop_recovery.cjs")(await context.newPage());
     await require("./student_recovery.cjs")(await context.newPage());
+    await require("./annual_selection.cjs")(await context.newPage());
     if (process.env.FIRESTORE_EMULATOR_HOST) {
       await require("./firestore_workflow.cjs")(await context.newPage(), process.env.FIRESTORE_EMULATOR_HOST);
     }

@@ -137,7 +137,26 @@
 
           <div class="portal-settings-row">
             <div class="field">
-              <label class="field__label" for="portalS1DeadlineInput">Stage 1 deadline (HKT)</label>
+              <label class="field__label" for="collectionStage">Selection window</label>
+              <select id="collectionStage" class="select" aria-describedby="phaseHelp">
+                <optgroup label="School selection cycle">
+                  <option value="form_a">Form A · Mock choices</option>
+                  <option value="mock_results">Mock results</option>
+                  <option value="form_b">Form B · Official choices</option>
+                  <option value="amendment">Form B · Amendments</option>
+                  <option value="allocated">July allocation</option>
+                  <option value="form_c">Form C · Subject changes</option>
+                  <option value="completed">Confirmed allocation</option>
+                </optgroup>
+                <option value="closed">Closed</option>
+                <option value="stage1_open">Legacy choices</option>
+                <option value="round1_published">Legacy results</option>
+                <option value="stage2_open">Legacy appeals</option>
+                <option value="final_published">Legacy final</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field__label" for="portalS1DeadlineInput">Deadline (HKT)</label>
               <input id="portalS1DeadlineInput" class="input" type="datetime-local">
             </div>
             <div class="field portal-field--grow">
@@ -151,6 +170,8 @@
             <button id="btnPortalPushConfigOnly" type="button" class="btn">Open &amp; save</button>
             <button id="btnPortalRefreshStatus" type="button" class="btn btn--ghost">Refresh</button>
           </div>
+
+          <p id="phaseHelp" class="field__helper" aria-live="polite"></p>
 
           <!-- Live Progress KPIs -->
           <div id="portalKpiRow" class="kpi-row kpi-row--five"></div>
@@ -1095,10 +1116,10 @@
 
           <!-- Right: Release Round 1 & Accept Appeals -->
           <div class="setup-column">
-            <h3>Release Round 1 &amp; accept appeals</h3>
+            <h3 id="releaseHeading">Release Round 1 &amp; accept appeals</h3>
             <div class="inline-controls inline-controls--wide">
               <div class="field field--flex">
-                <label class="field__label" for="portalS2DeadlineInput">Stage 2 deadline (HKT)</label>
+                <label class="field__label" for="portalS2DeadlineInput">Form C / appeals deadline (HKT)</label>
                 <input id="portalS2DeadlineInput" class="input" type="datetime-local">
               </div>
             </div>
@@ -1118,6 +1139,7 @@
               <span class="tag">0 portal appeals</span>
             </div>
             <div class="inline-controls">
+              <button id="btnOpenFormC" type="button" class="btn" hidden>Open Form C</button>
               <button id="btnPortalPullStage2" type="button" class="btn" disabled>Pull portal appeals</button>
               <span id="bridgeS2PullMeta" class="field__helper">Needs Round 1 baseline</span>
             </div>
@@ -1893,9 +1915,18 @@
             </div>
             <div class="field">
               <label class="field__label" for="portalStageSelect">Portal stage</label>
-              <select id="portalStageSelect" class="select">
+              <select id="portalStageSelect" class="select" aria-describedby="phaseModalHelp">
+                <optgroup label="School selection cycle">
+                  <option value="form_a">Form A · Mock choices</option>
+                  <option value="mock_results">Mock results</option>
+                  <option value="form_b">Form B · Official choices</option>
+                  <option value="amendment">Form B · Amendments</option>
+                  <option value="allocated">July allocation</option>
+                  <option value="form_c">Form C · Subject changes</option>
+                  <option value="completed">Confirmed allocation</option>
+                </optgroup>
                 <option value="closed">Closed</option>
-                <option value="stage1_open" selected>Stage 1 open</option>
+                <option value="stage1_open">Legacy choices</option>
                 <option value="round1_published">Round 1 published</option>
                 <option value="stage2_open">Stage 2 appeals</option>
                 <option value="final_published">Final published</option>
@@ -1904,10 +1935,15 @@
           </div>
 
           <div class="inline-controls">
+            <div class="field" id="phaseDeadlineField">
+              <label class="field__label" for="phaseDeadline">Deadline (HKT)</label>
+              <input id="phaseDeadline" class="input" type="datetime-local">
+            </div>
             <button id="btnPortalApplyStageModal" type="button" class="btn btn--sm">Update stage</button>
             <button id="btnPortalTestConnection" type="button" class="btn btn--sm">Test connection</button>
             <button id="btnPortalRefreshModal" type="button" class="btn btn--ghost btn--sm">Refresh</button>
           </div>
+          <p id="phaseModalHelp" class="field__helper" aria-live="polite"></p>
 
           <div class="portal-settings-row">
             <div class="field portal-field--grow">

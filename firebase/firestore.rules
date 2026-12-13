@@ -328,6 +328,7 @@ service cloud.firestore {
         ]
         && d.stage in [
           'closed',
+          'form_a', 'mock_results', 'form_b', 'amendment', 'allocated', 'form_c', 'completed',
           'stage1_open',
           'round1_published',
           'stage2_open',
@@ -372,6 +373,7 @@ service cloud.firestore {
             && request.resource.data.offeredSubjects.size() <= 20))
         && request.resource.data.stage in [
           'closed',
+          'form_a', 'mock_results', 'form_b', 'amendment', 'allocated', 'form_c', 'completed',
           'stage1_open',
           'round1_published',
           'stage2_open',
@@ -384,6 +386,64 @@ service cloud.firestore {
       allow get: if isTeacher() || isOwnStudent(studentId);
       allow list: if isTeacher();
       allow write: if isTeacher();
+    }
+
+    // Annual F.4 selection. Each phase has its own records and write window.
+    function currentStudent(year, studentId) {
+      return publicConfig().schoolYear == year && isOwnStudent(studentId);
+    }
+
+    function schoolCombination() {
+      let d = request.resource.data;
+      return (d.external3rd == '' && (d.external4th == '' || d.external4th in publicConfig().external4thOptions))
+        || (d.external4th == '' && d.external3rd in publicConfig().external3rdOptions);
+    }
+
+    function choiceWindow(year, form, studentId) {
+      let cfg = publicConfig();
+      return cfg.schoolYear == year
+        && (cfg.stage1Deadline == null || request.time <= cfg.stage1Deadline)
+        && ((form == 'formA' && cfg.stage == 'form_a')
+          || (form == 'formB' && cfg.stage == 'form_b')
+          || (form == 'amendments' && cfg.stage == 'amendment'
+            && exists(/databases/$(database)/documents/selection/$(year)/formB/$(studentId))));
+    }
+
+    match /selection/{year}/settings/subjects {
+      allow read, write: if isTeacher();
+    }
+
+    match /selection/{year}/{form}/{studentId} {
+      allow list: if isTeacher();
+      allow get: if isTeacher() || (currentStudent(year, studentId)
+        && (form in ['formA', 'formB', 'amendments', 'appeals']
+          || (form == 'mockResults' && publicConfig().stage in ['mock_results', 'form_b', 'amendment'])
+          || (form == 'results' && publicConfig().stage in ['allocated', 'form_c', 'completed'])
+          || (form == 'finalResults' && publicConfig().stage == 'completed')));
+      allow create, update: if form in ['formA', 'formB', 'amendments']
+        && choiceWindow(year, form, studentId)
+        && ((isOwnStudent(studentId) && isStudentSubmission()) || (form != 'amendments' && isTeacher()))
+        && schoolCombination() && isValidSubmission(studentId);
+      allow create, update: if form in ['mockResults', 'results', 'finalResults'] && isTeacher();
+    }
+
+    match /selection/{year}/appeals/{studentId} {
+      function keepsOneExternal() {
+        let d = request.resource.data;
+        let original = /databases/$(database)/documents/selection/$(year)/formB/$(studentId);
+        let amended = /databases/$(database)/documents/selection/$(year)/amendments/$(studentId);
+        return (d.get('addSubject', '') != '__EXTERNAL_3RD__' && d.get('addSubject2', '') != '__EXTERNAL_3RD__')
+          || (exists(amended) ? get(amended).data.external4th == '' : get(original).data.external4th == '');
+      }
+
+      function changeWindow() {
+        return currentStudent(year, studentId)
+          && publicConfig().stage == 'form_c'
+          && (publicConfig().stage2Deadline == null || request.time <= publicConfig().stage2Deadline)
+          && exists(/databases/$(database)/documents/selection/$(year)/results/$(studentId));
+      }
+      allow create, update: if changeWindow() && keepsOneExternal() && isValidAppeal(studentId);
+      allow delete: if changeWindow();
     }
 
     // Stage 1 preference submissions
