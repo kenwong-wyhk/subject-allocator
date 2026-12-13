@@ -6237,8 +6237,22 @@ function clearPortalFeedback() {
 
 function setPortalTarget(target) {
   const next = target === "firebase" ? "firebase" : "simulator";
-  if (state.portal.target !== next) {
+  const changed = state.portal.target !== next;
+  if (changed) {
+    // Don't display a simulator schedule as a live one, or lose an unfinished edit on sign-in.
+    if (datesEdited) {
+      scheduleDrafts[state.portal.target] = Array.from(
+        document.querySelectorAll("#portalYearInput, .portal-schedule input"), el => [el.id, el.value]
+      );
+    }
     datesEdited = false;
+    statusRequest++;
+    loadDeadlines({ schoolYear: state.portal.localConfig?.portalSettings?.schoolYear || "2026-2027" });
+    if (scheduleDrafts[next]) {
+      for (const [id, value] of scheduleDrafts[next]) $(id).value = value;
+      delete scheduleDrafts[next];
+      datesEdited = true;
+    }
     state.portal.status = null;
     state.stage5.publishedSource = null;
     clearPortalFeedback();
@@ -6251,6 +6265,7 @@ function setPortalTarget(target) {
     updatePublishStatus();
   }
   state.portal.target = next;
+  if (changed) renderSchoolRelease();
   const isFb = state.portal.target === "firebase";
   $("btnPortalTargetSim").setAttribute("aria-pressed", String(!isFb));
   $("btnPortalTargetFirebase").setAttribute("aria-pressed", String(isFb));
@@ -6450,6 +6465,9 @@ function officialCohort() {
 }
 
 let datesEdited = false;
+let scheduleRevision = 0;
+let statusRequest = 0;
+const scheduleDrafts = {};
 
 function openingDefaults() {
   const [start, end] = $("portalYearInput").value.trim().split("-");
@@ -6465,15 +6483,14 @@ function scheduleTime(iso) {
 function loadDeadlines(config) {
   if (datesEdited) return;
   if (config.schoolYear) $("portalYearInput").value = config.schoolYear;
-  const scheduled = config.mockOpens || config.annualSchedule;
   for (const [id, fallback] of Object.entries(openingDefaults())) {
     setScheduleDate(id, isoToDatetimeLocal(config[id]) || fallback);
     $(id).defaultValue = fallback.slice(0, 10);
   }
-  setScheduleDate("portalS1DeadlineInput", scheduled ? isoToDatetimeLocal(config.stage1Deadline) : "");
-  setScheduleDate("officialDeadline", scheduled ? isoToDatetimeLocal(config.officialDeadline) : "");
-  setScheduleDate("appealOpens", scheduled ? isoToDatetimeLocal(config.appealOpens) : "");
-  setScheduleDate("appealDeadline", scheduled ? isoToDatetimeLocal(config.stage2Deadline) : "");
+  setScheduleDate("portalS1DeadlineInput", isoToDatetimeLocal(config.stage1Deadline));
+  setScheduleDate("officialDeadline", isoToDatetimeLocal(config.officialDeadline));
+  setScheduleDate("appealOpens", isoToDatetimeLocal(config.appealOpens));
+  setScheduleDate("appealDeadline", isoToDatetimeLocal(config.stage2Deadline));
   setScheduleDate("portalS2DeadlineInput", isoToDatetimeLocal(config.stage2Deadline));
 }
 
@@ -6507,7 +6524,12 @@ function renderSchoolRelease() {
     }
     hint = config.schoolYear + " · " + hint;
   }
-  $("phaseHelp").textContent = hint;
+  if (!scheduled && phase === "closed" && (config.stage1Deadline || config.stage2Deadline)) {
+    hint = "The portal is closed. Only the previous deadlines were saved. Check the suggested opening times and complete the schedule before saving.";
+  } else if (!state.portal.status && state.portal.target === "firebase") {
+    hint = "Sign in and refresh to load the live schedule.";
+  }
+  $("phaseHelp").textContent = datesEdited ? "Unsaved changes. Save the schedule to apply the dates." : hint;
   $("btnPortalPullStage1").textContent = !scheduled ? "Pull choices" : mock ? "Pull mock choices" : "Pull official choices";
   $("portalFlipRound1Check").closest("label").hidden = annual;
   $("portalFlipFinalCheck").closest("label").hidden = annual;
@@ -6522,6 +6544,12 @@ function renderSchoolRelease() {
   $("btnPortalClear").disabled = annual;
 }
 
+function markScheduleEdited() {
+  datesEdited = true;
+  scheduleRevision++;
+  $("phaseHelp").textContent = "Unsaved changes. Save the schedule to apply the dates.";
+}
+
 function initDeadlines() {
   for (const time of document.querySelectorAll(".schedule-time")) {
     time.addEventListener("input", () => time.setCustomValidity(""));
@@ -6532,7 +6560,7 @@ function initDeadlines() {
   }
   loadDeadlines({});
   $("portalYearInput").addEventListener("input", () => {
-    datesEdited = true;
+    markScheduleEdited();
     if (!/^\d{4}-\d{4}$/.test($("portalYearInput").value.trim())) return;
     for (const [id, fallback] of Object.entries(openingDefaults())) {
       if ($(id).value === $(id).defaultValue) $(id).value = fallback.slice(0, 10);
@@ -6540,10 +6568,7 @@ function initDeadlines() {
     }
   });
   for (const input of document.querySelectorAll(".portal-schedule input")) {
-    input.addEventListener("input", () => {
-      datesEdited = true;
-      $("phaseHelp").textContent = "Unsaved changes. Save the schedule to update the student portal.";
-    });
+    input.addEventListener("input", markScheduleEdited);
   }
   renderSchoolRelease();
 }
@@ -6593,7 +6618,10 @@ function applyPortalConfigToForm(cfg) {
   }
 
   const ps = cfg.portalSettings || {};
-  loadDeadlines(ps);
+  // Connection settings are shared by both targets and can predate the last save.
+  if (!state.portal.status && state.portal.target === "simulator" && !datesEdited && ps.schoolYear) {
+    loadDeadlines({ schoolYear: ps.schoolYear });
+  }
   if (getStage1OfferedSubjects() !== null) {
     syncPortalSubjectsField();
   } else if (Array.isArray(ps.offeredSubjects) && ps.offeredSubjects.length > 0) {
@@ -6740,6 +6768,7 @@ async function handlePortalTeacherSignIn() {
     state.portal.teacherUser = cred.user;
     renderPortalAuthMeta();
     setPortalTarget("firebase");
+    handlePortalRefreshStatus(false);
     showPortalFeedback(
       "Teacher signed in",
       `Authenticated as ${cred.user.email}. Switched active target to Live Firebase.`
@@ -7160,11 +7189,12 @@ function refreshPortalBridgeUI() {
 async function handlePortalRefreshStatus(silent = false) {
   if (!silent) clearAlert();
   const reqTarget = state.portal.target;
+  const request = ++statusRequest;
   try {
     const data = await portalApiPost("/api/portal/status", {});
-    renderPortalStatus(data, reqTarget);
+    if (request === statusRequest) renderPortalStatus(data, reqTarget);
   } catch (err) {
-    if (!silent) showAlert("Could not fetch portal progress", err.message);
+    if (!silent && request === statusRequest) showAlert("Could not fetch portal progress", err.message);
   }
 }
 
@@ -7194,6 +7224,32 @@ function validSchedule() {
   return true;
 }
 
+async function savePortalSchedule(endpoint, body, target) {
+  // The desktop Python process can be older than the files it serves. Check
+  // before either write, since older versions silently drop annual fields.
+  const revision = scheduleRevision;
+  const server = await apiJson("/api/portal/config", { cache: "no-store" });
+  if (target !== state.portal.target) throw new Error("Portal changed. Check the selected portal and save again.");
+  if (!(server.scheduleVersion >= 1)) {
+    throw new Error("Keep this tab open, restart the Subject Allocator desktop server, then save again. This server cannot save all six dates.");
+  }
+  const res = await portalApiPost(endpoint, body);
+  const saved = res.config_result?.config ?? res.config;
+  const keys = ["mockOpens", "stage1Deadline", "officialOpens", "officialDeadline", "appealOpens", "stage2Deadline"];
+  if (saved?.schoolYear !== body.config.schoolYear || !keys.every(key =>
+    body.config[key] ? Date.parse(saved[key]) === Date.parse(body.config[key]) : !saved[key]
+  )) {
+    throw new Error("Could not confirm all schedule dates. Your entries are still here. Check the selected portal before retrying.");
+  }
+  if (target === state.portal.target && revision === scheduleRevision) {
+    statusRequest++; // Ignore reads started before this save.
+    datesEdited = false;
+    loadDeadlines(saved);
+    $("phaseHelp").textContent = "Schedule saved. Refresh to check portal progress.";
+  }
+  return res;
+}
+
 async function handlePortalPushConfigOnly() {
   if (!validSchedule()) return;
   clearAlert();
@@ -7202,11 +7258,10 @@ async function handlePortalPushConfigOnly() {
   try {
     const settings = collectPortalSettingsFromForm();
     const admins = splitCsvList($("portalAdminsInput").value);
-    const res = await portalApiPost("/api/portal/push-config", {
+    const res = await savePortalSchedule("/api/portal/push-config", {
       config: settings,
       admin_emails: admins,
-    });
-    if (reqTarget === state.portal.target) datesEdited = false;
+    }, reqTarget);
     const pushedOffered = Array.isArray(res.config && res.config.offeredSubjects)
       ? [...res.config.offeredSubjects]
       : [...(settings.offeredSubjects || [])];
@@ -7221,8 +7276,10 @@ async function handlePortalPushConfigOnly() {
       });
     }
     showPortalFeedback(
-      "Schedule saved",
-      `The portal will follow the ${settings.schoolYear} schedule for ${pushedOffered.length} subjects.`
+      reqTarget === "firebase" ? "Live schedule saved" : "Simulator schedule saved",
+      reqTarget === "firebase"
+        ? `Live Firebase will follow the ${settings.schoolYear} schedule for ${pushedOffered.length} subjects.`
+        : "Saved for this simulator session only. The live portal is unchanged."
     );
     await handlePortalRefreshStatus(true);
   } catch (err) {
@@ -7254,7 +7311,7 @@ async function handlePortalPushRosterAndConfig() {
     btn.textContent = "Pushing…";
   }
   try {
-    const res = await portalApiPost("/api/portal/push-roster", {
+    const res = await savePortalSchedule("/api/portal/push-roster", {
       students: source.activeStudents,
       excluded_ids: source.excludedIds,
       school_domain: $("portalDomainInput").value.trim() || "wahyan.edu.hk",
@@ -7268,8 +7325,7 @@ async function handlePortalPushRosterAndConfig() {
             offered_subjects: settings.offeredSubjects,
           }
         : {}),
-    });
-    if (reqTarget === state.portal.target) datesEdited = false;
+    }, reqTarget);
     const pushedOffered = [...settings.offeredSubjects];
     if (reqTarget === "firebase") {
       state.portal.remoteOfferedSubjects = pushedOffered;
@@ -7277,10 +7333,11 @@ async function handlePortalPushRosterAndConfig() {
     } else {
       state.portal.lastSyncedLocalOfferedKey = JSON.stringify(pushedOffered);
       broadcastPortalChange("roster_config", {
-        stage: res.config?.stage,
+        stage: res.config_result.config.stage,
         offeredSubjects: pushedOffered,
       });
     }
+    const destination = reqTarget === "firebase" ? "Live Firebase" : "this simulator session";
     const rosterNote = `${res.pushed_count} student${res.pushed_count === 1 ? "" : "s"}${res.skipped_excluded ? ` (${res.skipped_excluded} excluded skipped)` : ""}`;
     if (includeChoices && res.choices_result) {
       const cr = res.choices_result;
@@ -7288,9 +7345,9 @@ async function handlePortalPushRosterAndConfig() {
       if (cr.skipped_existing) skips.push(`${cr.skipped_existing} existing skipped`);
       if (cr.skipped_invalid) skips.push(`${cr.skipped_invalid} invalid skipped`);
       const choiceNote = `${cr.pushed_count} choice${cr.pushed_count === 1 ? "" : "s"}${skips.length ? ` (${skips.join(", ")})` : ""}`;
-      showPortalFeedback("Roster & choices pushed", `Sent ${rosterNote}; seeded ${choiceNote}.`);
+      showPortalFeedback("Roster, choices and schedule saved", `Saved ${rosterNote} and ${choiceNote} to ${destination}.`);
     } else {
-      showPortalFeedback("Roster pushed", `Sent ${rosterNote}.`);
+      showPortalFeedback("Roster and schedule saved", `Saved ${rosterNote} and the schedule to ${destination}.`);
     }
     await handlePortalRefreshStatus(true);
   } catch (err) {
@@ -7595,10 +7652,13 @@ async function handlePortalTestConnection() {
     btn.disabled = true;
     btn.textContent = "Testing…";
   }
+  const reqTarget = state.portal.target;
+  const request = ++statusRequest;
   try {
     const data = await portalApiPost("/api/portal/status", {});
-    renderPortalStatus(data, state.portal.target);
-    const label = state.portal.target === "firebase" ? "Live Firebase" : "Local simulator";
+    if (request !== statusRequest) return;
+    renderPortalStatus(data, reqTarget);
+    const label = reqTarget === "firebase" ? "Live Firebase" : "Local simulator";
     showPortalFeedback(
       "Connection ok",
       `${label}: ${data.total_roster} roster, ${data.submitted_count} submitted, ${data.appeals_count || 0} appeals.`
@@ -9052,7 +9112,10 @@ function init() {
     setPortalTarget("simulator");
     handlePortalRefreshStatus(true);
   });
-  $("btnPortalTargetFirebase").addEventListener("click", () => setPortalTarget("firebase"));
+  $("btnPortalTargetFirebase").addEventListener("click", () => {
+    setPortalTarget("firebase");
+    if (state.portal.teacherUser || $("portalManualTokenInput").value.trim()) handlePortalRefreshStatus(false);
+  });
   $("btnPortalSaveConfig").addEventListener("click", handlePortalSaveConfig);
   $("btnPortalTeacherSignIn").addEventListener("click", handlePortalTeacherSignIn);
   $("btnPortalTeacherSignOut").addEventListener("click", handlePortalTeacherSignOut);

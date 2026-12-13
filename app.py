@@ -628,6 +628,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             self._send_json(
                 {
                     **cfg,
+                    "scheduleVersion": 1,  # All six annual dates, including the optional appeal opening.
                     "hasConfigFile": self._portal_config_path().is_file(),
                     "hasHostingConfigJs": (FIREBASE_PUBLIC_DIR / "firebase-config.js").is_file(),
                     "simulatorInitialized": store.is_initialized,

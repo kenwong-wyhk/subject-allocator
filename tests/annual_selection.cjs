@@ -46,7 +46,30 @@ module.exports = async function annualSelection(page, advance) {
   await click("#btnPortalPushConfigOnly");
   await page.waitForSelector('#globalAlertMessage:has-text("before the appeal deadline")');
   await setDate("#appealOpens", "2027-07-15T14:30");
+  // An older desktop process serves the new UI but discards the annual dates.
+  const dates = () => page.locator(".portal-schedule input").evaluateAll(inputs => inputs.map(el => el.value));
+  const entered = await dates();
+  let writes = 0;
+  await page.route("**/api/portal/push-config", route => {
+    writes++;
+    return route.fulfill({ json: { ok: true, config: { stage: "closed", schoolYear: "2026-2027" } } });
+  });
+  await page.route("**/api/portal/config", route => route.fulfill({ json: {} }));
+  await click("#btnPortalPushConfigOnly");
+  await page.waitForSelector('#globalAlertMessage:has-text("restart")');
+  assert.equal(writes, 0);
+  assert.deepEqual(await dates(), entered);
+  await page.unroute("**/api/portal/config");
+  await click("#btnPortalPushConfigOnly");
+  await page.waitForSelector('#globalAlertMessage:has-text("could not confirm")');
+  assert.equal(writes, 1);
+  assert.ok(await page.isHidden("#portalFeedbackBox"));
+  await action("portal/status", () => click("#btnPortalRefreshStatus"));
+  assert.deepEqual(await dates(), entered);
+  await page.unroute("**/api/portal/push-config");
   const opened = await action("portal/push-config", () => click("#btnPortalPushConfigOnly"));
+  await page.waitForSelector('#portalFeedbackTitle:has-text("Simulator schedule saved")');
+  assert.deepEqual(await dates(), entered);
   assert.equal(opened.config.stage, "form_a");
   assert.match(opened.config.mockOpens, /^2026-10-12T00:15/);
   assert.match(opened.config.officialOpens, /^2027-04-28T07:30/);
@@ -177,5 +200,49 @@ module.exports = async function annualSelection(page, advance) {
   assert.equal(classFiles.suggestedFilename(), "Confirmed_allocation_by_class.zip");
   const confirmation = await action("portal/publish-final", () => click("#btnPortalPublishFinal"));
   assert.equal(confirmation.stage, "completed");
+
+  // A closed portal saved by the old desktop server has only two deadlines.
+  // Supply a local response fixture. No external requests or real credentials.
+  await page.route("**/api/portal/config", async route => {
+    const cfg = await (await route.fetch()).json();
+    await route.fulfill({ json: { ...cfg, firebaseConfig: { projectId: "demo-schedule" } } });
+  });
+  await page.route("**/api/portal/status", route => {
+    if (route.request().postDataJSON().target !== "firebase") return route.fallback();
+    return route.fulfill({ json: { stage: "closed", config: {
+      stage: "closed", schoolYear, stage1Deadline: "2026-11-01T15:59:00Z", stage2Deadline: "2027-07-05T15:59:00Z",
+    } } });
+  });
+  await page.reload();
+  await click("#btnStage1");
+  await click("#btnSourcePortal");
+  await page.waitForFunction(() => document.getElementById("officialOpensTime").value === "15:30");
+  await setDate("#officialDeadline", "2027-05-22T16:00");
+  await click("#btnStagePortal");
+  await page.locator("#portalManualTokenInput").evaluate(el => { el.value = "offline-fixture"; });
+  await action("portal/status", () => click("#btnPortalTargetFirebase"));
+  await page.keyboard.press("Escape");
+  await page.waitForSelector('#phaseHelp:has-text("portal is closed")');
+  assert.equal(await page.inputValue("#portalS1DeadlineInput"), "2026-11-01");
+  assert.equal(await page.inputValue("#portalS1DeadlineInputTime"), "23:59");
+  assert.equal(await page.inputValue("#appealDeadline"), "2027-07-05");
+  assert.equal(await page.inputValue("#appealDeadlineTime"), "23:59");
+  assert.equal(await page.inputValue("#officialDeadline"), "");
+  await click("#btnStagePortal");
+  await action("portal/status", () => click("#btnPortalTargetSim"));
+  await page.keyboard.press("Escape");
+  assert.equal(await page.inputValue("#officialDeadline"), "2027-05-22");
+  await action("portal/parse-roster", () => page.setInputFiles("#portalRosterFileInput", {
+    name: "class.csv", mimeType: "text/csv",
+    buffer: Buffer.from("Class,#,ID,Name,Email\n3W,1,260001,Student One,s260001@wahyan.edu.hk\n"),
+  }));
+  await setDate("#appealOpens", "T");
+  const roster = await action("portal/push-roster", () => click("#btnPortalPushRoster"));
+  assert.equal(roster.config_result.config.appealOpens, null);
+  await page.waitForSelector('#portalFeedbackTitle:has-text("Roster and schedule saved")');
+  await page.reload();
+  await click("#btnSourcePortal");
+  await page.waitForFunction(() => document.getElementById("officialDeadline").value === "2027-05-22");
+  assert.equal(await page.inputValue("#appealOpens"), "");
   console.log("School cycle from the desktop controls through merit allocation and confirmation passed.");
 };
