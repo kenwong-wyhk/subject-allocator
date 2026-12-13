@@ -20,13 +20,13 @@ The locked system shared by the Teacher Workbench (`/`) and the Form 3 Student P
   --color-field: oklch(31.4% 0.103 255);    --color-accent: oklch(31.4% 0.103 255);
   --color-accent-deep: oklch(25.2% 0.085 256); --color-accent-soft: oklch(88.2% 0.028 242);
   --color-accent-wash: oklch(94.6% 0.015 245); --color-accent-ink: oklch(98.6% 0.005 253);
-  --color-accent-ink-2: oklch(90.5% 0.018 244);
+  --color-accent-ink-2: oklch(90.8% 0.016 244);
   --color-seal: oklch(44.4% 0.171 28);      --color-seal-deep: oklch(33.7% 0.124 27);
   --color-seal-soft: oklch(94.6% 0.024 26); --color-seal-ink: oklch(98.6% 0.005 26);
   --color-focus: oklch(40.0% 0.130 255);    --color-focus-dark: oklch(93.5% 0.025 242);
   --color-error: oklch(44.4% 0.171 28);     --color-error-deep: oklch(33.7% 0.124 27);
   --color-error-soft: oklch(94.6% 0.024 26);
-  --color-success: oklch(41.5% 0.105 155);  --color-success-soft: oklch(93.5% 0.028 155);
+  --color-success: oklch(41.5% 0.098 155);  --color-success-soft: oklch(93.6% 0.026 155);
   --font-display: "Spectral", "Georgia", ui-serif, serif;
   --font-body: "Source Sans 3", "Source Sans Pro", ui-sans-serif, system-ui, sans-serif;
   --font-outlier: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;

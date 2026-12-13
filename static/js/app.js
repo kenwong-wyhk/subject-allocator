@@ -103,7 +103,7 @@ const state = {
   orderFormulaDraft: createEmptyFormulaDraft(),
   excludedMap: {},        // id_str -> { id_str, class, num, name, chi_name, reason, excluded: bool }
   f4Repeaters: [],        // Array of F4 repeater / Tier-1 priority entrant student objects
-  editingF4Idx: null,
+  editingF4Id: null,
   f4DraftOrder: [],       // Full relative subject order preserving off subjects across 0 <-> >0 toggles
   blockNames: ["X1", "X2", "X3"],
   allocationMode: "cohort_satisfaction", // "cohort_satisfaction" | "strict_merit"
@@ -132,7 +132,9 @@ const state = {
     blockSwapMode: "allow_block_swaps", // "allow_block_swaps" | "strict_lock"
     appealPriorityMode: "max_appeals",  // "max_appeals" | "merit_priority"
     appeals: [],
-    editingIdx: null,
+    editingAppeal: null,
+    queueTask: null,
+    importUndo: null,
     results: null,
     solvedInputs: null,
     baselineScenario: null,
@@ -541,7 +543,7 @@ function updateHeaderStatus() {
     const src = getStage5ActiveSource();
     if (src) {
       const n = (src.payload.students || []).length;
-      badge.textContent = src.kind === "final" ? `${n} final` : `${n} Round 1`;
+      badge.textContent = `${n} ${src.kind === "final" ? "final" : src.kind === "upload" ? "roster only" : "Round 1"}`;
     } else {
       badge.textContent = "No cohort";
     }
@@ -614,7 +616,7 @@ function confirmBaselineReplacement({ sample = false } = {}) {
     return window.confirm("Load sample data? This replaces the current allocation, appeals and final result in this workbench.");
   }
   const changedMath = s.baseline && (s.m1Cap !== baselineMathCap("m1") || s.m2Cap !== baselineMathCap("m2"));
-  return !(s.appeals.length || s.results || s.editingIdx !== null || Object.keys(s.capsOverride).length || changedMath)
+  return !(s.appeals.length || s.results || s.editingAppeal || s.queueTask || Object.keys(s.capsOverride).length || changedMath)
     || window.confirm("Replace the Round 1 baseline? This clears the current appeals, class overrides and final result in this workbench.");
 }
 
@@ -626,7 +628,8 @@ function resetBaseline() {
   s.orderFormulaDraft = createEmptyFormulaDraft();
   s.capsOverride = {};
   s.appeals = [];
-  s.editingIdx = null;
+  s.editingAppeal = null;
+  s.importUndo = null;
   s.results = null;
   s.solvedInputs = null;
   s.autoCarryPromise = null;
@@ -849,7 +852,7 @@ function applyCohort(cohortData, { sample = false } = {}) {
   }
   state.excludedMap = {};
   state.f4Repeaters = [];
-  state.editingF4Idx = null;
+  state.editingF4Id = null;
   state.f4DraftOrder = [...(cohortData.subjects || [])];
   state.customWeightsRaw = [];
   state.customWeightsPreset = DEFAULT_WEIGHT_PRESET;
@@ -2163,7 +2166,7 @@ function renderOrderPriorityHint() {
 }
 
 function cancelF4Edit() {
-  state.editingF4Idx = null;
+  state.editingF4Id = null;
   $("btnAddF4Repeater").textContent = "Add F4 repeater";
   $("btnCancelF4Edit").hidden = true;
   $("f4IdInput").value = "";
@@ -2195,6 +2198,20 @@ function handleSaveF4Repeater() {
   const clsVal = $("f4ClassInput").value.trim() || "4H";
   const numVal = Math.max(1, parseInt($("f4NumInput").value, 10) || 1);
   const idStr = $("f4IdInput").value.trim() || `${clsVal}-${String(numVal).padStart(2, "0")}`;
+  const editing = state.editingF4Id !== null;
+  const editIndex = state.f4Repeaters.findIndex(rep => rep.id_str === state.editingF4Id);
+  if (editing && editIndex < 0) {
+    cancelF4Edit();
+    helper.textContent = "This student was removed. Select a repeater to edit.";
+    return;
+  }
+  if (state.f4Repeaters.some((rep, i) => i !== editIndex && rep.id_str === idStr)
+      || (idStr !== state.editingF4Id && state.cohort.students.some(st => st.id_str === idStr))) {
+    helper.classList.add("field__helper--error");
+    helper.textContent = `Student ID ${idStr} already exists. Edit that student or use a different ID.`;
+    $("f4IdInput").focus();
+    return;
+  }
   const nameVal = $("f4NameInput").value.trim() || `F4 Repeater ${idStr}`;
   const chiVal = $("f4ChiNameInput").value.trim();
   const ext3Raw = $("f4Ext3Input").value.trim();
@@ -2207,13 +2224,13 @@ function handleSaveF4Repeater() {
 
   const activeEntries = [];
   const rawByIdx = new Map();
-  let badRank = false;
+  let badRank = null;
   $("f4RanksGrid")
     .querySelectorAll("input[data-f4-subj-idx]")
     .forEach((inp) => {
       const idx = Number(inp.dataset.f4SubjIdx);
-      const rv = parseInt(inp.value, 10);
-      if (Number.isNaN(rv) || rv < 1 || rv > offered.length) badRank = true;
+      const rv = Number(inp.value);
+      if (!Number.isInteger(rv) || rv < 1 || rv > offered.length) badRank ||= inp;
       const clamped = Math.min(Math.max(rv || offered.length, 1), offered.length);
       rawByIdx.set(idx, clamped);
       activeEntries.push({ subject: subjs[idx], rank: clamped });
@@ -2221,6 +2238,7 @@ function handleSaveF4Repeater() {
   if (badRank || activeEntries.length !== offered.length) {
     helper.classList.add("field__helper--error");
     helper.textContent = `Enter ranks 1 to ${offered.length} for every offered subject.`;
+    badRank?.focus();
     return;
   }
 
@@ -2251,31 +2269,23 @@ function handleSaveF4Repeater() {
     excluded: false,
     priority_tier: 1,
     is_f4_repeater: true,
-    priority_rank:
-      state.editingF4Idx !== null ? state.editingF4Idx + 1 : state.f4Repeaters.length + 1,
+    priority_rank: editing ? editIndex + 1 : state.f4Repeaters.length + 1,
   };
 
-  if (state.editingF4Idx !== null) {
-    state.f4Repeaters[state.editingF4Idx] = entry;
-    cancelF4Edit();
+  if (editing) {
+    state.f4Repeaters[editIndex] = entry;
     helper.textContent = `Updated F4 repeater ${idStr}.`;
   } else {
-    const dupIdx = state.f4Repeaters.findIndex((r) => r.id_str === idStr);
-    if (dupIdx >= 0) {
-      state.f4Repeaters[dupIdx] = { ...entry, priority_rank: dupIdx + 1 };
-      helper.textContent = `Updated existing F4 repeater ${idStr}.`;
-    } else {
-      state.f4Repeaters.push(entry);
-      helper.textContent = `Added ${clsVal} ${nameVal} (${idStr}) at top priority #${state.f4Repeaters.length}.`;
-    }
-    cancelF4Edit();
+    state.f4Repeaters.push(entry);
+    helper.textContent = `Added ${clsVal} ${nameVal} (${idStr}) at top priority #${state.f4Repeaters.length}.`;
   }
-
+  cancelF4Edit();
   if (state.results) setStage1ResultsStale(true);
   renderRepeatersUI();
   renderSubjectsConfigTable();
   updateCapacitySummary();
   updateHeaderStatus();
+  if (editing) document.querySelector(`[data-edit-f4="${editIndex}"]`)?.focus();
 }
 
 function renderF4Table() {
@@ -2330,7 +2340,7 @@ function renderF4Table() {
       const idx = Number(btn.dataset.editF4);
       const rep = state.f4Repeaters[idx];
       if (!rep) return;
-      state.editingF4Idx = idx;
+      state.editingF4Id = rep.id_str;
       $("f4IdInput").value = rep.id_str;
       $("f4ClassInput").value = rep.class;
       $("f4NumInput").value = String(rep.num);
@@ -2344,17 +2354,18 @@ function renderF4Table() {
       renderF4RanksGrid(rep.ranks);
       $("btnAddF4Repeater").textContent = "Update F4 repeater";
       $("btnCancelF4Edit").hidden = false;
+      $("f4IdInput").focus();
     });
   });
 
   tbody.querySelectorAll("button[data-remove-f4]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const idx = Number(btn.dataset.removeF4);
-      state.f4Repeaters.splice(idx, 1);
+      const [removed] = state.f4Repeaters.splice(idx, 1);
       state.f4Repeaters.forEach((r, i) => {
         r.priority_rank = i + 1;
       });
-      if (state.editingF4Idx === idx) cancelF4Edit();
+      if (state.editingF4Id === removed.id_str) cancelF4Edit();
       if (state.results) setStage1ResultsStale(true);
       renderRepeatersUI();
       renderSubjectsConfigTable();
@@ -2369,6 +2380,8 @@ async function handleF4FileUpload(file) {
     showAlert("Load student choices first", "Upload student subject choices before importing F4 repeaters.");
     return;
   }
+  const cohort = state.cohort;
+  const previous = JSON.stringify(state.f4Repeaters);
   clearAlert();
   try {
     const b64 = await readFileAsBase64(file);
@@ -2380,7 +2393,19 @@ async function handleF4FileUpload(file) {
         subjects: state.cohort.subjects,
       }),
     });
+    if (cohort !== state.cohort || previous !== JSON.stringify(state.f4Repeaters)) {
+      throw new Error("The student list changed during import. Check the list and try again.");
+    }
     const byId = new Map(state.f4Repeaters.map((r, i) => [r.id_str, i]));
+    const imported = new Set();
+    for (const rep of data.repeaters || []) {
+      if (imported.has(rep.id_str)) throw new Error(`Duplicate F4 student ID ${rep.id_str}.`);
+      if (!byId.has(rep.id_str) && cohort.students.some(st => st.id_str === rep.id_str)) {
+        throw new Error(`Student ID ${rep.id_str} already belongs to the cohort. Check the repeater file.`);
+      }
+      imported.add(rep.id_str);
+    }
+    cancelF4Edit();
     (data.repeaters || []).forEach((rep) => {
       if (byId.has(rep.id_str)) {
         state.f4Repeaters[byId.get(rep.id_str)] = rep;
@@ -3505,6 +3530,12 @@ async function handleRunOptimize() {
 
   const cohort = state.cohort;
   const config = round1Config();
+  const expected = getActiveParticipants().activeAll.map(st => st.id_str);
+  const ids = new Set(expected);
+  if (ids.size !== expected.length || expected.some(id => !id)) {
+    showAlert("Check student IDs", "Each participating student needs a unique ID before allocation.");
+    return;
+  }
   const submittedInputs = { order: state.order, config: JSON.stringify(config) };
   state.solving = true;
 
@@ -3538,6 +3569,12 @@ async function handleRunOptimize() {
     if (cohort !== state.cohort) return;
     if (!matchesRound1Inputs(submittedInputs)) {
       throw new Error("Inputs changed while solving. Generate Round 1 again to use the new settings.");
+    }
+    for (const scenario of result.scenarios) {
+      const allocated = scenario.students.map(st => st.id_str);
+      if (allocated.length !== ids.size || new Set(allocated).size !== ids.size || allocated.some(id => !ids.has(id))) {
+        throw new Error("Allocated students differ from the eligible list. Check IDs and exclusions before retrying.");
+      }
     }
     if (!confirmBaselineReplacement()) {
       $("resultsSection").hidden = !state.results;
@@ -4283,15 +4320,42 @@ function setActiveTab(tabName, shouldSync = true) {
 // Downloads
 // ---------------------------------------------------------------------------
 
+function downloadFile(href, filename = "") {
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  if (href.startsWith("blob:")) window.setTimeout(() => URL.revokeObjectURL(href), 10000);
+}
+
+async function downloadExport(endpoint, body, fallback) {
+  const resp = await fetch(endpoint, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  if (!resp.ok) {
+    const info = await resp.json().catch(() => ({}));
+    throw new Error(info.error || `Export failed (${resp.status})`);
+  }
+  const filename = resp.headers.get("Content-Disposition")?.match(/filename="?([^"]+)"?/i)?.[1] || fallback;
+  downloadFile(URL.createObjectURL(await resp.blob()), filename);
+}
+
 function triggerExportDownload(endpoint, extraParams = {}) {
   const sc = getActiveScenario();
-  if (!state.results || !sc) return;
+  if (!state.results || !sc || state.resultsStale) return;
+  if (!state.results.run_id) {
+    return downloadExport(endpoint, {
+      scenario: sc, subjects: state.results.subjects, scenarios: state.results.scenarios, ...extraParams,
+    }, "Round_1").catch(err => showAlert("Export failed", err.message));
+  }
   const qs = new URLSearchParams({
     run_id: state.results.run_id,
     scenario: sc.slug,
     ...extraParams,
   });
-  window.location.href = `${endpoint}?${qs.toString()}`;
+  downloadFile(`${endpoint}?${qs.toString()}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -4502,7 +4566,8 @@ function applyStage2Baseline(baseline, initialAppeals = null, { preserveFormulaO
     setFinalMathCap("m1", baselineMathCap("m1"));
     setFinalMathCap("m2", baselineMathCap("m2"));
   }
-  state.stage2.editingIdx = null;
+  state.stage2.editingAppeal = null;
+  state.stage2.importUndo = null;
   state.stage5.savedUpload = null;
   syncFormulaDraftFromOrder(state.stage2.orderFormulaDraft, baseline ? baseline.order : null);
   if (initialAppeals !== null) {
@@ -4886,8 +4951,48 @@ function renderS2SelectedStudentDetails(preset = null) {
   $("s2BuilderHelper").textContent = "";
 }
 
+// The same queue position or appeal ID can be reused after an import. Keep the
+// exact row, the baseline and a snapshot of the queue until validation returns.
+function startQueueTask(message) {
+  const s = state.stage2;
+  if (s.queueTask || !s.baseline) return null;
+  const task = { baseline: s.baseline, rows: s.appeals, snapshot: JSON.stringify(s.appeals), edit: s.editingAppeal };
+  s.queueTask = task;
+  $("s2QueueProgress").textContent = message;
+  $("s2AppealsBand").inert = true;
+  $("btnS2SaveAppeal").disabled = true;
+  $("btnS2RunOptimize").disabled = true;
+  refreshPortalBridgeUI();
+  return task;
+}
+
+function checkQueueTask(task) {
+  const s = state.stage2;
+  if (task !== s.queueTask || task.baseline !== s.baseline || task.rows !== s.appeals ||
+      task.edit !== s.editingAppeal || task.snapshot !== JSON.stringify(s.appeals)) {
+    throw new Error("The appeals list changed. No changes from this request were applied. Review the list and try again.");
+  }
+}
+
+function finishQueueTask(task) {
+  if (task !== state.stage2.queueTask) return;
+  state.stage2.queueTask = null;
+  $("s2QueueProgress").textContent = "";
+  $("s2AppealsBand").inert = false;
+  $("btnS2SaveAppeal").disabled = false;
+  refreshResultValidity();
+}
+
+function focusAppealRow(appeal) {
+  if (state.activeStage !== "stage-3" || !appeal) return;
+  const row = state.stage2.appeals.indexOf(appeal);
+  document.querySelector(`[data-edit-idx="${row}"]`)?.focus();
+}
+
 function cancelS2Edit() {
-  state.stage2.editingIdx = null;
+  state.stage2.editingAppeal = null;
+  $("s2StudentSearch").disabled = false;
+  $("s2StudentSelect").disabled = false;
   if ($("s2EditingBadge")) $("s2EditingBadge").hidden = true;
   if ($("btnS2SaveAppeal")) $("btnS2SaveAppeal").textContent = "Add appeal";
   if ($("btnS2CancelEdit")) $("btnS2CancelEdit").hidden = true;
@@ -4904,13 +5009,13 @@ function cancelS2Edit() {
 
 async function handleS2SaveAppeal() {
   const b = state.stage2.baseline;
-  if (!b) return;
+  if (!b || state.stage2.queueTask) return;
   const studentId = $("s2StudentSelect").value;
   const drop1 = $("s2DropSelect").value;
   const add1 = $("s2AddSelect").value;
   const backup1 = $("s2BackupSelect").value || null;
   const mathAppeal = $("s2MathAppealSelect") ? $("s2MathAppealSelect").value : "";
-  const existingEdit = state.stage2.editingIdx !== null ? state.stage2.appeals[state.stage2.editingIdx] : null;
+  const existingEdit = state.stage2.editingAppeal;
   const override = existingEdit && existingEdit.override ? existingEdit.override : "auto";
   const sourceTag = existingEdit && existingEdit.source ? existingEdit.source : "manual";
   const note = $("s2NoteInput").value.trim();
@@ -4921,11 +5026,11 @@ async function handleS2SaveAppeal() {
   helper.classList.remove("field__helper--error");
   helper.textContent = "";
 
+  const usedIds = new Set(state.stage2.appeals.map(ap => ap.appeal_id));
+  let next = state.stage2.appeals.length + 1;
+  while (usedIds.has(`AP-${String(next).padStart(3, "0")}`)) next++;
   const candidate = {
-    appeal_id:
-      existingEdit
-        ? existingEdit.appeal_id
-        : `AP-${String(state.stage2.appeals.length + 1).padStart(3, "0")}`,
+    appeal_id: existingEdit?.appeal_id || `AP-${String(next).padStart(3, "0")}`,
     student_id: studentId,
     drop_subject: drop1,
     add_subject: add1,
@@ -4937,20 +5042,29 @@ async function handleS2SaveAppeal() {
     note,
   };
 
+  const task = startQueueTask("Checking appeal…");
+  let savedRow = null;
   try {
     const res = await apiJson("/api/stage2/validate-appeals", {
       method: "POST",
       body: JSON.stringify({ baseline: b, appeals: [candidate] }),
     });
+    checkQueueTask(task);
     if (res.validation.error_count > 0) {
       helper.classList.add("field__helper--error");
       helper.textContent = res.validation.errors[0].message;
       return;
     }
     const cleanItem = { ...res.appeals[0], source: sourceTag };
-    if (state.stage2.editingIdx !== null) {
-      state.stage2.appeals[state.stage2.editingIdx] = cleanItem;
+    if (existingEdit) {
+      const idx = state.stage2.appeals.indexOf(existingEdit);
+      if (idx < 0 || cleanItem.student_id !== existingEdit.student_id) {
+        throw new Error("The original request is no longer selected. Reopen that student’s appeal.");
+      }
+      state.stage2.appeals[idx] = cleanItem;
+      savedRow = cleanItem;
       cancelS2Edit();
+      helper.textContent = `Updated appeal for ${cleanItem.student_id}.`;
     } else {
       // Avoid exact duplicate (student_id, drop_subject, add_subject, math_appeal)
       const dupIdx = state.stage2.appeals.findIndex(
@@ -4962,7 +5076,8 @@ async function handleS2SaveAppeal() {
       );
       if (dupIdx >= 0) {
         const prevOv = state.stage2.appeals[dupIdx].override || "auto";
-        state.stage2.appeals[dupIdx] = { ...cleanItem, override: prevOv, math_override: prevOv };
+        const previous = state.stage2.appeals[dupIdx];
+        state.stage2.appeals[dupIdx] = { ...cleanItem, appeal_id: previous.appeal_id, source: previous.source, override: prevOv, math_override: prevOv };
         helper.textContent = "Updated existing matching appeal.";
       } else {
         state.stage2.appeals.push(cleanItem);
@@ -4985,6 +5100,12 @@ async function handleS2SaveAppeal() {
   } catch (err) {
     helper.classList.add("field__helper--error");
     helper.textContent = err.message;
+  } finally {
+    finishQueueTask(task);
+    if (savedRow) focusAppealRow(savedRow);
+    else if (state.activeStage === "stage-3" && b === state.stage2.baseline) {
+      $(helper.classList.contains("field__helper--error") ? "s2DropSelect" : "s2StudentSearch").focus();
+    }
   }
 }
 
@@ -5046,6 +5167,7 @@ function buildAppealRequestCells(ap, b) {
 
 function renderS2QueueTable() {
   refreshResultValidity();
+  updateImportUndo();
   const b = state.stage2.baseline;
   const tbody = $("s2QueueBody");
   const appeals = state.stage2.appeals;
@@ -5103,7 +5225,7 @@ function renderS2QueueTable() {
         const dupTag = (stuCounts[ap.student_id] || 0) > 1
           ? ` <span class="tag tag--dup" title="This student has multiple entries in the appeals list">Duplicate</span>`
           : "";
-        const rowCls = state.stage2.editingIdx === idx ? ' class="is-active-row"' : "";
+        const rowCls = state.stage2.editingAppeal === ap ? ' class="is-active-row"' : "";
         return `
           <tr${rowCls}>
             <td>
@@ -5130,27 +5252,29 @@ function renderS2QueueTable() {
         const idx = Number(btn.dataset.editIdx);
         const ap = state.stage2.appeals[idx];
         if (!ap) return;
-        state.stage2.editingIdx = idx;
+        state.stage2.editingAppeal = ap;
         $("s2StudentSearch").value = "";
         renderS2StudentPicker(ap.student_id);
         renderS2SelectedStudentDetails(ap);
         $("s2EditingBadge").hidden = false;
         $("btnS2SaveAppeal").textContent = "Update appeal";
         $("btnS2CancelEdit").hidden = false;
+        $("s2StudentSearch").disabled = true;
+        $("s2StudentSelect").disabled = true;
         renderS2QueueTable();
+        $("s2DropSelect").focus();
+        $("s2DropSelect").scrollIntoView({ block: "center" });
       });
     });
 
     tbody.querySelectorAll("button[data-remove-idx]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const idx = Number(btn.dataset.removeIdx);
-        state.stage2.appeals.splice(idx, 1);
-        if (state.stage2.editingIdx === idx) cancelS2Edit();
-        else if (state.stage2.editingIdx !== null && state.stage2.editingIdx > idx) {
-          state.stage2.editingIdx -= 1;
-        }
+        const [removed] = state.stage2.appeals.splice(idx, 1);
+        if (state.stage2.editingAppeal === removed) cancelS2Edit();
         renderS2QueueTable();
         updateHeaderStatus();
+        focusAppealRow(state.stage2.appeals[idx] || state.stage2.appeals[idx - 1]);
       });
     });
   }
@@ -5243,6 +5367,7 @@ function renderS4OverridesTable() {
       const idx = Number(sel.dataset.overrideIdx);
       state.stage2.appeals[idx].override = sel.value;
       state.stage2.appeals[idx].math_override = sel.value;
+      updateImportUndo();
       refreshResultValidity();
       renderS4OverridesTable();
       tbody.querySelector(`[data-override-idx="${idx}"]`).focus({ preventScroll: true });
@@ -5335,37 +5460,78 @@ async function handleS2OrderUpload(file) {
   }
 }
 
+function updateImportUndo() {
+  const s = state.stage2;
+  if (s.importUndo && s.importUndo.after !== JSON.stringify(s.appeals)) s.importUndo = null;
+  $("btnS2UndoImport").hidden = !s.importUndo;
+}
+
+function undoAppealImport() {
+  updateImportUndo();
+  const s = state.stage2;
+  if (!s.importUndo || s.queueTask) return;
+  s.appeals = s.importUndo.before;
+  s.importUndo = null;
+  cancelS2Edit();
+  renderS2QueueTable();
+  $("s2AppealValidationBox").hidden = false;
+  $("s2AppealValidationBox").classList.add("alert--info");
+  $("s2AppealValidationTitle").textContent = "Import undone";
+  $("s2AppealValidationBody").textContent = "The previous appeals and overrides have been restored.";
+  $("s2AppealValidationBox").focus();
+}
+
 async function handleS2ImportAppealsSource(source) {
   const b = state.stage2.baseline;
   if (!b) {
     showAlert("Load Round 1 baseline first", "Load a Round 1 baseline before importing appeals.");
     return;
   }
+  const task = startQueueTask("Checking the import…");
+  if (!task) return;
+  const replace = $("s2ImportReplaceCheck").checked;
+  const box = $("s2AppealValidationBox");
+  box.hidden = true;
   clearAlert();
   try {
     const payload = { baseline: b, filename: source.filename };
-    if (source.base64) payload.content_base64 = source.base64;
+    if (source.file) payload.content_base64 = await readFileAsBase64(source.file);
     if (source.text !== undefined) payload.text = source.text;
     const res = await apiJson("/api/stage2/parse-appeals", {
       method: "POST",
       body: JSON.stringify(payload),
     });
 
-    const replace = Boolean($("s2ImportReplaceCheck").checked);
-    const mergedRes = mergeAppealsWithSource(state.stage2.appeals, res.appeals || [], "file", {
-      replace,
-      replaceSource: false,
-    });
-    state.stage2.appeals = mergedRes.merged;
-
-    const val = res.validation;
-    const box = $("s2AppealValidationBox");
+    checkQueueTask(task);
+    const incoming = res.appeals || [];
+    const mergedRes = mergeAppealsWithSource(task.rows, incoming, "file", { replace });
+    const val = res.validation || {};
+    const rejected = val.error_count || 0;
+    const count = task.rows.length;
+    if (incoming.length && (rejected || (replace && (count || task.edit)))) {
+      const message = [
+        replace
+          ? `Replace ${count} existing appeal rows with ${mergedRes.added} valid rows?`
+          : `Keep ${count} existing appeal rows and add ${mergedRes.added} valid rows?`,
+        `${rejected} invalid rows will be skipped.`,
+        replace ? "Existing overrides and open edits will be removed." : `${mergedRes.skippedDup} duplicates will be skipped.`,
+        "Cancel to keep the current list.",
+      ];
+      if (!window.confirm(message.join("\n"))) return;
+    }
+    if (incoming.length && (replace || mergedRes.added)) {
+      state.stage2.importUndo = { before: structuredClone(task.rows), after: JSON.stringify(mergedRes.merged) };
+      state.stage2.appeals = mergedRes.merged;
+      if (replace) cancelS2Edit();
+      $("s2ImportReplaceCheck").checked = false;
+    }
     const dupNote = mergedRes.skippedDup ? `, ${mergedRes.skippedDup} duplicate(s) skipped` : "";
-    if (val && (val.error_count > 0 || val.warning_count > 0)) {
+    if (!incoming.length || val.error_count > 0 || val.warning_count > 0) {
       box.hidden = false;
-      box.classList.toggle("alert--info", val.error_count === 0);
-      $("s2AppealValidationTitle").textContent =
-        `Imported ${val.valid_count} valid appeal(s)` +
+      box.classList.toggle("alert--info", incoming.length > 0 && !rejected);
+      $("s2AppealValidationTitle").textContent = !incoming.length
+        ? `No valid appeals. All ${count} existing rows kept.`
+        : `Imported ${mergedRes.added} valid appeal(s)` +
         dupNote +
         (val.error_count ? `, ${val.error_count} invalid row(s) skipped` : "") +
         (val.warning_count ? `, ${val.warning_count} warning(s)` : "");
@@ -5385,6 +5551,9 @@ async function handleS2ImportAppealsSource(source) {
     updateHeaderStatus();
   } catch (err) {
     showAlert("Could not import appeals", err.message);
+  } finally {
+    finishQueueTask(task);
+    if (!box.hidden && state.activeStage === "stage-3") box.focus();
   }
 }
 
@@ -5445,7 +5614,7 @@ function refreshResultValidity() {
   $("s4OutdatedText").textContent = staleRound1
     ? "Round 1 inputs changed. Generate Round 1 again before solving appeals."
     : "Appeals or rules changed. Generate the final result again to update the rosters.";
-  $("btnS2RunOptimize").disabled = state.stage2.solving || staleRound1;
+  $("btnS2RunOptimize").disabled = state.stage2.solving || Boolean(state.stage2.queueTask) || staleRound1;
   if (staleFinal) setS2SetupCollapsed(false);
   $("s2ResultsSection").hidden = !state.stage2.results || staleFinal || state.stage2.solving;
   updateHeaderStatus();
@@ -5455,7 +5624,7 @@ function refreshResultValidity() {
 
 async function handleS2RunOptimize() {
   const b = state.stage2.baseline;
-  if (!b || state.stage2.solving || isRound1Outdated()) return;
+  if (!b || state.stage2.solving || state.stage2.queueTask || isRound1Outdated()) return;
   clearAlert();
   state.stage2.solving = true;
 
@@ -5985,9 +6154,13 @@ function setActiveS2Tab(tabName, shouldSync = true) {
 
 function triggerStage2ExportDownload(endpoint, extraParams = {}) {
   const res = state.stage2.results;
-  if (!res || !res.run_id) return;
+  if (!res || isFinalOutdated()) return;
+  if (!res.run_id) {
+    return downloadExport(endpoint, { result: res, ...extraParams }, "Final_audit")
+      .catch(err => showAlert("Export failed", err.message));
+  }
   const qs = new URLSearchParams({ run_id: res.run_id, ...extraParams });
-  window.location.href = `${endpoint}?${qs.toString()}`;
+  downloadFile(`${endpoint}?${qs.toString()}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -6752,7 +6925,7 @@ function refreshPortalBridgeUI() {
     $("btnPortalPublishRound1").disabled = state.portal.publishing || isRound1Outdated() || (!scenarios.length && !hasBaseline);
   }
 
-  if ($("btnPortalPullStage2")) $("btnPortalPullStage2").disabled = !hasBaseline;
+  if ($("btnPortalPullStage2")) $("btnPortalPullStage2").disabled = !hasBaseline || Boolean(state.stage2.queueTask);
   if ($("bridgeS2PullMeta")) {
     $("bridgeS2PullMeta").textContent = hasBaseline
       ? `${state.stage2.baseline.total_students} students ready`
@@ -6760,15 +6933,17 @@ function refreshPortalBridgeUI() {
   }
 
   const s5Src = getStage5ActiveSource();
-  if ($("btnPortalPublishFinal")) $("btnPortalPublishFinal").disabled = state.portal.publishing || !s5Src;
+  const blocker = finalPublishBlocker(s5Src);
+  if ($("btnPortalPublishFinal")) $("btnPortalPublishFinal").disabled = state.portal.publishing || Boolean(blocker);
   if ($("bridgeS2PubMeta")) {
-    if (s5Src && s5Src.kind === "final") {
+    $("bridgeS2PubMeta").classList.toggle("field__helper--error", Boolean(blocker && s5Src));
+    if (blocker) {
+      $("bridgeS2PubMeta").textContent = blocker;
+    } else if (s5Src.kind === "final") {
       const sm = s5Src.payload.summary || {};
-      $("bridgeS2PubMeta").textContent = `${sm.granted_appeals || 0}/${sm.total_appeals || 0} appeals granted`;
-    } else if (s5Src) {
-      $("bridgeS2PubMeta").textContent = `${(s5Src.payload.students || []).length} students (Round 1, no appeals)`;
+      $("bridgeS2PubMeta").textContent = `${s5Src.payload.students.length} students · ${sm.total_appeals} decisions · ${sm.granted_appeals} granted`;
     } else {
-      $("bridgeS2PubMeta").textContent = "Needs Round 1 or Final result";
+      $("bridgeS2PubMeta").textContent = `${s5Src.payload.students.length} students (Round 1, no appeals)`;
     }
   }
 }
@@ -7009,20 +7184,40 @@ async function handlePortalPullStage2() {
     showAlert("No Round 1 baseline", "Carry a solved Stage 2 scenario or upload a Round 1 workbook first.");
     return;
   }
+  const task = startQueueTask("Checking portal appeals…");
+  if (!task) return;
   try {
     const res = await portalApiPost("/api/portal/pull-stage2", {
       baseline: state.stage2.baseline,
     });
+    checkQueueTask(task);
+    const validation = res.validation?.validation || res.validation || {};
+    if (validation.error_count && !res.appeals?.length) {
+      throw new Error("No valid portal requests. The current list was kept. Check the Round 1 baseline.");
+    }
+    const portalCount = task.rows.filter(ap => ap.source === "portal").length;
+    const incoming = res.appeals || [];
+    if (validation.error_count || (portalCount && !incoming.length) || task.edit) {
+      const question = [
+        `Replace ${portalCount} portal entries with ${incoming.length} valid appeals?`,
+        `${validation.error_count || 0} invalid entries will be skipped.`,
+        task.edit ? "This closes the current edit." : "Cancel to keep the current list.",
+      ];
+      if (!window.confirm(question.join("\n"))) return;
+    }
     const mergedRes = mergeAppealsWithSource(state.stage2.appeals, res.appeals || [], "portal", {
       replace: false,
       replaceSource: true,
     });
-    state.stage2.appeals = mergedRes.merged;
-    cancelS2Edit();
+    const after = JSON.stringify(mergedRes.merged);
+    if (after !== task.snapshot) {
+      state.stage2.importUndo = { before: structuredClone(task.rows), after };
+      state.stage2.appeals = mergedRes.merged;
+    }
+    if (task.edit) cancelS2Edit();
     renderS2QueueTable();
     updateHeaderStatus();
-    const val = res.validation || {};
-    const errNote = val.error_count ? ` (${val.error_count} invalid row(s) skipped)` : "";
+    const errNote = validation.error_count ? ` (${validation.error_count} invalid row(s) skipped)` : "";
     const keepNote = mergedRes.merged.length > (res.appeals || []).length
       ? ` Merged with ${mergedRes.merged.length - (res.appeals || []).length} manual/file appeal(s).`
       : "";
@@ -7033,7 +7228,40 @@ async function handlePortalPullStage2() {
     await handlePortalRefreshStatus(true);
   } catch (err) {
     showAlert("Could not pull portal appeals", err.message);
+  } finally {
+    finishQueueTask(task);
   }
+}
+
+function finalPublishBlocker(src) {
+  if (state.stage5.loading) return "Checking the saved file…";
+  if (!src) return "Needs Round 1 or Final result";
+  if (src.kind === "upload") return "Roster export only. This file has no verifiable appeal history. Load a new Final audit workbook or generate Final.";
+  const pending = state.stage2.appeals.length;
+  if (state.stage2.queueTask || state.stage2.solving) return "Wait for the appeals update to finish.";
+  if (src.kind !== "final" && pending) {
+    return `${pending} appeal request${pending === 1 ? "" : "s"} in the queue. Generate or select Final before publishing.`;
+  }
+  if (src.saved && pending && (!state.stage2.results || isFinalOutdated()
+      || !sameFinalDecisions(src, state.stage2))) {
+    return "This workbook does not match the current appeals. Generate or select Final for this queue.";
+  }
+  return "";
+}
+
+function sameFinalDecisions(saved, current) {
+  const decisions = result => (result.appeal_audit || []).map(item => JSON.stringify([
+    item.student_id, item.appeal_id, item.pair_index, item.drop_subject, item.add_subject,
+    item.backup_add, item.math_appeal, item.status, item.granted_subject, item.override,
+  ])).sort();
+  const timetables = (result, key) => result.students.map(student => JSON.stringify([
+    student.id_str, student.assigned_math_module || "", student.external_elective || "",
+    student[key].map(slot => [slot.block, slot.subject, Boolean(slot.is_external), slot.external_subject || ""]),
+  ])).sort();
+  const signature = (baseline, final) => JSON.stringify([
+    timetables(baseline, "round1_assignments"), timetables(final, "assignments"), decisions(final),
+  ]);
+  return signature(saved.baseline, saved.payload) === signature(current.baseline, current.results);
 }
 
 async function handlePortalPublishFinal() {
@@ -7041,8 +7269,9 @@ async function handlePortalPublishFinal() {
   clearAlert();
   clearPortalFeedback();
   const s5Src = getStage5ActiveSource();
-  if (!s5Src) {
-    showAlert("No result ready", "Generate a Round 1 or Final result before publishing.");
+  const blocker = finalPublishBlocker(s5Src);
+  if (blocker) {
+    showAlert("Publication paused", blocker);
     return;
   }
   const reqTarget = state.portal.target;
@@ -7071,12 +7300,13 @@ async function handlePortalPublishFinal() {
     };
     if (s5Src.kind === "final") {
       body.stage2_result = s5Src.payload;
-      body.baseline = state.stage2.baseline;
+      body.baseline = s5Src.saved ? s5Src.baseline : state.stage2.baseline;
     } else if (s5Src.kind === "round1") {
       body.scenario = s5Src.payload;
     } else {
       body.baseline = s5Src.payload;
     }
+    body.queued_appeals = state.stage2.appeals.length;
     const res = await portalApiPost("/api/portal/publish-final", body);
     if (reqTarget === state.portal.target) state.stage5.publishedSource = s5Src.payload;
     if (reqTarget === "simulator") {
@@ -7138,16 +7368,8 @@ function getStage5ActiveSource() {
   const r1Sc = state.stage2.baseline ? state.stage2.baselineScenario : getActiveScenario();
   const hasR1Sc = Boolean(r1Sc && (r1Sc.students || []).length > 0);
   const hasBaseline = Boolean(state.stage2.baseline && (state.stage2.baseline.students || []).length > 0);
-  const hasUpload = Boolean(state.stage5.savedUpload && (state.stage5.savedUpload.students || []).length > 0);
-
-  if (state.stage5.sourcePref === "upload" && hasUpload) {
-    return {
-      kind: "upload",
-      label: `Saved file (${state.stage5.savedUpload.filename || "uploaded"})`,
-      shortPill: "Saved file",
-      payload: state.stage5.savedUpload,
-    };
-  }
+  const saved = state.stage5.savedUpload;
+  if (state.stage5.sourcePref === "upload" && saved) return saved;
   if (isRound1Outdated()) return null;
   if (state.stage5.sourcePref === "round1" && (hasR1Sc || hasBaseline)) {
     return hasR1Sc
@@ -7158,14 +7380,7 @@ function getStage5ActiveSource() {
   if (hasFinal) {
     return { kind: "final", label: "Final result", shortPill: "Final result", payload: state.stage2.results };
   }
-  if (hasUpload) {
-    return {
-      kind: "upload",
-      label: `Saved file (${state.stage5.savedUpload.filename || "uploaded"})`,
-      shortPill: "Saved file",
-      payload: state.stage5.savedUpload,
-    };
-  }
+  if (saved) return saved;
   if (hasR1Sc) {
     return { kind: "round1", label: "Round 1 result (no appeals)", shortPill: "Round 1 result (no appeals)", payload: r1Sc };
   }
@@ -7432,8 +7647,14 @@ function renderStage5() {
   const hasFinal = Boolean(state.stage2.results && (state.stage2.results.students || []).length > 0);
   const hasRound1 = Boolean(getActiveScenario() || state.stage2.baseline);
   if (toggleWrap) {
-    toggleWrap.hidden = !(hasFinal && hasRound1) || isFinalOutdated();
-    if ($("btnS5SourceFinal")) $("btnS5SourceFinal").setAttribute("aria-pressed", String(Boolean(src && src.kind === "final")));
+    const hasSaved = Boolean(state.stage5.savedUpload);
+    toggleWrap.hidden = !(hasFinal && hasRound1 || hasSaved && (hasFinal || hasRound1));
+    $("btnS5SourceFile").hidden = !hasSaved;
+    $("btnS5SourceFile").setAttribute("aria-pressed", String(Boolean(src?.saved)));
+    $("btnS5SourceFinal").hidden = !hasFinal;
+    $("btnS5SourceFinal").disabled = isFinalOutdated();
+    $("btnS5SourceRound1").disabled = isRound1Outdated();
+    if ($("btnS5SourceFinal")) $("btnS5SourceFinal").setAttribute("aria-pressed", String(Boolean(src && src.kind === "final" && !src.saved)));
     if ($("btnS5SourceRound1")) $("btnS5SourceRound1").setAttribute("aria-pressed", String(Boolean(src && (src.kind === "round1" || src.kind === "baseline"))));
   }
 
@@ -7480,8 +7701,11 @@ function renderStage5() {
     $("s5RosterSubline").textContent = `${year} (${src.label})`;
   }
   if (auditBtn) {
-    const canAudit = src.kind === "final" || (src.kind === "round1" && Boolean(state.results));
+    const canAudit = !src.saved && (src.kind === "final" || (src.kind === "round1" && Boolean(state.results)));
     auditBtn.disabled = !canAudit;
+    $("s5AuditUnavailable").hidden = canAudit;
+    auditBtn.setAttribute("aria-describedby", "s5CommitteeLabel s5AuditPrivacy" +
+      (canAudit ? "" : " s5AuditUnavailable"));
     auditBtn.title = canAudit
       ? "Download full allocation committee audit workbook (includes preference ranks and marks)"
       : "Full audit requires an in-session Stage 2 or Stage 4 solve";
@@ -7595,21 +7819,29 @@ function renderStage5GroupView(dataArg = null) {
     });
   }
 
-  const q = (($("s5GroupSearchInput") && $("s5GroupSearchInput").value) || "").trim().toLowerCase();
   const activeGroups = state.stage5.selectedGroup === "all"
     ? visibleGroups
     : visibleGroups.filter((g) => g.key === state.stage5.selectedGroup);
 
-  const flatRows = [];
-  for (const g of activeGroups) {
-    for (const st of g.students) {
-      if (q) {
-        const hay = `${g.label} ${st.class} #${st.num} ${st.id_str} ${st.name} ${st.chi_name} ${st.email}`.toLowerCase();
-        if (!hay.includes(q)) continue;
-      }
-      flatRows.push({ g, st });
-    }
-  }
+  data.groupRows = activeGroups.flatMap(g => g.students.map(st => ({
+    g, st,
+    search: `${g.label} ${st.class} #${st.num} ${st.id_str} ${st.name} ${st.chi_name} ${st.email}`.toLowerCase(),
+  })));
+  data.visibleGroups = null;
+  filterStage5Groups();
+}
+
+function sameRows(rows, previous) {
+  return rows.length === previous?.length && rows.every((row, i) => row === previous[i]);
+}
+
+function filterStage5Groups() {
+  const data = state.stage5._lastData;
+  if (!data?.groupRows) return;
+  const q = $("s5GroupSearchInput").value.trim().toLowerCase();
+  const flatRows = q ? data.groupRows.filter(row => row.search.includes(q)) : data.groupRows;
+  if (sameRows(flatRows, data.visibleGroups)) return;
+  data.visibleGroups = flatRows;
 
   if ($("s5GroupCount")) {
     $("s5GroupCount").textContent = `${flatRows.length} seat assignment${flatRows.length === 1 ? "" : "s"}`;
@@ -7617,6 +7849,7 @@ function renderStage5GroupView(dataArg = null) {
 
   const tbody = $("s5GroupTableBody");
   if (!tbody) return;
+  tbody.closest(".table-wrap").scrollTop = 0;
   if (flatRows.length === 0) {
     tbody.innerHTML = `<tr><td colspan="9" class="muted-cell">No matching teaching group entries.</td></tr>`;
     return;
@@ -7647,7 +7880,7 @@ function renderStage5MasterView(dataArg = null) {
   const tbody = $("s5MasterTableBody");
   if (!thead || !tbody) return;
 
-  thead.innerHTML = `
+  if (dataArg || !thead.children.length) thead.innerHTML = `
     <tr>
       <th scope="col">Class</th>
       <th scope="col" class="num">#</th>
@@ -7670,6 +7903,9 @@ function renderStage5MasterView(dataArg = null) {
     return hay.includes(q);
   });
 
+  if (sameRows(filtered, data.visibleStudents)) return;
+  data.visibleStudents = filtered;
+  tbody.closest(".table-wrap").scrollTop = 0;
   if ($("s5MasterCount")) {
     $("s5MasterCount").textContent = filtered.length === data.students.length
       ? `${data.students.length} students`
@@ -7723,55 +7959,41 @@ async function handleS5RosterExport(fmt) {
   else body.baseline = src.payload;
 
   try {
-    const resp = await fetch("/api/rosters/export", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    if (!resp.ok) {
-      let msg = `Export failed (${resp.status})`;
-      try {
-        const errJson = await resp.json();
-        if (errJson && errJson.error) msg = errJson.error;
-      } catch (_) {
-        // fallback message
-      }
-      throw new Error(msg);
-    }
-    const blob = await resp.blob();
-    const disp = resp.headers.get("Content-Disposition") || "";
-    const fnMatch = disp.match(/filename="?([^"]+)"?/i);
     const defaultName = fmt === "zip"
       ? `Next_Year_Teaching_Groups_${schoolYear}.zip`
       : `Next_Year_Roster_Pack_${schoolYear}.xlsx`;
-    const filename = (fnMatch && fnMatch[1]) || defaultName;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+    await downloadExport("/api/rosters/export", body, defaultName);
   } catch (err) {
     showAlert("Roster export failed", err.message);
   }
 }
 
 async function handleS5UploadSavedResult(file) {
+  if (state.stage5.loading || state.portal.publishing) return;
   clearAlert();
+  state.stage5.loading = true;
+  refreshPortalBridgeUI();
   try {
     const b64 = await readFileAsBase64(file);
-    const data = await apiJson("/api/stage2/parse-round1", {
+    const data = await apiJson("/api/rosters/parse-result", {
       method: "POST",
       body: JSON.stringify({ filename: file.name, content_base64: b64 }),
     });
-    state.stage5.savedUpload = data.baseline;
+    const verified = Boolean(data.stage2_result);
+    const shortPill = verified ? "Saved Final" : "Roster only";
+    state.stage5.savedUpload = {
+      saved: true, kind: verified ? "final" : "upload", shortPill,
+      label: `${shortPill} (${file.name})`,
+      payload: data.stage2_result || data.baseline,
+      baseline: verified ? data.baseline : null,
+    };
     state.stage5.sourcePref = "upload";
+  } catch (err) {
+    showAlert("File not loaded. The selected source is unchanged.", err.message);
+  } finally {
+    state.stage5.loading = false;
     renderStage5();
     updateHeaderStatus();
-  } catch (err) {
-    showAlert("Could not parse saved allocation file", err.message);
   }
 }
 
@@ -7848,7 +8070,287 @@ async function handleSimSeedDemo(kind) {
   }
 }
 
+// Local committee workfiles use an allowlist. Portal credentials, sign-in state
+// and cached server IDs must never be written to the file.
+const WORKFILE_FORMAT = "subject-allocator/workfile/1";
+const workFields = [
+  "cohort", "order", "orderRawFile", "offeringsCustomized", "excludedMap", "f4Repeaters",
+  "blockNames", "subjectsConfig", "allocationMode", "scoringTarget", "customWeightsRaw",
+  "customWeightsPreset", "customWeightsCustomized", "customWeightsShiftExt3", "m1Cap", "m2Cap",
+];
+const appealFields = [
+  "baseline", "orderRawFile", "appeals", "blockSwapMode", "appealPriorityMode",
+  "capsOverride", "m1Cap", "m2Cap", "solvedInputs",
+];
+const pickFields = (record, names) => Object.fromEntries(names.map(name => [name, record[name]]));
+let lastSavedWork = "";
+let workfileBusy = false;
+
+function captureWork() {
+  const s = state.stage2;
+  const resultCopy = data => {
+    if (!data) return null;
+    const { run_id, ...result } = data;
+    return result;
+  };
+  return {
+    ...pickFields(state, workFields),
+    exhaustive: $("exhaustiveProofCheck").checked,
+    defaultCap: $("defaultCapInput").value,
+    results: resultCopy(state.results),
+    solvedConfig: state.solvedInputs?.config ?? null,
+    sameOrder: !state.results || state.solvedInputs?.order === state.order,
+    appeals: {
+      ...pickFields(s, appealFields),
+      scenario: s.baselineScenario?.slug || null,
+      results: resultCopy(s.results),
+    },
+    savedUpload: state.stage5.savedUpload,
+  };
+}
+
+function workInProgress() {
+  return state.solving || state.stage2.solving || state.stage2.queueTask || state.stage2.autoCarryPromise ||
+    state.stage5.loading || state.portal.publishing || state.orderFormulaDraft.busy || state.stage2.orderFormulaDraft.busy;
+}
+
+function hasUnappliedFormulas(order, draft) {
+  if (order?.detected_format !== "master_marksheet") return false;
+  const applied = createEmptyFormulaDraft();
+  syncFormulaDraftFromOrder(applied, order);
+  return applied.tieBreaker !== draft.tieBreaker ||
+    Object.keys(applied.formulas).some(key => applied.formulas[key] !== draft.formulas[key]);
+}
+
+function hasOpenEditor() {
+  const filled = id => $(id).value.trim();
+  return state.editingF4Id !== null || state.stage2.editingAppeal ||
+    (state.cohort && ["f4IdInput", "f4NameInput", "f4ChiNameInput", "f4Ext3Input", "f4Ext4Input", "f4MathModuleSelect"].some(filled)) ||
+    (state.stage2.baseline && ["s2DropSelect", "s2AddSelect", "s2BackupSelect", "s2Drop2Select", "s2Add2Select",
+      "s2MathAppealSelect", "s2NoteInput"].some(filled)) ||
+    hasUnappliedFormulas(state.order, state.orderFormulaDraft) ||
+    hasUnappliedFormulas(state.stage2.baseline?.order, state.stage2.orderFormulaDraft);
+}
+
+function workChanged() {
+  return Boolean(hasOpenEditor() || JSON.stringify(captureWork()) !== lastSavedWork);
+}
+
+async function workDigest(data) {
+  const bytes = new TextEncoder().encode(JSON.stringify(data));
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, "0")).join("");
+}
+
+function validateWork(data) {
+  const invalid = () => { throw new Error("This workfile is incomplete. Open the original file or a newer copy."); };
+  const w = data?.work;
+  const a = w?.appeals;
+  if (!w || !a || !Array.isArray(w.blockNames) || w.blockNames.length < 2 || w.blockNames.length > 5 ||
+      !Array.isArray(w.subjectsConfig) || !Array.isArray(w.f4Repeaters) || !Array.isArray(a.appeals) ||
+      !workFields.every(k => Object.hasOwn(w, k)) || !appealFields.every(k => Object.hasOwn(a, k))) invalid();
+  const students = rows => {
+    if (!Array.isArray(rows) || !rows.length) invalid();
+    const ids = new Set(rows.map(row => row.id_str));
+    if (ids.size !== rows.length || ids.has("") || ids.has(undefined) || ids.has(null)) invalid();
+    return ids;
+  };
+  const matchRoster = (rows, expected) => {
+    const actual = students(rows);
+    if (actual.size !== expected.size || [...actual].some(id => !expected.has(id))) invalid();
+  };
+  const checkFinal = (result, ids) => {
+    matchRoster(result.students, ids);
+    if (!Array.isArray(result.appeal_audit) ||
+        result.appeal_audit.length !== result.summary?.total_appeals ||
+        result.appeal_audit.some(ap => !ids.has(ap.student_id) || !ap.status)) invalid();
+  };
+  const cohortIds = w.cohort && students(w.cohort.students);
+  if (w.f4Repeaters.length) students(w.f4Repeaters);
+  if (w.results) {
+    if (!w.cohort || !w.results.scenarios?.length || !w.results.scenarios.some(sc => sc.slug === data.scenario)) invalid();
+    // Edits since the solve can legitimately differ from its eligible list.
+    const config = JSON.parse(w.solvedConfig);
+    if (!Array.isArray(config?.f4_repeaters) || !Array.isArray(config.excluded_ids)) invalid();
+    for (const rep of config.f4_repeaters) cohortIds.add(rep.id_str);
+    for (const id of config.excluded_ids) cohortIds.delete(id);
+    for (const sc of w.results.scenarios) matchRoster(sc.students, cohortIds);
+  }
+  if (a.scenario && !w.results?.scenarios.some(sc => sc.slug === a.scenario)) invalid();
+  if (!a.baseline && (a.appeals.length || a.results)) invalid();
+  if (a.baseline) {
+    const ids = students(a.baseline.students);
+    if (a.appeals.some(ap => !ids.has(ap.student_id))) invalid();
+    if (a.results) checkFinal(a.results, ids);
+  }
+  const upload = w.savedUpload;
+  if (upload) {
+    if (!upload.saved || !upload.payload) invalid();
+    if (upload.kind === "final") checkFinal(upload.payload, students(upload.baseline?.students));
+    else if (upload.kind === "upload" && upload.payload.roster_only) students(upload.payload.students);
+    else invalid();
+  }
+}
+
+function workEnvelope() {
+  return {
+    work: captureWork(), stage: state.activeStage, scenario: state.activeScenarioSlug,
+    source: state.stage5.sourcePref,
+  };
+}
+
+function restoreWork(data) {
+  const w = data.work;
+  const a = w.appeals;
+  resetBaseline();
+  clearAlert();
+  clearPortalFeedback();
+  state.results = state.solvedInputs = state.cohort = state.order = null;
+  state.resultsStale = false;
+  state.activeScenarioSlug = null;
+  state.editingF4Id = null;
+  state.orderFormulaDraft = createEmptyFormulaDraft();
+  state.activeTab = "summary";
+  state.stage2.activeTab = "audit";
+  state.portal.roster = null;
+  $("defaultCapInput").value = w.defaultCap;
+  $("blockCountSelect").value = String(w.blockNames.length);
+  $("exhaustiveProofCheck").checked = w.exhaustive;
+  state.blockNames = w.blockNames;
+  state.offeringsCustomized = false;
+  setS1SourceMode("file");
+  if (w.cohort) applyCohort(w.cohort);
+  else {
+    for (const id of ["setupSummaryLine", "r1CohortSummaryLine", "validationBox", "externalSummaryMeta"]) $(id).hidden = true;
+    $("choicesMeta").replaceChildren();
+    $("emptyState").hidden = false;
+  }
+  Object.assign(state, pickFields(w, workFields));
+  syncFormulaDraftFromOrder(state.orderFormulaDraft, state.order);
+  cancelF4Edit();
+  renderOrderMeta();
+  renderBlockNameInputs();
+  renderRepeatersUI();
+  renderSubjectsConfigTable();
+  renderChoicesPreview();
+  setAllocationMode(w.allocationMode);
+  setScoringTarget(w.scoringTarget);
+  setMathCapSynced("m1", w.m1Cap);
+  setMathCapSynced("m2", w.m2Cap);
+  updateCapacitySummary();
+  updateR1CohortBanner();
+  state.results = w.results;
+  state.activeScenarioSlug = data.scenario;
+  $("resultsSection").hidden = $("btnToggleSetup").hidden = !w.results;
+  setSetupCollapsed(Boolean(w.results));
+  if (w.results) {
+    state.solvedInputs = { config: w.solvedConfig, order: w.sameOrder ? state.order : undefined };
+    renderResults();
+  }
+  setStage1ResultsStale(true);
+  if (a.baseline) {
+    const scenario = w.results?.scenarios.find(sc => sc.slug === a.scenario);
+    state.stage2.orderRawFile = a.orderRawFile;
+    applyStage2Baseline(a.baseline, a.appeals, { scenario });
+    state.stage2.capsOverride = a.capsOverride;
+    setS2BlockSwapMode(a.blockSwapMode);
+    setS2AppealPriorityMode(a.appealPriorityMode);
+    setFinalMathCap("m1", a.m1Cap);
+    setFinalMathCap("m2", a.m2Cap);
+    renderS2CapsTable();
+    state.stage2.results = a.results;
+    state.stage2.solvedInputs = a.solvedInputs;
+    if (a.results) {
+      $("btnS2ToggleSetup").hidden = false;
+      setS2SetupCollapsed(true);
+      renderStage2Results();
+    }
+    renderS2QueueTable();
+  }
+  state.stage5.savedUpload = w.savedUpload;
+  state.stage5.sourcePref = data.source;
+  refreshResultValidity();
+  setActiveStage(normalizeStageId(data.stage));
+}
+
+async function manageWorkfile(file) {
+  if (workfileBusy) return;
+  const message = $("workfileStatus");
+  if (workInProgress()) {
+    message.textContent = "Wait for the current operation to finish, then try again.";
+    return;
+  }
+  workfileBusy = true;
+  $("btnSaveWorkfile").disabled = $("btnOpenWorkfile").disabled = true;
+  message.textContent = file ? "Checking workfile…" : "Preparing workfile…";
+  try {
+    if (file) {
+      const incoming = JSON.parse(await file.text());
+      if (incoming.format !== WORKFILE_FORMAT || !incoming.data ||
+          incoming.digest !== await workDigest(incoming.data)) {
+        throw new Error("This file has changed or is not a Subject Allocator workfile.");
+      }
+      validateWork(incoming.data);
+      if (workChanged() && !window.confirm("Replace the current workbench? Any unsaved changes will be lost.")) {
+        message.textContent = "Your current work was kept.";
+        return;
+      }
+      const previous = structuredClone(workEnvelope());
+      try {
+        restoreWork(incoming.data);
+      } catch (error) {
+        restoreWork(previous);
+        throw error;
+      }
+      lastSavedWork = JSON.stringify(captureWork());
+      $("workfileDialog").close();
+      showPortalFeedback("Workfile opened", `${file.name} restored. Check the selected source and portal target before publishing.`);
+    } else {
+        if (hasOpenEditor()) throw new Error("Finish or clear any open F4 or appeal entry and apply marksheet changes before saving.");
+      const data = structuredClone(workEnvelope());
+      validateWork(data);
+      const contents = { format: WORKFILE_FORMAT, data, digest: await workDigest(data) };
+      const blob = new Blob([JSON.stringify(contents)], { type: "application/json" });
+      const date = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Hong_Kong" });
+      downloadFile(URL.createObjectURL(blob), `Committee_${date}.allocator.json`);
+      lastSavedWork = JSON.stringify(data.work);
+      message.textContent = "Download started. Check that the workfile is on your device before closing.";
+    }
+  } catch (err) {
+    message.textContent = err instanceof SyntaxError ? "Choose an intact .allocator.json workfile." : err.message;
+  } finally {
+    $("btnSaveWorkfile").disabled = $("btnOpenWorkfile").disabled = false;
+    workfileBusy = false;
+  }
+}
+
+function initWorkfiles() {
+  lastSavedWork = JSON.stringify(captureWork());
+  $("btnWorkfile").addEventListener("click", () => {
+    $("workfileStatus").textContent = workChanged() ? "You have unsaved changes." : "";
+    $("workfileDialog").showModal();
+  });
+  $("btnCloseWorkfile").addEventListener("click", () => $("workfileDialog").close());
+  $("btnSaveWorkfile").addEventListener("click", () => manageWorkfile(null));
+  $("btnOpenWorkfile").addEventListener("click", () => $("workfileInput").click());
+  $("workfileInput").addEventListener("change", event => {
+    const file = event.target.files[0];
+    event.target.value = "";
+    if (file) manageWorkfile(file);
+  });
+  window.addEventListener("beforeunload", event => {
+    if (!workfileBusy && !workInProgress() && !workChanged()) return;
+    event.preventDefault();
+    event.returnValue = true;
+  });
+}
+
 function init() {
+  const masthead = document.querySelector(".app-header");
+  new ResizeObserver(() => {
+    const height = getComputedStyle(masthead).position === "sticky" ? masthead.offsetHeight : 0;
+    document.documentElement.style.setProperty("--masthead-height", `${height}px`);
+  }).observe(masthead);
   readInitialUrlState();
 
   // --- 5-stage free-jump stepper & hash routing ---
@@ -7997,7 +8499,11 @@ function init() {
   $("excludeSearchInput").addEventListener("input", renderExcludeStudentPicker);
   $("btnAddExcluded").addEventListener("click", handleAddExcludedStudent);
   $("btnAddF4Repeater").addEventListener("click", handleSaveF4Repeater);
-  $("btnCancelF4Edit").addEventListener("click", cancelF4Edit);
+  $("btnCancelF4Edit").addEventListener("click", () => {
+    const index = state.f4Repeaters.findIndex(rep => rep.id_str === state.editingF4Id);
+    cancelF4Edit();
+    document.querySelector(`[data-edit-f4="${index}"]`)?.focus();
+  });
   $("f4Ext3Input").addEventListener("input", updateF4RankHighlights);
 
   $("orderFormatSelect").addEventListener("change", () => {
@@ -8132,14 +8638,8 @@ function init() {
   wireDropzone($("s2Round1Dropzone"), $("s2Round1FileInput"), handleS2Round1Upload);
   wireDropzone($("s2ChoicesDropzone"), $("s2ChoicesFileInput"), handleS2ChoicesUpload);
   wireDropzone($("s2OrderDropzone"), $("s2OrderFileInput"), handleS2OrderUpload);
-  wireDropzone($("s2AppealsDropzone"), $("s2AppealsFileInput"), async (file) => {
-    try {
-      const b64 = await readFileAsBase64(file);
-      await handleS2ImportAppealsSource({ filename: file.name, base64: b64 });
-    } catch (err) {
-      showAlert("Could not read appeals file", err.message);
-    }
-  });
+  wireDropzone($("s2AppealsDropzone"), $("s2AppealsFileInput"), file =>
+    handleS2ImportAppealsSource({ filename: file.name, file }));
 
   $("s2OrderFormatSelect").addEventListener("change", () => {
     if (state.stage2.orderRawFile) parseS2OrderFromSource(state.stage2.orderRawFile, { resetFormulas: false });
@@ -8178,8 +8678,10 @@ function init() {
   $("s2StudentSelect").addEventListener("change", () => renderS2SelectedStudentDetails());
   $("btnS2SaveAppeal").addEventListener("click", handleS2SaveAppeal);
   $("btnS2CancelEdit").addEventListener("click", () => {
+    const original = state.stage2.editingAppeal;
     cancelS2Edit();
     renderS2QueueTable();
+    focusAppealRow(original);
   });
 
   $("btnS2ImportPaste").addEventListener("click", () => {
@@ -8193,6 +8695,7 @@ function init() {
   $("btnS2DismissValidation").addEventListener("click", () => {
     $("s2AppealValidationBox").hidden = true;
   });
+  $("btnS2UndoImport").addEventListener("click", undoAppealImport);
   $("btnS2ClearQueue").addEventListener("click", () => {
     if (state.stage2.appeals.length && !window.confirm("Clear all appeals and their overrides from this workbench?")) return;
     state.stage2.appeals = [];
@@ -8249,6 +8752,11 @@ function init() {
     renderStage5();
     updateHeaderStatus();
   });
+  $("btnS5SourceFile").addEventListener("click", () => {
+    state.stage5.sourcePref = "upload";
+    renderStage5();
+    updateHeaderStatus();
+  });
   document.querySelectorAll(".tab-btn[data-s5tab]").forEach((btn) => {
     btn.addEventListener("click", () => setActiveS5Tab(btn.dataset.s5tab));
   });
@@ -8261,7 +8769,7 @@ function init() {
     state.stage5.selectedGroup = e.target.value;
     renderStage5GroupView();
   });
-  $("s5GroupSearchInput").addEventListener("input", () => renderStage5GroupView());
+  $("s5GroupSearchInput").addEventListener("input", filterStage5Groups);
   $("s5MasterClassSelect").addEventListener("change", () => renderStage5MasterView());
   $("s5MasterSearchInput").addEventListener("input", () => renderStage5MasterView());
   $("btnS5DownloadRosterXlsx").addEventListener("click", () => handleS5RosterExport("xlsx"));
@@ -8352,6 +8860,7 @@ function init() {
 
   // Apply initial stage visibility
   setActiveStage(state.activeStage, false);
+  initWorkfiles();
   if (state.portal.openOnInit) {
     state.portal.openOnInit = false;
     openPortalSettingsModal();

@@ -10,6 +10,14 @@ Double-click `Start Subject Allocator.command` to start the local server on port
 ### Windows Double-Click Launcher
 Double-click `Start Subject Allocator.bat` to start the local server on port `8765` and open your browser automatically (requires **Python 3.10+** from [python.org/downloads](https://www.python.org/downloads/) with **"Add python.exe to PATH"** checked).
 
+## Saving and publishing from the desktop workbench
+
+- Use **Workfile → Save workfile** before closing or refreshing the desktop browser. Finish entries and apply any marksheet edits first. Check the download completed and keep the `.allocator.json` file in a restricted committee folder. It can include student details, marksheets, decisions and appeal notes.
+- Use **Workfile → Open workfile** to resume. Check the active scenario, result source and portal target. The workfile excludes portal credentials and sign-in state. Recalculate any result marked outdated.
+- In Stage 3, review import counts before replacing appeals. You can undo the import while the queue remains unchanged. Resolve all pending appeals in Stage 4 before publishing.
+- Stage 5 can publish a saved **Final audit workbook** with intact decision history. Older workbooks, Round 1 files and CSVs loaded directly into Stage 5 are for rosters only. To continue from a Round 1 workbook, load it in Stage 3 and process the appeals first.
+- Share the **Roster pack** or **Teaching group CSVs** with authorised teaching staff. Keep the full audit and workfile within the allocation committee.
+
 ## Transfer to Another Mac or Windows PC
 1. Get the app folder using either option:
    - **Option 1 (Git):**
@@ -78,6 +86,13 @@ python3 cli.py --stage appeals \
 python3 -m unittest discover -s tests -v
 ```
 
-For the optional browser regression test, use Node.js with the `playwright` package and its Chromium browser installed. Run `node tests/browser_workflow.cjs` from the project directory. Set `PYTHON` to the Python executable if needed.
+Set `SUBJECT_ALLOCATOR_FORM_A` to the local path of the mock Form A responses workbook to include the real-format Numbers tests. Keep that file outside the repository. The macOS launcher tests can also run under Git Bash on Windows.
 
-The check starts a fresh local simulator on a temporary port and uses sample data. It covers the five workbench stages, Excel export and reimport, Hong Kong deadlines, outdated results, and student ranking and submission. It does not require a Firebase account.
+For the browser regression tests, use Node.js with the `playwright` package and its Chromium browser installed. Run `node tests/browser_workflow.cjs` from the project directory. Set `PYTHON` to the Python executable if needed. The suite starts a temporary local simulator with sample records and covers all five workbench stages, keyboard use, desktop text sizes, file recovery, publication, deadlines and student drafts.
+
+To include the Firebase SDK and rules tests, install the Firebase CLI and a compatible Java runtime, then run the following from the project directory. The test fetches the pinned SDK and uses synthetic identities with a disposable loopback Firestore emulator.
+
+```bash
+cd firebase
+firebase emulators:exec --only firestore --project demo-subject-allocator "node ../tests/browser_workflow.cjs"
+```

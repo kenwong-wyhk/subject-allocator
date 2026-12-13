@@ -37,6 +37,7 @@ from allocator.exporter import (
     export_next_year_roster_zip,
 )
 from allocator.firebase_sync import (
+    check_portal_appeal_decisions,
     DEFAULT_EXTERNAL_3RD_OPTIONS,
     DEFAULT_EXTERNAL_4TH_OPTIONS,
     DEFAULT_OFFERED_SUBJECTS,
@@ -80,6 +81,7 @@ from allocator.parsers import (
     validate_appeals,
 )
 from allocator.sample_data import load_sample_cohort, load_sample_stage2_appeals
+from allocator.publication import parse_saved_result
 from allocator.solver import align_rank_weights, parse_bool_flag, solve_scenarios, validate_rank_weights
 
 APP_DIR = Path(__file__).resolve().parent
@@ -825,6 +827,9 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                 self._handle_stage2_baseline_from_scenario()
             elif path == "/api/stage2/parse-round1":
                 self._handle_stage2_parse_round1()
+            elif path == "/api/rosters/parse-result":
+                raw, filename = self._extract_body_bytes(self._read_json_body(), "result.xlsx")
+                self._send_json(parse_saved_result(raw, filename))
             elif path == "/api/stage2/attach-choices":
                 self._handle_stage2_attach_choices()
             elif path == "/api/stage2/attach-order":
@@ -1166,7 +1171,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             self._send_bytes(
                 raw,
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                filename=f"Subject_Allocation_{safe_slug}.xlsx",
+                filename=f"Committee_Round1_Audit_{safe_slug}.xlsx",
             )
         elif path == "/api/export/zip":
             raw = build_csv_zip_bytes(scenario, subjects, scenarios)
@@ -1346,7 +1351,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             self._send_bytes(
                 raw,
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                filename=f"Stage2_Appeals_{tag}.xlsx",
+                filename=f"Committee_Final_Audit_{tag}.xlsx",
             )
         elif path == "/api/stage2/export/zip":
             raw = build_stage2_csv_zip_bytes(result)
@@ -1795,6 +1800,14 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         client = self._resolve_portal_client(body)
         s2_result = body.get("stage2_result") or body.get("result")
         baseline_for_pub = body.get("baseline")
+        if (baseline_for_pub or {}).get("roster_only"):
+            raise ValueError("This file can be used for roster export only. Generate Final before publishing.")
+        decisions = (s2_result or {}).get("appeal_audit") or []
+        if int(body.get("queued_appeals") or 0) > len(decisions):
+            raise ValueError("There are appeals in the queue. Generate Final before publishing.")
+        expected = ((s2_result or {}).get("summary") or {}).get("total_appeals")
+        if expected is not None and expected != len(decisions):
+            raise ValueError("Some appeal decisions are missing. Generate Final before publishing.")
         if not s2_result:
             fallback_src = body.get("scenario") if isinstance(body.get("scenario"), dict) else (
                 body.get("baseline") if isinstance(body.get("baseline"), dict) else None
@@ -1816,6 +1829,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
                     baseline_for_pub = fallback_src
         if not s2_result:
             raise ValueError("Run Stage 2 appeal optimization before publishing final results.")
+        check_portal_appeal_decisions(client, baseline_for_pub, decisions)
         flip_stage = body.get("flip_stage", "final_published")
         email_map, school_domain = self._extract_publish_roster_meta(body)
         ensure_roster = bool(body.get("ensure_roster", True))

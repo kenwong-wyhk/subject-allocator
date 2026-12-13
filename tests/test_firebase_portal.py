@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from tests.fixtures import FORM_A_PATH
+
 from allocator.appeals import solve_appeals
 from allocator.firebase_sync import (
     ALLOWED_ASSIGNMENT_KEYS,
@@ -945,8 +947,8 @@ class TestLocalStudentPortalAndTeacherApi(unittest.TestCase):
 
         # 4. Firestore rules whitelist parentDiscussed, require true on student writes, keep optional on teacher seeding
         rules = (REPO_ROOT / "firebase" / "firestore.rules").read_text(encoding="utf-8")
-        m_stu = re.search(r"function isValidSubmission\(studentId\)\s*\{(.*?)\n    \}", rules, re.DOTALL)
-        m_tch = re.search(r"function isValidTeacherSubmission\(studentId\)\s*\{(.*?)\n    \}", rules, re.DOTALL)
+        m_stu = re.search(r"function isStudentSubmission\(\)\s*\{(.*?)\n    \}", rules, re.DOTALL)
+        m_tch = re.search(r"function isValidSubmission\(studentId\)\s*\{(.*?)\n    \}", rules, re.DOTALL)
         m_app = re.search(r"function isValidAppeal\(studentId\)\s*\{(.*?)\n    \}", rules, re.DOTALL)
         self.assertIsNotNone(m_stu)
         self.assertIsNotNone(m_tch)
@@ -1262,7 +1264,7 @@ class TestFirebaseProjectConfigAndRules(unittest.TestCase):
         self.assertIn("d.note.size() <= 300", rules)
         # Dynamic validation against publicConfig().offeredSubjects (no hardcoded 10 or 'VA')
         self.assertIn("let offered = publicConfig().offeredSubjects;", rules)
-        self.assertIn("isValidRankPermutation(d.ranks, offered.size())", rules)
+        self.assertIn("d.ranks.size() == offered.size()", rules)
         self.assertIn("function isOfferedAppealAdd(val, offered)", rules)
         self.assertIn("isOfferedAppealAdd(d.addSubject, offered)", rules)
         self.assertIn("d.backupAdd in offered", rules)
@@ -1296,37 +1298,27 @@ class TestFirebaseProjectConfigAndRules(unittest.TestCase):
         self.assertIn("allow read: if isTeacher();", m_aud.group(1))
         self.assertIn("allow update, delete: if false;", m_aud.group(1))
 
-        # Verify isValidTeacherSubmission exists and matches isValidSubmission key whitelist
-        m_stu_sub = re.search(
-            r"function isValidSubmission\(studentId\)\s*\{(.*?)\n    \}",
-            rules,
-            re.DOTALL,
-        )
-        m_tch_sub = re.search(
-            r"function isValidTeacherSubmission\(studentId\)\s*\{(.*?)\n    \}",
-            rules,
-            re.DOTALL,
-        )
-        self.assertIsNotNone(m_stu_sub)
-        self.assertIsNotNone(m_tch_sub)
-        assert m_stu_sub is not None and m_tch_sub is not None
-        stu_body = m_stu_sub.group(1)
-        tch_body = m_tch_sub.group(1)
-
-        stu_keys_m = re.search(r"d\.keys\(\)\.hasOnly\(\[([^\]]+)\]\)", stu_body, re.DOTALL)
-        tch_keys_m = re.search(r"d\.keys\(\)\.hasOnly\(\[([^\]]+)\]\)", tch_body, re.DOTALL)
-        self.assertIsNotNone(stu_keys_m)
-        self.assertIsNotNone(tch_keys_m)
-        assert stu_keys_m is not None and tch_keys_m is not None
-        stu_keys = set(re.findall(r"'([^']+)'", stu_keys_m.group(1)))
-        tch_keys = set(re.findall(r"'([^']+)'", tch_keys_m.group(1)))
-        self.assertEqual(stu_keys, tch_keys)
-        self.assertEqual(tch_keys, set(ALLOWED_SUBMISSION_KEYS))
-        self.assertIn("inSchoolBlocks", tch_keys)
-        self.assertEqual({k.lower() for k in tch_keys} & FORBIDDEN_SENSITIVE_KEYS, set())
-
+        # Both paths use the same allowlist, field types and rank validator.
+        m_stu = re.search(r"function isStudentSubmission\(\)\s*\{(.*?)\n    \}", rules, re.DOTALL)
+        common = re.search(r"function isValidSubmission\(studentId\)\s*\{(.*?)\n    \}", rules, re.DOTALL)
+        assert m_stu and common
+        stu_body = m_stu.group(1)
+        tch_body = common.group(1)
+        keys = re.search(r"d\.keys\(\)\.hasOnly\(\[([^\]]+)\]\)", tch_body, re.DOTALL)
+        assert keys
+        allowed = set(re.findall(r"'([^']+)'", keys.group(1)))
+        self.assertEqual(allowed, set(ALLOWED_SUBMISSION_KEYS))
+        self.assertIn("inSchoolBlocks", allowed)
+        self.assertEqual({k.lower() for k in allowed} & FORBIDDEN_SENSITIVE_KEYS, set())
         self.assertIn("let offered = publicConfig().offeredSubjects;", stu_body)
-        self.assertIn("isValidRankPermutation(d.ranks, offered.size())", stu_body)
+        self.assertIn("d.ranks.size() == offered.size()", stu_body)
+        self.assertIn("d.parentDiscussed == true", stu_body)
+        self.assertIn("d.email.lower() == request.auth.token.email.lower()", stu_body)
+        self.assertIn("d.updatedAt == request.time", stu_body)
+        self.assertIn("d.submittedAt == resource.data.submittedAt", stu_body)
+        self.assertIn("ranks.toSet() == allowed[0:m].toSet()", rules)
+        for i in range(20):
+            self.assertIn(f"padded[{i}] is int", rules)
 
         # Teacher submission validator must execute zero cross-document reads
         tch_code = re.sub(r"//.*", "", tch_body)
@@ -1354,7 +1346,7 @@ class TestFirebaseProjectConfigAndRules(unittest.TestCase):
         self.assertIn("isOwnStudent(studentId)", sub_match_body)
         self.assertIn("stage1WindowOpen()", sub_match_body)
         self.assertIn("isValidSubmission(studentId)", sub_match_body)
-        self.assertIn("isTeacher() && isValidTeacherSubmission(studentId)", sub_match_body)
+        self.assertIn("isStudentSubmission()", sub_match_body)
 
     def test_firestore_rules_teacher_short_circuit_and_zero_reads(self) -> None:
         rules = (REPO_ROOT / "firebase" / "firestore.rules").read_text(encoding="utf-8")
@@ -1400,22 +1392,21 @@ class TestFirebaseProjectConfigAndRules(unittest.TestCase):
                         f"isTeacher() must precede isOwnStudent() in /{col} allow {m_rule.group(1).strip()}",
                     )
 
-        # /submissions/{studentId} create, update puts (isTeacher() && isValidTeacherSubmission(studentId)) first
+        # Only the student branch reads public settings and the roster.
+        # A successful teacher check still has to pass the shared validator.
         m_sub = re.search(r"match /submissions/\{studentId\}\s*\{([^}]+)\}", rules, re.DOTALL)
         assert m_sub is not None
         m_cu = re.search(r"allow\s+create\s*,\s*update\s*:\s*if\s+([^;]+);", m_sub.group(1), re.DOTALL)
-        self.assertIsNotNone(m_cu)
         assert m_cu is not None
-        cu_expr = re.sub(r"\s+", " ", m_cu.group(1)).strip()
-        teacher_branch = "(isTeacher() && isValidTeacherSubmission(studentId))"
-        self.assertIn(teacher_branch, cu_expr)
-        self.assertIn("isOwnStudent(studentId)", cu_expr)
-        self.assertLess(cu_expr.index(teacher_branch), cu_expr.index("isOwnStudent(studentId)"))
-        self.assertTrue(cu_expr.startswith(teacher_branch))
+        self.assertEqual(
+            re.sub(r"\s+", " ", m_cu.group(1)).strip(),
+            "(isTeacher() || (isOwnStudent(studentId) && stage1WindowOpen() && isStudentSubmission())) "
+            "&& isValidSubmission(studentId)",
+        )
 
-        # isValidTeacherSubmission executes ZERO exists()/get()/publicConfig reads
+        # The shared submission validator has no cross-document reads.
         m_tch = re.search(
-            r"function\s+isValidTeacherSubmission\(studentId\)\s*\{(.*?)\n    \}",
+            r"function\s+isValidSubmission\(studentId\)\s*\{(.*?)\n    \}",
             rules,
             re.DOTALL,
         )
@@ -2393,10 +2384,7 @@ class TestChoicesPreviewRosterImportAndSeeding(unittest.TestCase):
         self.assertGreater(res_choices["total_students"], 0)
 
         # Optional real Form A .numbers smoke test if mounted locally
-        form_a = Path(
-            "/Users/teacher/Library/CloudStorage/GoogleDrive-kenwong@wahyan.edu.hk"
-            "/My Drive/2627/Subject Selection/Form A - Mock Subject Selection (Responses).numbers"
-        )
+        form_a = FORM_A_PATH
         if form_a.is_file():
             res_fa = parse_student_roster(form_a.read_bytes(), form_a.name)
             self.assertTrue(res_fa["has_choices"])
@@ -2822,8 +2810,42 @@ console.log('PREVIEW_HELPER_OK');
         self.assertIn("PREVIEW_HELPER_OK", proc.stdout)
 
 
+class TestInterfaceColours(unittest.TestCase):
+    def test_documented_and_shared_palette(self):
+        def palette(relative):
+            css = (REPO_ROOT / relative).read_text(encoding="utf-8")
+            return dict(re.findall(r"(--color-[\w-]+):\s*(oklch\([^)]+\))", css))
+
+        guide = palette("design.md")
+        staff = palette("static/css/tokens.css")
+        students = palette("firebase/public/css/student.css")
+        self.assertEqual(len(guide), 27)
+        self.assertEqual(len(students), 32)
+        self.assertEqual(students, {key: staff[key] for key in students})
+        self.assertEqual(guide, {key: staff[key] for key in guide})
+        self.assertEqual(guide, {key: students[key] for key in guide})
+
+
 class TestDeployFirebaseLauncher(unittest.TestCase):
     """Regression tests for macOS /bin/bash 3.2 compatibility in .command launchers."""
+
+    def _bash(self) -> Path:
+        default = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/bin/bash.exe"
+        bash = Path(os.environ.get("SUBJECT_ALLOCATOR_BASH", default if os.name == "nt" else "/bin/bash"))
+        if not bash.is_file():
+            self.skipTest("Bash not available")
+        return bash
+
+    def _launcher_env(self, bin_dir: Path) -> dict[str, str]:
+        # The launcher must never pick up a real npx or Firebase CLI from PATH.
+        tools = [str(self._bash().parents[1] / "usr/bin")] if os.name == "nt" else ["/usr/bin", "/bin"]
+        env = os.environ.copy()
+        env["PATH"] = os.pathsep.join([str(bin_dir), *tools])
+        env["STUB_PYTHON"] = Path(sys.executable).as_posix()
+        python = bin_dir / "python3"
+        python.write_text('#!/bin/sh\nexec "$STUB_PYTHON" "$@"\n', encoding="utf-8", newline="\n")
+        python.chmod(0o755)
+        return env
 
     def _run_deploy_script(
         self,
@@ -2832,9 +2854,7 @@ class TestDeployFirebaseLauncher(unittest.TestCase):
         stdin_text: str | None = None,
         via_root_launcher: bool = False,
     ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
-        bash_bin = Path("/bin/bash")
-        if not bash_bin.is_file():
-            self.skipTest("/bin/bash not available")
+        bash_bin = self._bash()
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             fb_dir = root / "firebase"
@@ -2876,28 +2896,30 @@ class TestDeployFirebaseLauncher(unittest.TestCase):
                 'f.write(json.dumps(sys.argv[1:]) + "\\n"); '
                 "f.close()' \"$@\"\n",
                 encoding="utf-8",
+                newline="\n",
             )
             stub_npx.chmod(0o755)
 
-            env = os.environ.copy()
-            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
-            env["STUB_PYTHON"] = sys.executable
+            env = self._launcher_env(bin_dir)
             env["STUB_NPX_LOG"] = str(log_path)
 
             run_kwargs: dict[str, Any] = {
                 "cwd": str(run_cwd),
                 "env": env,
                 "capture_output": True,
-                "text": True,
                 "timeout": 15,
                 "check": False,
             }
             if stdin_text is None:
                 run_kwargs["stdin"] = subprocess.DEVNULL
             else:
-                run_kwargs["input"] = stdin_text
+                # Bash expects LF even when the test runner uses Windows text mode.
+                run_kwargs["input"] = stdin_text.encode("utf-8")
 
-            proc = subprocess.run([str(bash_bin), str(target_script)], **run_kwargs)
+            result = subprocess.run([str(bash_bin), target_script.as_posix()], **run_kwargs)
+            proc = subprocess.CompletedProcess(
+                result.args, result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
+            )
             calls = (
                 [
                     json.loads(line)
@@ -2910,9 +2932,7 @@ class TestDeployFirebaseLauncher(unittest.TestCase):
             return proc, calls
 
     def test_command_launchers_pass_bash_syntax_check(self) -> None:
-        bash_bin = Path("/bin/bash")
-        if not bash_bin.is_file():
-            self.skipTest("/bin/bash not available")
+        bash_bin = self._bash()
         for rel_path in (
             "Start Subject Allocator.command",
             "Deploy Firebase Portal.command",
@@ -2920,7 +2940,7 @@ class TestDeployFirebaseLauncher(unittest.TestCase):
         ):
             with self.subTest(script=rel_path):
                 proc = subprocess.run(
-                    [str(bash_bin), "-n", str(REPO_ROOT / rel_path)],
+                    [str(bash_bin), "-n", (REPO_ROOT / rel_path).as_posix()],
                     capture_output=True,
                     text=True,
                     timeout=10,
@@ -2988,9 +3008,7 @@ class TestDeployFirebaseLauncher(unittest.TestCase):
                 )
 
     def test_deploy_firebase_command_generates_config_from_portal_config(self) -> None:
-        bash_bin = Path("/bin/bash")
-        if not bash_bin.is_file():
-            self.skipTest("/bin/bash not available")
+        bash_bin = self._bash()
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             fb_dir = root / "firebase"
@@ -3020,13 +3038,12 @@ class TestDeployFirebaseLauncher(unittest.TestCase):
                 encoding="utf-8",
             )
             stub_npx = bin_dir / "npx"
-            stub_npx.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub_npx.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
             stub_npx.chmod(0o755)
 
-            env = os.environ.copy()
-            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env = self._launcher_env(bin_dir)
             proc = subprocess.run(
-                [str(bash_bin), str(script_dst)],
+                [str(bash_bin), script_dst.as_posix()],
                 cwd=str(fb_dir),
                 env=env,
                 stdin=subprocess.DEVNULL,

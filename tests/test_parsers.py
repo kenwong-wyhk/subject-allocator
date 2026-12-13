@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import unittest
 import zipfile
-from pathlib import Path
 from xml.sax.saxutils import escape
 
 from allocator.parsers import (
@@ -17,10 +16,7 @@ from allocator.parsers import (
 )
 from allocator.sample_data import generate_sample_csvs
 
-FORM_A_PATH = Path(
-    "/Users/teacher/Library/CloudStorage/GoogleDrive-kenwong@wahyan.edu.hk"
-    "/My Drive/2627/Subject Selection/Form A - Mock Subject Selection (Responses).numbers"
-)
+from tests.fixtures import FORM_A_PATH
 
 
 def _make_shared_strings_xlsx(sheets: list[tuple[str, list[list[object]]]]) -> bytes:

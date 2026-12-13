@@ -2857,6 +2857,12 @@ def solve_appeals(
                 "math_raw_score": math_res["disp_raw"][i],
                 "math_changed": math_res["final_math"][i] != math_res["r1_math"][i],
                 "change_status": student_change_status[i],
+                # Preserve the exact original slots for a later publication from the audit workbook.
+                "round1_assignments": [
+                    {key: slot[key] for key in ("block", "subject", "is_external", "external_subject") if key in slot}
+                    for slot in st["round1_assignments"]
+                ],
+                "round1_external": st.get("external_elective") or "",
                 "round1_slots_str": _format_slots_str(block_names, subjects, r1_blk, st.get("external_3rd")),
                 "assignments": fin_assignments,
                 "assigned_ranks_str": " / ".join(rank_ordinal(r) for r in sorted_fin_rs),

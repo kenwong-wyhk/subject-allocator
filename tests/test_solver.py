@@ -4,7 +4,6 @@ multi-block configurations, and exact reproduction on Form A .numbers."""
 from __future__ import annotations
 
 import unittest
-from pathlib import Path
 
 from allocator.parsers import parse_allocation_order, parse_student_choices
 from allocator.sample_data import load_sample_cohort
@@ -23,10 +22,7 @@ from allocator.solver import (
     validate_rank_weights,
 )
 
-FORM_A_PATH = Path(
-    "/Users/teacher/Library/CloudStorage/GoogleDrive-kenwong@wahyan.edu.hk"
-    "/My Drive/2627/Subject Selection/Form A - Mock Subject Selection (Responses).numbers"
-)
+from tests.fixtures import FORM_A_PATH
 
 
 class TestSolver(unittest.TestCase):

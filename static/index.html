@@ -13,7 +13,7 @@
 <body>
   <header class="app-header">
     <div class="container app-header__inner">
-      <a class="brand" href="#stage-1" aria-label="Subject Allocator home">
+      <a class="brand" href="#stage-1" aria-label="Wah Yan College, Hong Kong Subject Allocator home">
         <span class="brand__school">Wah Yan College, Hong Kong</span>
         <span class="brand__title">Subject Allocator</span>
       </a>
@@ -26,6 +26,7 @@
       </nav>
       <div class="header-actions">
         <span id="cohortStatusBadge" class="cohort-status" role="status" aria-live="polite">No cohort</span>
+        <button id="btnWorkfile" type="button" class="btn btn--sm" aria-haspopup="dialog" aria-controls="workfileDialog">Workfile</button>
         <button id="btnStagePortal" aria-expanded="false" type="button" class="btn btn--sm" aria-haspopup="dialog" aria-controls="portalWorkspace">Portal settings</button>
         <button id="btnLoadSampleTop" type="button" class="btn btn--sm">Load sample</button>
       </div>
@@ -188,7 +189,7 @@
                 </div>
                 <button id="btnPortalCopyMissingEmails" type="button" class="btn btn--sm" disabled>Copy emails</button>
               </div>
-              <div class="table-wrap portal-missing-wrap">
+              <div class="table-wrap portal-missing-wrap" role="region" aria-label="Missing students" tabindex="0">
                 <table class="data-table">
                   <thead>
                     <tr>
@@ -227,7 +228,7 @@
             <!-- F3 Repeaters / Excluded Students -->
             <div class="repeaters-col">
               <div class="s2-builder-head">
-                <h4 title="Checked students take 0 seats and are listed in the audit export">Exclude F3 students</h4>
+                <h3 title="Checked students take 0 seats and are listed in the audit export">Exclude F3 students</h3>
                 <span id="excludedCountBadge" class="tag">0</span>
               </div>
 
@@ -253,7 +254,7 @@
             <!-- F4 Repeaters / Priority Entrants -->
             <div class="repeaters-col">
               <div class="s2-builder-head">
-                <h4 title="Placed ahead of F3 students in merit order, tie-breaks, and appeals">F4 priority repeaters</h4>
+                <h3 title="Placed ahead of F3 students in merit order, tie-breaks, and appeals">F4 priority repeaters</h3>
                 <span id="f4CountBadge" class="tag">0</span>
               </div>
 
@@ -1135,6 +1136,7 @@
       </section>
 
       <!-- Unified Appeals List (Portal + Manual + File; zero overrides or solver rules here) -->
+      <div id="s2QueueProgress" class="field__helper" role="status"></div>
       <section id="s2AppealsBand" class="setup-panel" aria-labelledby="s3AppealsHeading" hidden>
         <div class="setup-panel__bar">
           <div class="setup-panel__heading portal-head-row">
@@ -1235,7 +1237,7 @@
           </div>
         </details>
 
-        <div id="s2AppealValidationBox" class="alert alert--info" hidden>
+        <div id="s2AppealValidationBox" class="alert alert--info" role="status" tabindex="-1" hidden>
           <div class="alert__body">
             <span id="s2AppealValidationTitle" class="alert__title">Import check</span>
             <p id="s2AppealValidationBody"></p>
@@ -1263,6 +1265,7 @@
         <div class="run-footer">
           <span id="s2QueueMeta" class="run-footer__meta" aria-live="polite">0 appeals collected</span>
           <div class="run-footer__actions">
+            <button id="btnS2UndoImport" type="button" class="btn" hidden>Undo import</button>
             <button id="btnS2ClearQueue" type="button" class="btn" disabled>Clear</button>
             <button id="btnProceedStage4" type="button" class="btn btn--primary">Continue to final allocation</button>
           </div>
@@ -1679,6 +1682,7 @@
             <div id="s5SourceToggleWrap" class="mode-toggle" role="group" aria-label="Result source" hidden>
               <button id="btnS5SourceFinal" type="button" class="mode-toggle__btn" aria-pressed="true">Final result</button>
               <button id="btnS5SourceRound1" type="button" class="mode-toggle__btn" aria-pressed="false">Round 1 result</button>
+              <button id="btnS5SourceFile" type="button" class="mode-toggle__btn" aria-pressed="false" hidden>Saved file</button>
             </div>
             <div id="s5SourceMeta" class="file-meta" aria-live="polite">
               <span class="tag">No result loaded</span>
@@ -1692,8 +1696,9 @@
                 </span>
               </span>
               <span class="btn btn--sm" aria-hidden="true">Browse</span>
-              <input id="s5UploadFileInput" class="visually-hidden" type="file" accept=".xlsx,.csv,.tsv,.numbers">
+              <input id="s5UploadFileInput" class="visually-hidden" type="file" accept=".xlsx,.csv,.tsv,.numbers" aria-describedby="s5UploadHelp">
             </label>
+            <p id="s5UploadHelp" class="field__helper">To publish from a file, use a Final audit workbook with decision history. Other files can supply teaching rosters only.</p>
           </div>
 
           <div class="setup-column">
@@ -1708,7 +1713,7 @@
             </label>
             <div class="inline-controls">
               <button id="btnPortalPublishFinal" type="button" class="btn" disabled>Publish final result</button>
-              <span id="bridgeS2PubMeta" class="field__helper">Needs Round 1 or Final result</span>
+                <span id="bridgeS2PubMeta" class="field__helper" role="status">Needs Round 1 or Final result</span>
             </div>
           </div>
         </div>
@@ -1730,15 +1735,23 @@
           <div>
             <div class="results-heading-row">
               <h2 id="s5RosterHeading">Next-year roster pack</h2>
-              <span class="tag tag--success">Ranks, priority &amp; scores removed</span>
             </div>
             <p id="s5RosterSubline" class="optimality-note"></p>
+            <p id="s5TeachingPrivacy" class="field__helper">Teaching files include names, IDs and emails. They exclude ranks, priority, marks and appeal notes.</p>
           </div>
-          <div class="export-bar">
-            <button id="btnS5DownloadRosterXlsx" type="button" class="btn btn--primary">Next-Year Roster Pack (.xlsx)</button>
-            <button id="btnS5DownloadRosterZip" type="button" class="btn">Teaching Group CSVs (.zip)</button>
-            <button id="btnS5DownloadFullAudit" type="button" class="btn btn--ghost">Full allocation audit (.xlsx)</button>
+          <div class="export-bar" role="group" aria-label="Teaching files">
+            <button id="btnS5DownloadRosterXlsx" type="button" class="btn btn--primary" aria-describedby="s5TeachingPrivacy">Roster pack (.xlsx)</button>
+            <button id="btnS5DownloadRosterZip" type="button" class="btn" aria-describedby="s5TeachingPrivacy">Teaching group CSVs (.zip)</button>
           </div>
+        </div>
+
+        <div class="committee-export" role="group" aria-labelledby="s5CommitteeLabel">
+          <div>
+            <h3 id="s5CommitteeLabel">Allocation committee only</h3>
+            <p id="s5AuditPrivacy" class="field__helper">The full audit can include preference ranks, priority order, marks and appeal notes. Keep it within the committee.</p>
+            <p id="s5AuditUnavailable" class="field__helper" hidden>Open a workfile or run an allocation to download the full audit.</p>
+          </div>
+          <button id="btnS5DownloadFullAudit" type="button" class="btn" aria-describedby="s5CommitteeLabel s5AuditPrivacy s5AuditUnavailable">Full allocation audit (.xlsx)</button>
         </div>
 
         <div id="s5KpiRow" class="kpi-row"></div>
@@ -1774,7 +1787,7 @@
             <span id="s5GroupCount" class="filter-bar__count" aria-live="polite"></span>
           </div>
 
-          <div class="table-wrap">
+          <div class="table-wrap roster-scroll" tabindex="0" role="region" aria-label="Teaching group assignments">
             <table class="data-table">
               <thead>
                 <tr>
@@ -1812,7 +1825,7 @@
             <span id="s5MasterCount" class="filter-bar__count" aria-live="polite"></span>
           </div>
 
-          <div class="table-wrap">
+          <div class="table-wrap roster-scroll" tabindex="0" role="region" aria-label="Master student roster">
             <table class="data-table">
               <thead id="s5MasterTableHead"></thead>
               <tbody id="s5MasterTableBody"></tbody>
@@ -1826,6 +1839,24 @@
   <!-- ================================================================= -->
   <!-- PORTAL SETTINGS MODAL (<dialog>)                                  -->
   <!-- ================================================================= -->
+  <dialog id="workfileDialog" class="portal-dialog workfile-dialog" aria-labelledby="workfileHeading" aria-describedby="workfileHelp">
+    <div class="portal-dialog__inner">
+      <div class="portal-dialog__head">
+        <h2 id="workfileHeading">Save or reopen your work</h2>
+        <button id="btnCloseWorkfile" type="button" class="btn btn--sm">Close</button>
+      </div>
+      <div class="portal-dialog__body">
+        <p id="workfileHelp">Save the current cohort, allocation settings, both results and appeals to a local file. Reopen it to continue in another session.</p>
+        <p><strong>For the allocation committee only.</strong> This file can contain names, marks, rankings and appeal notes. Store it securely. It excludes portal sign-in details.</p>
+        <div class="inline-controls">
+          <button id="btnSaveWorkfile" type="button" class="btn btn--primary">Save workfile</button>
+          <button id="btnOpenWorkfile" type="button" class="btn">Open workfile…</button>
+          <input id="workfileInput" type="file" accept=".json" hidden>
+        </div>
+        <p id="workfileStatus" role="status"></p>
+      </div>
+    </div>
+  </dialog>
   <dialog id="portalWorkspace" class="portal-dialog" aria-labelledby="portalModalHeading">
     <div class="portal-dialog__inner">
       <div class="portal-dialog__head">

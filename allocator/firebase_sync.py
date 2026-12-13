@@ -2637,6 +2637,51 @@ def pull_stage2_appeals(
     }
 
 
+def check_portal_appeal_decisions(
+    client: FirestoreRestClient | LocalPortalStore,
+    baseline: dict[str, Any] | None,
+    decisions: list[dict[str, Any]],
+) -> None:
+    """Recheck every valid portal request before writing the roster or any result."""
+    originals = (baseline or {}).get("students") or []
+    if originals and "round1_assignments" in originals[0]:
+        # Apply the same validation as Pull appeals. A rejected row (e.g. a
+        # subject that isn't offered) cannot be turned into a solver decision.
+        submitted = pull_stage2_appeals(client, baseline)["appeals"]
+        electives, maths = set(), set()
+        for row in decisions:
+            if not row.get("status"):
+                continue
+            sid = row.get("student_id")
+            if row.get("appeal_kind") == "math":
+                maths.add((sid, row.get("math_appeal")))
+            else:
+                electives.add((sid, row.get("drop_subject"), row.get("add_subject"), row.get("backup_add") or None))
+
+        def resolved(ap: dict[str, Any]) -> bool:
+            # A student can change a request or add a second pair or maths
+            # after the teacher's last pull. Their ID alone is insufficient.
+            sid = ap["student_id"]
+            if ap.get("math_appeal") and (sid, ap["math_appeal"]) not in maths:
+                return False
+            if ap.get("drop_subject") and (
+                sid, ap["drop_subject"], ap["add_subject"], ap.get("backup_add") or None
+            ) not in electives:
+                return False
+            return not ap.get("drop_subject_2") or (
+                sid, ap["drop_subject_2"], ap["add_subject_2"], None
+            ) in electives
+
+        pending = sum(not resolved(ap) for ap in submitted)
+    else:
+        # A bare Round 1 scenario cannot account for any outstanding appeals.
+        pending = len(client.list_docs("appeals"))
+    if pending:
+        raise ValueError(
+            f"{pending} portal appeal(s) have no matching decision. Pull appeals and generate Final before publishing."
+        )
+
+
 def publish_final_results(
     client: FirestoreRestClient | LocalPortalStore,
     stage2_result: dict[str, Any],
@@ -2656,6 +2701,17 @@ def publish_final_results(
     students = stage2_result.get("students") or []
     if not students:
         raise ValueError("Stage 2 result contains no student assignments to publish.")
+    ids = {_clean_student_id(st.get("id_str") or st.get("id") or st.get("studentId")) for st in students}
+    if not all(ids) or len(ids) != len(students):
+        raise ValueError("Every final timetable must have a unique student ID.")
+    if baseline and baseline.get("students"):
+        original_ids = {_clean_student_id(st.get("id_str") or st.get("id")) for st in baseline["students"]}
+        if original_ids != ids or len(baseline["students"]) != len(ids):
+            raise ValueError("The original and final student lists do not match. Check the baseline.")
+    if any(_clean_student_id(item.get("student_id")) not in ids for item in stage2_result.get("appeal_audit") or []):
+        raise ValueError("An appeal decision is missing its student's final timetable.")
+    if flip_stage and flip_stage not in VALID_PORTAL_STAGES:
+        raise ValueError(f"Invalid flip_stage '{flip_stage}'.")
 
     roster_synced = (
         ensure_roster_for_students(client, students, email_map=email_map, domain=school_domain)
@@ -2702,8 +2758,6 @@ def publish_final_results(
 
     stage_updated: str | None = None
     if flip_stage:
-        if flip_stage not in VALID_PORTAL_STAGES:
-            raise ValueError(f"Invalid flip_stage '{flip_stage}'.")
         existing_cfg = client.get_doc("config/public")
         if existing_cfg is not None:
             existing_cfg["stage"] = flip_stage

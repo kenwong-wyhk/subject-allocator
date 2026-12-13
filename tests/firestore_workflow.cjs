@@ -1,0 +1,205 @@
+// Optional SDK and rules exercise, run by browser_workflow.cjs. The demo project
+// and loopback guard are intentional. Never load a deployed portal configuration.
+const assert = require("node:assert/strict");
+
+module.exports = async function firestoreWorkflow(page, host) {
+  assert.match(host, /^127\.0\.0\.1:\d{1,5}$/);
+  const project = "demo-subject-allocator";
+  const origin = "http://" + host;
+  const base = origin + "/v1/projects/" + project + "/databases/(default)/documents/";
+  const id = "qa" + Date.now();
+  const email = "s" + id + "@wahyan.edu.hk";
+  const api = page.request;
+  const headers = { Authorization: "Bearer owner" }; // Firestore emulator fixture setup only
+  const value = v => {
+    if (v === null) return { nullValue: null };
+    if (v instanceof Date) return { timestampValue: v.toISOString() };
+    if (Array.isArray(v)) return { arrayValue: { values: v.map(value) } };
+    if (typeof v === "object") return { mapValue: document(v) };
+    if (typeof v === "boolean") return { booleanValue: v };
+    if (typeof v === "number") return { integerValue: String(v) };
+    return { stringValue: String(v) };
+  };
+  const document = data => ({
+    fields: Object.fromEntries(Object.entries(data).map(([key, v]) => [key, value(v)])),
+  });
+  const write = async (path, data) => {
+    const res = await api.patch(base + path, { headers, data: document(data), maxRedirects: 0 });
+    assert.ok(res.ok(), await res.text());
+  };
+  const read = async path => {
+    const res = await api.get(base + path, { headers, maxRedirects: 0 });
+    if (res.status() === 404) return null;
+    assert.ok(res.ok(), await res.text());
+    return res.json();
+  };
+  await api.post("/api/student-portal/reset-sample", {
+    data: { seed_sample: true, include_results: true, include_final: true },
+  });
+  const seed = await (await api.get("/api/student-portal/me?student_id=260001")).json();
+  const configure = (stage, offeredSubjects = seed.config.offeredSubjects, stage1Deadline = null) =>
+    write("config/public", {
+      ...seed.config, stage, offeredSubjects, stage1Deadline, stage2Deadline: null,
+    });
+  const staff = "qa-teacher@example.invalid";
+  await write("config/admins", { emails: [staff] });
+  await configure("stage1_open");
+  await write("students/" + id, { ...seed.student, studentId: id, email });
+  await write("results/" + id, { ...seed.result, studentId: id });
+  await page.addInitScript(projectId => {
+    window.__FIREBASE_CONFIG__ = { projectId, apiKey: "demo", appId: "1:12345:web:demo" };
+  }, project);
+  await page.route(origin + "/**", route => route.continue());
+  await page.route("https://www.gstatic.com/firebasejs/**", route => {
+    const url = route.request().url();
+    const module = body => route.fulfill({
+      contentType: "application/javascript", headers: { "Access-Control-Allow-Origin": "*" }, body,
+    });
+    if (url.endsWith("/firebase-auth.js")) {
+      return module(`export const getAuth = () => ({}), getRedirectResult = async () => null,
+        onAuthStateChanged = (_, cb) => cb({email:"${email}", emailVerified:true});`);
+    }
+    if (url.endsWith("/firebase-firestore.js")) {
+      // Use the portal's actual pinned SDK. Only substitute the connection
+      // and synthetic identity, leaving the portal's reads and writes intact.
+      const src = JSON.stringify(url + "?test-sdk");
+      return module(`export * from ${src}; import * as sdk from ${src};
+        import { initializeApp } from "./firebase-app.js";
+        export function getFirestore(app) {
+          if (app.options.projectId !== "${project}") throw Error("Expected the demo project");
+          const db = sdk.getFirestore(app);
+          sdk.connectFirestoreEmulator(db, "127.0.0.1", ${Number(host.split(":")[1])},
+            {mockUserToken:{sub:"qa-student", email:"${email}", email_verified:true}});
+          window.emulatorTest = { sdk, db, createApp: name => initializeApp(app.options, name) };
+          return db;
+        }`);
+    }
+    return route.continue();
+  });
+  const open = async selector => {
+    await page.goto("/student?mode=firebase");
+    await page.waitForSelector(selector);
+  };
+  const save = async (button, panel) => {
+    await page.click(button);
+    await page.waitForSelector(panel + ":not([inert])");
+    assert.equal(await page.isVisible("#portalAlert"), false, await page.textContent("#portalAlert"));
+  };
+  await open("#stage1Panel");
+  await page.selectOption("#mathModuleSelect", "M1");
+  await page.selectOption("#ext3Select", "Music");
+  await page.selectOption("#ext4Select", "VA");
+  await page.click('[data-move-down="0"]');
+  await open("#stage1Panel");
+  assert.equal(await page.inputValue("#mathModuleSelect"), "M1");
+  assert.equal(await page.inputValue("#ext4Select"), "VA");
+  assert.ok(!await page.isChecked("#s1ParentDiscussedCheck"));
+  await page.check("#s1ParentDiscussedCheck");
+  await save("#btnSubmitStage1", "#stage1Panel");
+  const first = await read("submissions/" + id);
+  assert.equal(first.fields.external3rd.stringValue, "Music");
+  await page.selectOption("#mathModuleSelect", "M2");
+  await save("#btnSubmitStage1", "#stage1Panel");
+  const next = await read("submissions/" + id);
+  assert.equal(next.fields.mathModule.stringValue, "M2");
+  assert.equal(next.fields.submittedAt.timestampValue, first.fields.submittedAt.timestampValue);
+
+  const submit = (n, overrides = {}, target = id) =>
+    page.evaluate(async ({ n, overrides, target, email }) => {
+      const { sdk, db } = window.emulatorTest;
+      try {
+        await sdk.setDoc(sdk.doc(db, "submissions", target), {
+          studentId: target, email, ranks: Array.from({ length: n }, (_, i) => n - i),
+          mathModule: "M1>M2", external3rd: "Music", external4th: "VA", parentDiscussed: true,
+          submittedAt: sdk.serverTimestamp(), updatedAt: sdk.serverTimestamp(), ...overrides,
+        });
+        return "ok";
+      } catch (error) {
+        if (/maximum of 1000 expressions/.test(error.message)) throw error;
+        return error.code;
+      }
+    }, { n, target, email, overrides });
+  for (let n = 1; n <= 20; n++) {
+    await configure("stage1_open", Array.from({ length: n }, (_, i) => "Subject " + i));
+    assert.equal(await submit(n), "ok", "Valid submission with " + n + " subjects");
+  }
+  const valid = Array.from({ length: 20 }, (_, i) => i + 1);
+  const subjects = valid.map(i => "Subject " + i);
+  await configure("stage1_open", subjects, new Date(Date.now() + 600000));
+  assert.equal(await submit(20, { inSchoolBlocks: 3, clientNote: "Test submission" }), "ok");
+  for (const last of [0, 19, 21, 19.5, "20", null]) {
+    assert.equal(await submit(20, { ranks: [...valid.slice(0, -1), last] }), "permission-denied");
+  }
+  for (const override of [{ parentDiscussed: false }, { mathModule: "Other" }, { extra: 1 }]) {
+    assert.equal(await submit(20, override), "permission-denied");
+  }
+  assert.equal(await submit(19), "permission-denied");
+  assert.equal(await submit(20, {}, "other-student"), "permission-denied");
+  await configure("stage1_open", subjects, new Date(Date.now() - 600000));
+  assert.equal(await submit(20), "permission-denied");
+
+  // Don't grant teachers access to student sessions. Use a separate emulator
+  // client, with a synthetic staff address only in this demo project's roster.
+  await configure("closed");
+  assert.equal(await submit(9), "permission-denied");
+  const teacherResults = await page.evaluate(async ({ host, staff, id }) => {
+    const { sdk, db, createApp } = window.emulatorTest;
+    const teacher = sdk.getFirestore(createApp("qa-teacher"));
+    sdk.connectFirestoreEmulator(teacher, "127.0.0.1", Number(host.split(":")[1]), {
+      mockUserToken: { sub: "qa-teacher", email: staff, email_verified: true },
+    });
+    const other = "history" + id;
+    const attempt = async operation => {
+      try {
+        await operation();
+        return "ok";
+      } catch (error) {
+        if (/maximum of 1000 expressions/.test(error.message)) throw error;
+        return error.code;
+      }
+    };
+    const saveHistory = ranks => attempt(() => sdk.setDoc(sdk.doc(teacher, "submissions", other), {
+      studentId: other, email: "s" + other + "@wahyan.edu.hk", ranks, submittedAt: sdk.serverTimestamp(),
+    }));
+    const results = [
+      await saveHistory([2, 1, 3]),
+      await saveHistory(Array.from({ length: 20 }, (_, i) => i + 1)),
+      await saveHistory([2, 2, 1]),
+      await attempt(() => sdk.getDoc(sdk.doc(db, "submissions", other))),
+      await attempt(() => sdk.getDocs(sdk.collection(db, "submissions"))),
+    ];
+    await sdk.terminate(teacher);
+    return results;
+  }, { host, staff, id });
+  assert.deepEqual(teacherResults, ["ok", "ok", "permission-denied", "permission-denied", "permission-denied"]);
+
+  await configure("stage2_open");
+  await open("#appealPanel");
+  await page.selectOption("#appealDropSelect", { index: 1 });
+  await page.selectOption("#appealAddSelect", { index: 1 });
+  const note = "I need this subject for my planned studies at university.";
+  await page.fill("#appealNoteInput", note);
+  await page.check("#s2ParentDiscussedCheck");
+  await configure("closed");
+  await page.click("#btnSubmitAppeal");
+  await page.waitForSelector("#portalAlert");
+  assert.equal(await page.inputValue("#appealNoteInput"), note);
+  assert.equal(await read("appeals/" + id), null);
+  await page.click("#btnDismissPortalAlert");
+  await configure("stage2_open");
+  await save("#btnSubmitAppeal", "#appealPanel");
+  const initial = await read("appeals/" + id);
+  assert.equal(initial.fields.note.stringValue, note);
+  await page.fill("#appealNoteInput", note + " I have discussed it at home.");
+  await save("#btnSubmitAppeal", "#appealPanel");
+  const edited = await read("appeals/" + id);
+  assert.match(edited.fields.note.stringValue, /at home/);
+  assert.equal(edited.fields.submittedAt.timestampValue, initial.fields.submittedAt.timestampValue);
+  await page.click("#btnWithdrawAppeal");
+  await save("#btnConfirmWithdraw", "#appealPanel");
+  assert.equal(await read("appeals/" + id), null);
+  const logs = (await read("auditLogs?pageSize=1000")).documents
+    .filter(d => d.fields.studentId.stringValue === id).map(d => d.fields.action.stringValue).sort();
+  assert.deepEqual(logs, ["stage1_submit", "stage1_update", "stage2_submit", "stage2_update", "stage2_withdraw"]);
+  console.log("Firestore emulator passed student saves, 1–20 subjects, staff imports, privacy, appeals and audit logs.");
+};

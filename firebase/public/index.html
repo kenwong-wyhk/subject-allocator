@@ -12,7 +12,7 @@
 </head>
 <body>
   <!-- Local Preview Bar (localhost /student only) -->
-  <div id="simBar" class="sim-bar" hidden>
+  <div id="simBar" class="sim-bar" role="region" aria-label="Simulator controls" hidden>
     <div class="portal-container sim-bar__inner">
       <span class="sim-bar__tag">Preview</span>
       <select id="simStageSelect" class="select select--compact" aria-label="Preview stage">
@@ -128,7 +128,7 @@
     <!-- Authenticated Student Workspace -->
     <div id="studentWorkspace" class="portal-stack" hidden>
       <!-- Compact Stage Header & Deadline -->
-      <section class="stage-bar" aria-labelledby="stageBannerTitle">
+      <section class="stage-bar" aria-label="Portal stage">
         <div class="stage-bar__main">
           <div class="stage-bar__row">
             <h1 id="stageBannerTitle" class="stage-bar__heading">Subject choices</h1>
@@ -161,6 +161,8 @@
           </div>
         </div>
 
+        <p id="s1DraftNotice" class="field__helper" role="status" hidden></p>
+
         <!-- Dynamic Primary / Backup Tier Bar -->
         <div id="rankTierBanner" class="rank-tier-banner" role="status" aria-live="polite">
           <span id="rankTierPill" class="pill pill--accent">Top 3 choices</span>
@@ -169,7 +171,7 @@
         </div>
 
         <!-- Subject Ranking List -->
-        <ol id="rankList" class="rank-list" aria-label="Elective subject preference order"></ol>
+        <ol id="rankList" class="rank-list" role="list" aria-label="Elective subject preference order"></ol>
         <span id="rankAnnouncement" class="visually-hidden" role="status"></span>
 
         <!-- Optional Selections: Math Module & External Electives -->
@@ -259,7 +261,7 @@
       <section id="appealPanel" class="panel" aria-labelledby="appealHeading" hidden>
         <div class="panel__head">
           <h2 id="appealHeading">Request a change</h2>
-          <span id="appealStatusBadge" class="pill" hidden></span>
+          <span id="appealStatusBadge" class="pill pill--warn" role="status" hidden></span>
         </div>
 
         <div id="appealReceiptBanner" class="receipt-strip" hidden>

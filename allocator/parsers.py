@@ -4640,8 +4640,9 @@ def prepare_cohort_and_order(
             "is_f4_repeater": True,
             "priority_rank": raw_rep.get("priority_rank"),
         }
-        if rep_id_str not in extra_f4_by_id:
-            extra_f4_order.append(rep_id_str)
+        if rep_id_str in extra_f4_by_id:
+            raise ValueError(f"Duplicate F4 student ID {rep_id_str}. Each repeater must appear only once.")
+        extra_f4_order.append(rep_id_str)
         extra_f4_by_id[rep_id_str] = rep_obj
 
     excluded_students: list[dict[str, Any]] = []

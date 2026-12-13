@@ -2,6 +2,12 @@ rules_version = '2';
 
 // Option A ("Zero Exam Marks Online") — Strict Zero-Trust Firestore Security Rules
 //
+// /students, /submissions, /results and /appeals use the roster student ID.
+// Students submit integer ranks, optional maths and external choices, consent
+// and timestamps. Teachers can import the same fields from historical cohorts.
+// Public settings live in /config/public, administrator emails in /config/admins
+// and individual submission events in /auditLogs.
+//
 // Guarantees:
 // 1. Every request requires a verified Google Auth ID token (`email_verified == true`).
 // 2. Every student read/write is strictly bound to `request.auth.token.email` matching
@@ -93,36 +99,27 @@ service cloud.firestore {
         );
     }
 
-    function isValidRankEntry(ranks, idx, m) {
-      return idx >= m || (ranks[idx] is int && ranks[idx] >= 1 && ranks[idx] <= m);
-    }
-
+    // The set must contain every integer from 1 through m exactly once.
+    // Pad only for the type checks so each index is safe for small lists.
+    // This keeps the validator within the rule evaluation limit at 20 subjects.
     function isValidRankPermutation(ranks, m) {
+      let allowed = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+                     11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+      let padded = ranks.concat(allowed);
       return ranks is list
-        && m >= 1
-        && m <= 20
+        && m >= 1 && m <= 20
         && ranks.size() == m
-        && ranks.toSet().size() == m
-        && isValidRankEntry(ranks, 0, m)
-        && isValidRankEntry(ranks, 1, m)
-        && isValidRankEntry(ranks, 2, m)
-        && isValidRankEntry(ranks, 3, m)
-        && isValidRankEntry(ranks, 4, m)
-        && isValidRankEntry(ranks, 5, m)
-        && isValidRankEntry(ranks, 6, m)
-        && isValidRankEntry(ranks, 7, m)
-        && isValidRankEntry(ranks, 8, m)
-        && isValidRankEntry(ranks, 9, m)
-        && isValidRankEntry(ranks, 10, m)
-        && isValidRankEntry(ranks, 11, m)
-        && isValidRankEntry(ranks, 12, m)
-        && isValidRankEntry(ranks, 13, m)
-        && isValidRankEntry(ranks, 14, m)
-        && isValidRankEntry(ranks, 15, m)
-        && isValidRankEntry(ranks, 16, m)
-        && isValidRankEntry(ranks, 17, m)
-        && isValidRankEntry(ranks, 18, m)
-        && isValidRankEntry(ranks, 19, m);
+        && ranks.toSet() == allowed[0:m].toSet()
+        && padded[0] is int && padded[1] is int
+        && padded[2] is int && padded[3] is int
+        && padded[4] is int && padded[5] is int
+        && padded[6] is int && padded[7] is int
+        && padded[8] is int && padded[9] is int
+        && padded[10] is int && padded[11] is int
+        && padded[12] is int && padded[13] is int
+        && padded[14] is int && padded[15] is int
+        && padded[16] is int && padded[17] is int
+        && padded[18] is int && padded[19] is int;
     }
 
     function optionalShortString(data, key, maxLen) {
@@ -163,55 +160,22 @@ service cloud.firestore {
           ]);
     }
 
-    function isValidSubmission(studentId) {
+    // Students must submit the currently offered list and affirm consent.
+    // Teachers may import a historical submission with its original length.
+    function isStudentSubmission() {
       let d = request.resource.data;
       let offered = publicConfig().offeredSubjects;
       return offered is list
-        && offered.size() >= 1
-        && offered.size() <= 20
-        && d.keys().hasOnly([
-          'studentId',
-          'email',
-          'ranks',
-          'mathModule',
-          'external3rd',
-          'external4th',
-          'inSchoolBlocks',
-          'parentDiscussed',
-          'submittedAt',
-          'updatedAt',
-          'clientNote'
-        ])
-        && d.keys().hasAll(['studentId', 'email', 'ranks', 'parentDiscussed', 'submittedAt'])
-        && d.parentDiscussed == true
-        && d.studentId is string
-        && d.studentId == studentId
-        && d.studentId.size() > 0
-        && d.studentId.size() <= 32
-        && d.email is string
-        && (
-          d.email == request.auth.token.email
-          || d.email.lower() == request.auth.token.email.lower()
-        )
-        && d.email.size() <= 120
-        && isValidRankPermutation(d.ranks, offered.size())
-        && optionalShortString(d, 'mathModule', 120)
-        && isValidMathModuleChoice(d)
-        && optionalShortString(d, 'external3rd', 120)
-        && optionalShortString(d, 'external4th', 120)
-        && optionalShortString(d, 'clientNote', 120)
-        && (!('inSchoolBlocks' in d)
-          || d.inSchoolBlocks == null
-          || (d.inSchoolBlocks is int && d.inSchoolBlocks >= 1 && d.inSchoolBlocks <= 20))
-        && d.submittedAt is timestamp
-        && (
-          d.submittedAt == request.time
-          || (resource != null && d.submittedAt == resource.data.submittedAt)
-        )
+        && d.ranks.size() == offered.size()
+        && 'parentDiscussed' in d && d.parentDiscussed == true
+        && d.email.lower() == request.auth.token.email.lower()
+        && (d.submittedAt == request.time
+          || (resource != null && d.submittedAt == resource.data.submittedAt))
         && (!('updatedAt' in d) || d.updatedAt == request.time);
     }
 
-    function isValidTeacherSubmission(studentId) {
+    // Both paths validate exactly the same schema and rank permutation.
+    function isValidSubmission(studentId) {
       let d = request.resource.data;
       return d.keys().hasOnly([
           'studentId',
@@ -239,7 +203,6 @@ service cloud.firestore {
         && d.ranks.size() >= 1
         && d.ranks.size() <= 20
         && isValidRankPermutation(d.ranks, d.ranks.size())
-        && optionalShortString(d, 'mathModule', 120)
         && isValidMathModuleChoice(d)
         && optionalShortString(d, 'external3rd', 120)
         && optionalShortString(d, 'external4th', 120)
@@ -427,10 +390,9 @@ service cloud.firestore {
     match /submissions/{studentId} {
       allow get: if isTeacher() || isOwnStudent(studentId);
       allow list: if isTeacher();
-      allow create, update: if (isTeacher() && isValidTeacherSubmission(studentId))
-        || (isOwnStudent(studentId)
-          && stage1WindowOpen()
-          && isValidSubmission(studentId));
+      allow create, update: if (isTeacher()
+        || (isOwnStudent(studentId) && stage1WindowOpen() && isStudentSubmission()))
+        && isValidSubmission(studentId);
       allow delete: if isTeacher();
     }
 

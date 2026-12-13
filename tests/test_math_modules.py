@@ -1272,7 +1272,7 @@ class TestPortalFirestoreRulesAndSampleShowcase(unittest.TestCase):
         self.assertIn("'m2Cap'", rules)
 
         # Ensure teacher submission validator stays 0-read
-        m_tch = re.search(r"function isValidTeacherSubmission\(studentId\)\s*\{(.*?)\n    \}", rules, re.DOTALL)
+        m_tch = re.search(r"function isValidSubmission\(studentId\)\s*\{(.*?)\n    \}", rules, re.DOTALL)
         assert m_tch is not None
         self.assertIn("isValidMathModuleChoice(d)", m_tch.group(1))
         self.assertNotIn("publicConfig", m_tch.group(1))

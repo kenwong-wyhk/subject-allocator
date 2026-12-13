@@ -15,6 +15,7 @@ from typing import Any
 from xml.sax.saxutils import escape
 
 from .parsers import rank_ordinal
+from .publication import publication_history
 
 NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -1399,6 +1400,9 @@ def build_stage2_xlsx_bytes(result: dict[str, Any]) -> bytes:
 
     stu_h, stu_rows = _stage2_students_table_rows(result)
     sheets.append((sanitize_sheet_name("All_Students_Final", used_names), build_worksheet_xml([stu_h] + stu_rows, {1})))
+    history = publication_history(result, [stu_h] + stu_rows, [aud_h] + aud_rows)
+    if history:
+        sheets.append((sanitize_sheet_name("Publication_History", used_names), build_worksheet_xml(history, {1, 2})))
 
     class_order: list[str] = []
     for st in result.get("students") or []:

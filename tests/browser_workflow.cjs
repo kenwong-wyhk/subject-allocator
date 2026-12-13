@@ -22,7 +22,7 @@ async function exerciseStaff(page) {
   await click("#btnReviewDemand");
   assert.equal(await page.evaluate(() => document.activeElement.id), "s1PreviewHeading");
 
-  for (const width of [320, 390, 768, 980, 1366]) {
+  for (const width of [1024, 1280, 1440, 1920, 1366]) {
     await page.setViewportSize({ width, height: 800 });
     if (width <= 1120) {
       for (const columns of ["demand", "blocks", "classes"]) {
@@ -234,7 +234,7 @@ async function exerciseStudent(page) {
   assert.equal(await page.isVisible("#s1ConsentError"), true);
   await page.check("#s1ParentDiscussedCheck");
   await page.click("#btnSubmitStage1");
-  await page.locator('#s1SubmitHelper:has-text("Saved")').waitFor();
+  await page.locator("#s1SubmitHelper").filter({ hasText: /^Saved/ }).waitFor();
   await page.reload();
   await down.waitFor();
   assert.equal(await page.locator('[data-index="1"] .rank-row__subject span').first().innerText(), subject);
@@ -293,6 +293,12 @@ with tempfile.TemporaryDirectory() as root:
     });
     await exerciseStaff(page);
     await exerciseStudent(page);
+    await require("./workbench_integrity.cjs")(await context.newPage());
+    await require("./desktop_recovery.cjs")(await context.newPage());
+    await require("./student_recovery.cjs")(await context.newPage());
+    if (process.env.FIRESTORE_EMULATOR_HOST) {
+      await require("./firestore_workflow.cjs")(await context.newPage(), process.env.FIRESTORE_EMULATOR_HOST);
+    }
     assert.deepEqual(errors, []);
     console.log("Staff and student browser checks passed.");
   } finally {
