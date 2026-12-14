@@ -47,6 +47,14 @@ class TestSavedFinal(unittest.TestCase):
         del sheets["Publication_History"]
         self.assertIsNone(read_publication_history(sheets))
 
+    def test_final_rechecks_roster_before_writing(self):
+        store = LocalPortalStore()
+        store.patch_doc("students/269999", {"studentId": "269999", "class": "3A"})
+        with self.assertRaisesRegex(ValueError, "Missing results.*269999"):
+            publish_final_results(store, self.result, baseline=self.baseline)
+        self.assertFalse(store.list_docs("results"))
+        self.assertEqual(len(store.list_docs("students")), 1)
+
     def test_csv_is_roster_only(self):
         upload = parse_saved_result(build_stage2_students_csv_bytes(self.result), "final.csv")
         self.assertTrue(upload["roster_only"])

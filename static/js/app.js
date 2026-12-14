@@ -502,6 +502,33 @@ function readInitialUrlState() {
   }
 }
 
+function studentCount(n) {
+  return `${n} student${n === 1 ? "" : "s"}`;
+}
+
+function appealWindow() {
+  const cfg = state.portal.status?.config;
+  if (!cfg?.mockOpens || !cfg.stage2Deadline) return null;
+  const deadline = Date.parse(cfg.stage2Deadline);
+  const closed = Date.now() > deadline;
+  const opens = cfg.appealOpens;
+  const label = closed ? "Closed" : opens && Date.now() < Date.parse(opens) ? "Scheduled" :
+    ["allocated", "form_c"].includes(state.portal.status.stage) ? "Open" : "Awaiting July results";
+  return { closed, deadline, label, end: scheduleTime(cfg.stage2Deadline),
+    start: opens ? scheduleTime(opens) : "July publication" };
+}
+
+function showAppealWindow() {
+  const w = appealWindow();
+  const pulled = state.stage2.lastPull;
+  $("btnRefreshFinalStatus").hidden = !w;
+  for (const id of ["appealTiming", "rulesTiming", "finalTiming"]) {
+    const el = $(id);
+    el.hidden = !w;
+    if (w) el.textContent = `Appeals · ${w.label} · ${w.start} to ${w.end} · ${pulled ? "Last pulled " + scheduleTime(pulled) : "Not pulled yet"}`;
+  }
+}
+
 function updateStepperCompletion() {
   const hasRanked = Boolean(state.cohort && !isCohortRosterOnly(state.cohort) && countRankedStudents(state.cohort) > 0);
   const hasR1 = Boolean(!state.resultsStale && state.results?.scenarios?.length);
@@ -511,13 +538,19 @@ function updateStepperCompletion() {
   const map = {
     btnStage1: hasRanked,
     btnStage2: hasR1,
-    btnStage3: hasBaseline && (state.stage2.appeals.length > 0 || (state.portal.status && (state.portal.status.stage === "stage2_open" || state.portal.status.stage === "round1_published"))),
+    btnStage3: hasBaseline && (appealWindow()
+      ? appealWindow().closed && (hasPublishedFinal || (state.stage2.lastPull > appealWindow().deadline &&
+          !state.stage2.queueTask && !state.stage2.editingAppeal))
+      : state.stage2.appeals.length > 0 || hasFinal),
     btnStage4: hasFinal,
     btnStage5: hasPublishedFinal,
   };
   Object.entries(map).forEach(([id, done]) => {
     const el = $(id);
-    if (el) el.classList.toggle("is-complete", Boolean(done));
+    if (el) {
+      el.classList.toggle("is-complete", Boolean(done));
+      el.setAttribute("aria-description", done ? "Complete" : "Not complete");
+    }
   });
 }
 
@@ -544,7 +577,8 @@ function updateHeaderStatus() {
       const n = (src.payload.students || []).length;
       badge.textContent = `${n} ${src.kind === "final" ? "final" : src.kind === "upload" ? "roster only" : "Round 1"}`;
     } else {
-      badge.textContent = "No cohort";
+      const count = state.stage2.baseline?.total_students ?? state.cohort?.total_students;
+      badge.textContent = count ? studentCount(count) : "No cohort";
     }
     if (topSampleBtn) topSampleBtn.textContent = "Load sample";
   } else {
@@ -622,6 +656,9 @@ function confirmBaselineReplacement({ sample = false } = {}) {
 function resetBaseline() {
   const s = state.stage2;
   s.baseline = null;
+  s.lastPull = null;
+  $("appealSource").open = true;
+  $("manualAppeal").open = false;
   s.baselineScenario = null;
   s.orderRawFile = null;
   s.orderFormulaDraft = createEmptyFormulaDraft();
@@ -692,6 +729,7 @@ function setActiveStage(stageName, shouldSync = true) {
   const changed = next !== state.activeStage;
   if (changed) clearPortalFeedback();
   state.activeStage = next;
+  if (["stage-3", "stage-4", "stage-5"].includes(next)) showAppealWindow();
 
   const panels = [
     ["stage-1", "stage1Workspace", "btnStage1"],
@@ -833,8 +871,8 @@ function computeLiveDemand(studentsList, subjects) {
 // Cohort & Order loading
 // ---------------------------------------------------------------------------
 
-function applyCohort(cohortData, { sample = false } = {}) {
-  if (!confirmBaselineReplacement({ sample })) return false;
+function applyCohort(cohortData, { sample = false, confirmed = false } = {}) {
+  if (!confirmed && !confirmBaselineReplacement({ sample })) return false;
   resetBaseline();
   const rosterOnly = isCohortRosterOnly(cohortData);
   state.cohort = cohortData;
@@ -908,9 +946,13 @@ function applyCohort(cohortData, { sample = false } = {}) {
     .map(([cls, cnt]) => `${cls} ${cnt}`)
     .join(", ");
   updateHeaderStatus();
-  const sumTxt = rosterOnly
-    ? `${cohortData.filename}: ${cohortData.total_students} roster only (${clsSummary})`
-    : `${cohortData.filename}: ${cohortData.total_students} students (${clsSummary})`;
+  const pull = cohortData.portal_pull;
+  const source = pull
+    ? [pull.schoolYear, officialCohort() ? "Official choices" : "Mock choices",
+      pull.target === "firebase" ? "Live portal" : "Simulator"].filter(Boolean).join(" · ")
+    : cohortData.filename;
+  const sumTxt = `${source} · ${studentCount(cohortData.total_students)}${rosterOnly ? " · roster only" : ""} (${clsSummary})`;
+  $("r1CohortSummaryLine").title = cohortData.filename || "";
   if ($("setupSummaryLine")) {
     $("setupSummaryLine").textContent = sumTxt;
     $("setupSummaryLine").hidden = false;
@@ -1127,7 +1169,7 @@ function renderChoicesPreview() {
   const allSubjects = state.cohort.subjects || [];
   const offered = getStage1OfferedSubjects() || allSubjects;
   const offSubjects = (state.subjectsConfig || [])
-    .filter((sc) => sc && Number(sc.max_classes) === 0)
+    .filter((sc) => sc && Number(sc.max_classes) === 0 && !isDefaultZeroClassSubject(sc.subject))
     .map((sc) => sc.subject);
   const f4IdSet = new Set(state.f4Repeaters.map((r) => r.id_str));
   const exclSet = new Set(
@@ -1755,7 +1797,8 @@ function applyOrder(orderData, { preserveFormulaOpen = false, markStale = false 
           name: cand.name || "",
           chi_name: cand.chi_name || "",
           reason: cand.reason || "Absent from Marksheet / Order",
-          excluded: true,
+          // A missing mark is not an agreed exclusion in the annual cycle.
+          excluded: !state.cohort?.scheduled,
         };
       }
     });
@@ -1856,7 +1899,9 @@ function renderOrderMeta({ preserveFormulaOpen = false } = {}) {
   const clearBtn = $("btnClearOrder");
 
   if (!state.order || !state.order.active) {
-    el.innerHTML = `<span class="tag">Preferences only</span>`;
+    el.innerHTML = officialCohort()
+      ? '<span class="tag tag--backup">Required for July</span>'
+      : '<span class="tag">Preferences only</span>';
     clearBtn.disabled = true;
     renderStage1FormulaEditor({ preserveOpen: false });
     return;
@@ -2616,13 +2661,76 @@ function setMathCapSynced(which, rawVal) {
   renderR1OfferingsBar();
 }
 
-function syncAnnouncementInputs(val, sourceId = null) {
-  const txt = String(val ?? "");
-  ["portalAnnouncementInput", "s3AnnouncementInput", "s5AnnouncementInput"].forEach((id) => {
-    if (id !== sourceId && $(id) && $(id).value !== txt) {
-      $(id).value = txt;
-    }
+function resetNotices() {
+  for (const id of ["portalAnnouncementInput", "s3AnnouncementInput", "s5AnnouncementInput"]) $(id).value = "";
+  state.portal.noticeKey = "";
+}
+
+function showNoticeForPhase(data) {
+  const cfg = data.config;
+  if (!cfg) return;
+  const phase = data.stage === "form_c" ? "allocated" : data.stage;
+  const key = [state.portal.target, cfg.schoolYear, phase].join("/");
+  if (state.portal.noticeKey === key) return;
+  resetNotices();
+  state.portal.noticeKey = key;
+  const notice = !cfg.announcementPhase || cfg.announcementPhase === phase ? cfg.announcement || "" : "";
+  $("portalAnnouncementInput").value = notice;
+  if (phase === "completed") $("s5AnnouncementInput").value = notice;
+}
+
+function dialogChoice(dialog) {
+  return new Promise(resolve => {
+    dialog.returnValue = "cancel";
+    dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true });
+    dialog.showModal();
   });
+}
+
+async function reviewPublication(result, title, notice, target) {
+  const status = await portalApiPost("/api/portal/status", {});
+  if (target !== state.portal.target) throw new Error("The portal changed. Review the destination again.");
+  renderPortalStatus(status, target);
+  const cfg = status.config || {};
+  const students = result.students || [];
+  const idOf = s => String(s.id_str || s.studentId || s.id);
+  const roster = new Map(Object.entries(status.roster_classes || {}));
+  const excluded = new Set((result.excluded_students || []).map(idOf));
+  const ids = new Set(students.map(idOf));
+  const missing = [];
+  const groups = new Map();
+  function group(name) {
+    const key = name || "Unassigned";
+    if (!groups.has(key)) groups.set(key, { ready: 0, missing: 0, excluded: 0 });
+    return groups.get(key);
+  }
+  for (const [id, cls] of roster) {
+    if (!ids.has(id) && !excluded.has(id)) {
+      missing.push(id);
+      group(cls).missing++;
+    }
+  }
+  for (const row of result.excluded_students || []) group(roster.get(idOf(row)) || row.class).excluded++;
+  for (const row of students) group(roster.get(idOf(row)) || row.class).ready++;
+  const destination = target === "firebase" ? "Live portal" : "Local simulator";
+  $("reviewTitle").textContent = title;
+  $("reviewContext").textContent = [destination, cfg.schoolYear || $("portalYearInput").value,
+    result.scenario_label || result.label || result.filename, studentCount(students.length)].filter(Boolean).join(" · ");
+  $("reviewCoverage").innerHTML = `<table class="data-table"><thead><tr><th>Class</th>
+    <th class="num">Results</th><th class="num">Excluded</th><th class="num">Missing</th></tr></thead>
+    <tbody>${[...groups].sort(([a], [b]) => a.localeCompare(b)).map(([cls, g]) =>
+      `<tr><td>${escapeHtml(cls)}</td><td class="num">${g.ready}</td><td class="num">${g.excluded}</td><td class="num">${g.missing}</td></tr>`).join("")}</tbody></table>`;
+  const problem = missing.length ? `Publication blocked. Missing results for ${studentCount(missing.length)} (${missing.slice(0, 8).join(", ")}). Check the roster and regenerate.`
+    : !ids.size || ids.size !== students.length ? "Each student must have exactly one result."
+    : roster.size !== status.total_roster || (cfg.mockOpens && !roster.size) ? "Refresh the portal roster before publishing."
+    : "";
+  $("reviewProblem").textContent = problem;
+  $("reviewNotice").value = notice;
+  $("confirmRelease").disabled = Boolean(problem);
+  $("confirmRelease").textContent = target === "firebase" ? "Publish to students" : "Publish in simulator";
+  if (await dialogChoice($("releaseReview")) !== "publish" || problem) return null;
+  if (target !== state.portal.target) throw new Error("The portal changed. Review the destination again.");
+  return $("reviewNotice").value.trim();
 }
 
 function syncGlobalBlockRuleButtons() {
@@ -2648,7 +2756,7 @@ function renderS1OfferingsSummaryMeta() {
   const maxClasses = cfgs.reduce((acc, sc) => acc + sc.max_classes, 0);
   const minSeats = cfgs.reduce((acc, sc) => acc + sc.min_classes * sc.max_class_size, 0);
   const maxSeats = cfgs.reduce((acc, sc) => acc + sc.max_classes * sc.max_class_size, 0);
-  const offSubjs = cfgs.filter((sc) => sc.max_classes === 0).map((sc) => sc.subject);
+  const offSubjs = cfgs.filter((sc) => sc.max_classes === 0 && !isDefaultZeroClassSubject(sc.subject)).map((sc) => sc.subject);
   const clsTxt = minClasses === maxClasses ? `${minClasses}` : `${minClasses}–${maxClasses}`;
   const seatTxt = minSeats === maxSeats ? `${minSeats}` : `${minSeats}–${maxSeats}`;
   const tags = [
@@ -2656,6 +2764,7 @@ function renderS1OfferingsSummaryMeta() {
     `<span class="tag">${seatTxt} seats</span>`,
     `<span class="tag">M1 ${state.m1Cap}, M2 ${state.m2Cap}</span>`,
   ];
+  tags.push('<span class="tag">VA · external fourth elective only</span>');
   if (offSubjs.length > 0) {
     tags.push(`<span class="tag tag--off">${escapeHtml(offSubjs.join(", "))} off</span>`);
   }
@@ -2728,7 +2837,7 @@ function renderS1DemandSummary() {
   }
 
   const maxSeats = state.subjectsConfig.reduce((acc, sc) => acc + sc.max_classes * sc.max_class_size, 0);
-  const offSubjs = state.subjectsConfig.filter((sc) => sc.max_classes === 0).map((sc) => sc.subject);
+  const offSubjs = state.subjectsConfig.filter((sc) => sc.max_classes === 0 && !isDefaultZeroClassSubject(sc.subject)).map((sc) => sc.subject);
   const kpiEl = $("s1ChoiceKpiRow");
   if (kpiEl) {
     const seatDetail = maxSeats < neededSeats ? `Short ${neededSeats - maxSeats}` : `${maxSeats - neededSeats} spare`;
@@ -2806,12 +2915,24 @@ function renderS1DemandSummary() {
   }
 }
 
+function requiredMarksHint() {
+  if (!state.order?.active) return officialCohort() ? "Approved July marks or ranks required. Import the priority file above." : "";
+  if (!state.cohort?.scheduled && !officialCohort()) return "";
+  const subjects = getStage1OfferedSubjects() || [];
+  const missing = getActiveParticipants().activeAll.find(st => !st.is_f4_repeater &&
+    subjects.some(sub => state.order.order_raw?.[st.id_str]?.[sub] == null));
+  return missing ? `Missing marks or ranks for ${missing.id_str}. Check the priority file.` : "";
+}
+
 function updateR1CohortBanner() {
   const banner = $("r1NoCohortBanner");
   const hasRanked = Boolean(state.cohort && !isCohortRosterOnly(state.cohort) && countRankedStudents(state.cohort) > 0);
   if (banner) banner.hidden = hasRanked;
   const runBtn = $("btnRunOptimize");
-  if (runBtn && !state.solving) runBtn.disabled = !hasRanked;
+  const marksHint = requiredMarksHint();
+  $("priorityHeading").textContent = officialCohort() ? "Approved July marks or ranks (required)" :
+    state.cohort?.scheduled ? "Mid-year marks or ranks for January" : "Academic priority (optional)";
+  if (runBtn && !state.solving) runBtn.disabled = !hasRanked || Boolean(marksHint);
   const hint = $("r1RunHint");
   if (hint) {
     if (!hasRanked) {
@@ -2819,7 +2940,7 @@ function updateR1CohortBanner() {
     } else {
       const ordTxt = state.order && state.order.active ? "Marksheet active" : "Preferences only";
       const part = getActiveParticipants();
-      hint.textContent = `${part.activeAll.length} students, ${ordTxt}`;
+      hint.textContent = `${studentCount(part.activeAll.length)} · ${marksHint || ordTxt}`;
     }
   }
 }
@@ -2845,6 +2966,7 @@ function renderR1OfferingsBar() {
   const capText = allSameCap && cfgs[0] ? `Cap ${cfgs[0].max_class_size}` : "Mixed caps";
 
   const subjChips = cfgs.map((sc) => {
+    if (isDefaultZeroClassSubject(sc.subject)) return "";
     if (sc.max_classes === 0) {
       return `<span class="offering-chip offering-chip--off"><span>${escapeHtml(sc.subject)}</span><span class="offering-chip__count">off</span></span>`;
     }
@@ -2872,7 +2994,7 @@ function renderR1OfferingsBar() {
     gridEl.innerHTML = cfgs
       .map(
         (sc, idx) => `
-          <label class="quick-subj-cell${sc.max_classes === 0 ? " is-off" : ""}">
+          <label ${isDefaultZeroClassSubject(sc.subject) ? "hidden" : ""} class="quick-subj-cell${sc.max_classes === 0 ? " is-off" : ""}">
             <span>${escapeHtml(sc.subject)}</span>
             <input type="number" class="input input--num" min="0" max="15" value="${sc.max_classes}"
               data-quick-subj-idx="${idx}" data-subject="${escapeHtml(sc.subject)}" aria-label="${escapeHtml(sc.subject)} classes" inputmode="numeric">
@@ -2936,6 +3058,7 @@ function renderSubjectsConfigTable() {
 
   tbody.innerHTML = state.subjectsConfig
     .map((sc, idx) => {
+      if (isDefaultZeroClassSubject(sc.subject)) return "";
       const d = hasRanked ? (liveDemand[sc.subject] || (state.cohort.demand && state.cohort.demand[sc.subject]) || {}) : null;
       const topVal = d && d[topKey] !== undefined ? d[topKey] : 0;
       const blkChecks = state.blockNames
@@ -3109,7 +3232,7 @@ function updateCapacitySummary() {
   const students = part.activeAll;
   if (isCohortRosterOnly(state.cohort)) {
     const tags = [
-      `<span class="tag">${students.length} students</span>`,
+      `<span class="tag">${studentCount(students.length)}</span>`,
       `<span class="tag tag--backup">Roster only</span>`,
     ];
     if (part.excludedIds.length > 0) tags.push(`<span class="tag">-${part.excludedIds.length} excluded</span>`);
@@ -3119,7 +3242,7 @@ function updateCapacitySummary() {
     if (runBtn && !state.solving) runBtn.disabled = true;
     return;
   }
-  if (runBtn && !state.solving) runBtn.disabled = false;
+  if (runBtn && !state.solving) runBtn.disabled = Boolean(requiredMarksHint());
   const k = state.blockNames.length;
   let needed = 0;
   for (const st of students) {
@@ -3129,12 +3252,12 @@ function updateCapacitySummary() {
   const maxSeats = state.subjectsConfig.reduce((acc, sc) => acc + sc.max_classes * sc.max_class_size, 0);
   const minClasses = state.subjectsConfig.reduce((acc, sc) => acc + sc.min_classes, 0);
   const maxClasses = state.subjectsConfig.reduce((acc, sc) => acc + sc.max_classes, 0);
-  const offCount = state.subjectsConfig.filter((sc) => sc.max_classes === 0).length;
+  const offCount = state.subjectsConfig.filter((sc) => sc.max_classes === 0 && !isDefaultZeroClassSubject(sc.subject)).length;
   const seatRange = minSeats === maxSeats ? `${minSeats}` : `${minSeats}–${maxSeats}`;
   const classRange = minClasses === maxClasses ? `${minClasses}` : `${minClasses}–${maxClasses}`;
 
   const tags = [
-    `<span class="tag">${students.length} students</span>`,
+    `<span class="tag">${studentCount(students.length)}</span>`,
     `<span class="tag">${needed} seats needed</span>`,
     `<span class="tag">${seatRange} offered</span>`,
     `<span class="tag">${classRange} classes</span>`,
@@ -3613,6 +3736,8 @@ async function handleRunOptimize() {
     setSetupCollapsed(true);
     renderResults();
     if (state.activeStage === "stage-2" && $("globalAlert").hidden) {
+      $("resultsHeading").setAttribute("aria-description", getActiveScenario()?.label || "Allocation generated");
+      $("resultsHeading").focus({ preventScroll: true });
       $("resultsSection").scrollIntoView({ block: "start" });
     }
     if (state.activeStage === "stage-5") renderStage5();
@@ -3649,6 +3774,7 @@ function renderResults() {
   $("emptyState").hidden = true;
   $("resultsSection").hidden = false;
 
+  renderStaffing(sc);
   renderScenarioStrip();
   renderActiveScenarioViews(sc);
   setActiveTab(state.activeTab, false);
@@ -3703,6 +3829,37 @@ function formatOptimalityNote(sc) {
   return parts.join(", ");
 }
 
+function renderStaffing(sc) {
+  const planning = Boolean(sc.planning_only);
+  const details = $("scenarioDetails");
+  const count = state.results.scenarios.length;
+  if (details.dataset.run !== state.results.run_id || details.dataset.plan !== String(planning)) {
+    details.open = !planning;
+    details.dataset.run = state.results.run_id;
+    details.dataset.plan = String(planning);
+  }
+  details.hidden = count < 2;
+  $("scenarioSummary").textContent = `Compare ${count} timetables · ${formatScoringLabel(sc.label)} selected`;
+  $("staffingForecast").hidden = !planning;
+  if (!planning) return;
+  const active = getActiveParticipants().activeAll;
+  const demand = computeLiveDemand(active, state.cohort.subjects);
+  const groups = sc.block_names.flatMap(block => sc.blocks[block]);
+  const sum = (list, key) => list.reduce((n, item) => n + item[key], 0);
+  $("staffingTotal").textContent = `${groups.length} classes · ${sum(groups, "cap")} seats · ${studentCount(active.length)}`;
+  $("staffingRows").innerHTML = state.cohort.subjects.filter(subject => !isDefaultZeroClassSubject(subject)).map(subject => {
+    const classes = groups.filter(group => group.subject === subject);
+    const seats = sum(classes, "cap");
+    const requested = demand[subject]?.[`top_${sc.n_blocks}`] || 0;
+    return { subject, requested, classes: classes.length, seats, allocated: sum(classes, "enrolled"),
+      gap: Math.max(0, requested - seats) };
+  }).sort((a, b) => b.gap - a.gap || b.requested - a.requested).map(row => `
+    <tr><th scope="row">${escapeHtml(row.subject)}</th>
+      <td class="num">${row.requested}</td><td class="num">${row.classes}</td>
+      <td class="num">${row.seats}</td><td class="num">${row.allocated}</td>
+      <td class="num">${row.gap ? `<strong>${row.gap} short</strong>` : "—"}</td></tr>`).join("");
+}
+
 function renderScenarioStrip() {
   const strip = $("scenarioStrip");
   const scenarios = state.results.scenarios;
@@ -3735,7 +3892,7 @@ function renderScenarioStrip() {
                 <span class="scenario-stat__val">${sc.topk_seats}/${sc.total_seats}</span>
               </span>
               <span class="scenario-stat">
-                <span class="scenario-stat__label">Full primary</span>
+                <span class="scenario-stat__label">All primary choices</span>
                 <span class="scenario-stat__val">${sc.full_topk_students}/${sc.n_students}</span>
               </span>
               <span class="scenario-stat">
@@ -3743,11 +3900,11 @@ function renderScenarioStrip() {
                 <span class="scenario-stat__val">${ms.m1}</span>
               </span>
               <span class="scenario-stat${tailWarn}">
-                <span class="scenario-stat__label">+2+ tail</span>
+                <span class="scenario-stat__label">2nd or later backup</span>
                 <span class="scenario-stat__val">${ms.tail2Plus}</span>
               </span>
               <span class="scenario-stat${multiWarn}">
-                <span class="scenario-stat__label">Multi-miss</span>
+                <span class="scenario-stat__label">Multiple backups</span>
                 <span class="scenario-stat__val">${ms.multi}</span>
               </span>
               <span class="scenario-stat">
@@ -3759,24 +3916,19 @@ function renderScenarioStrip() {
                 <span class="scenario-stat__val">${sc.total_rank_sum}</span>
               </span>
               <span class="scenario-stat">
-                <span class="scenario-stat__label">Envy</span>
+                <span class="scenario-stat__label">Merit conflicts</span>
                 <span class="scenario-stat__val">${sc.justified_envy_count}</span>
               </span>
             </span>
           </button>
-          <div class="scenario-card__footer">
-            ${active
-              ? `<span class="tag tag--accent">Selected</span>`
-              : `<button type="button" class="btn btn--sm" data-select-stage3-slug="${escapeHtml(sc.slug)}">Select timetable</button>`}
-          </div>
         </div>
       `;
     })
     .join("");
 
-  strip.querySelectorAll("button[data-slug], button[data-select-stage3-slug]").forEach((btn) => {
+  strip.querySelectorAll("button[data-slug]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const slug = btn.dataset.slug || btn.dataset.selectStage3Slug;
+      const slug = btn.dataset.slug;
       if (selectRound1Scenario(slug)) {
         strip.querySelector('button[aria-pressed="true"]').focus({ preventScroll: true });
       }
@@ -3851,17 +4003,17 @@ function renderActiveScenarioViews(sc) {
       <span class="kpi-item__detail">${sc.topk_seats_pct}%</span>
     </div>
     <div class="kpi-item">
-      <span class="kpi-item__label">Full primary</span>
+      <span class="kpi-item__label">All primary choices</span>
       <span class="kpi-item__value">${sc.full_topk_students}/${sc.n_students}</span>
       <span class="kpi-item__detail">${sc.full_topk_pct}%</span>
     </div>
     <div class="kpi-item">
       <span class="kpi-item__label">+1 miss</span>
       <span class="kpi-item__value">${ms.m1}</span>
-      <span class="kpi-item__detail">Multi-miss ${ms.multi}</span>
+      <span class="kpi-item__detail">Multiple backups ${ms.multi}</span>
     </div>
     <div class="kpi-item">
-      <span class="kpi-item__label">+2+ tail</span>
+      <span class="kpi-item__label">2nd or later backup</span>
       <span class="kpi-item__value">${ms.tail2Plus}</span>
       <span class="kpi-item__detail">+2: ${ms.m2}, +3+: ${ms.m3p}</span>
     </div>
@@ -3873,7 +4025,7 @@ function renderActiveScenarioViews(sc) {
     <div class="kpi-item">
       <span class="kpi-item__label">Rank sum</span>
       <span class="kpi-item__value">${sc.total_rank_sum}</span>
-      <span class="kpi-item__detail">Mean ${sc.mean_rank}, envy ${sc.justified_envy_count}</span>
+      <span class="kpi-item__detail">Mean ${sc.mean_rank}, merit conflicts ${sc.justified_envy_count}</span>
     </div>
   `;
 
@@ -3953,7 +4105,7 @@ function renderActiveScenarioViews(sc) {
       metaTags.push(`<span class="tag tag--error">Unsuccessful: ${mathSum.unsuccessful_count}</span>`);
     }
     if (mathSum.has_math_order) {
-      metaTags.push(`<span class="tag tag--success">Envy: ${mathSum.math_envy_count || 0}</span>`);
+      metaTags.push(`<span class="tag tag--success">Merit conflicts: ${mathSum.math_envy_count || 0}</span>`);
     }
     $("mathSummaryMeta").innerHTML = metaTags.join("");
     const modRows = [
@@ -4452,7 +4604,7 @@ function setS2SetupCollapsed(collapsed) {
   if ($("s2SetupContent")) $("s2SetupContent").hidden = collapsed;
   if ($("btnS2ToggleSetup")) {
     $("btnS2ToggleSetup").setAttribute("aria-expanded", String(!collapsed));
-    $("btnS2ToggleSetup").textContent = collapsed ? "Edit rules & overrides" : "Collapse setup";
+    $("btnS2ToggleSetup").textContent = collapsed ? (officialAppeals() ? "Edit rules" : "Edit rules & overrides") : "Collapse setup";
   }
 }
 
@@ -4463,8 +4615,14 @@ function setS2BlockSwapMode(mode) {
   $("btnS2SwapStrict").setAttribute("aria-pressed", String(state.stage2.blockSwapMode === "strict_lock"));
 }
 
+function officialAppeals() {
+  const phase = state.stage2.baseline?.selection_phase;
+  return phase ? !["form_a", "mock_results"].includes(phase) : officialCohort();
+}
+
 function setS2AppealPriorityMode(mode) {
-  if (officialCohort()) mode = "merit_priority";
+  if (officialAppeals()) mode = "merit_priority";
+  $("btnS2PrioMax").disabled = officialAppeals();
   state.stage2.appealPriorityMode = mode === "merit_priority" ? "merit_priority" : "max_appeals";
   refreshResultValidity();
   $("btnS2PrioMax").setAttribute("aria-pressed", String(state.stage2.appealPriorityMode === "max_appeals"));
@@ -4482,6 +4640,7 @@ function selectRound1Scenario(slug) {
     resetBaseline();
   }
   state.activeScenarioSlug = sc.slug;
+  renderStaffing(sc);
   renderScenarioStrip();
   renderActiveScenarioViews(sc);
   refreshPortalBridgeUI();
@@ -4574,6 +4733,9 @@ function applyStage2Baseline(baseline, initialAppeals = null, { preserveFormulaO
   // staff overrides and invalidate the previous solve instead of falling back to Round 1.
   const replacing = initialAppeals !== null;
   if (replacing) {
+    state.stage2.lastPull = null;
+    $("manualAppeal").open = false;
+    $("appealSource").open = !baseline || baseline.source === "file_upload";
     state.stage2.baselineScenario = scenario;
     state.stage2.results = null;
     state.stage2.capsOverride = {};
@@ -5277,6 +5439,7 @@ function renderS2QueueTable() {
         const ap = state.stage2.appeals[idx];
         if (!ap) return;
         state.stage2.editingAppeal = ap;
+        $("manualAppeal").open = true;
         $("s2StudentSearch").value = "";
         renderS2StudentPicker(ap.student_id);
         renderS2SelectedStudentDetails(ap);
@@ -5324,6 +5487,11 @@ function renderS4OverridesTable() {
   const countTag = $("s4OverrideCountTag");
   const metaEl = $("s4OverrideMeta");
   const skipBtn = $("btnS4SkipToRosters");
+  const locked = officialAppeals();
+  $("s4RulesHeading").textContent = locked ? "Rules & academic merit" : "Rules & per-appeal overrides";
+  $("decisionRuleHeading").textContent = locked ? "Appeals in academic merit order" : "Per-appeal overrides";
+  $("btnS2PrioMax").disabled = locked;
+  tbody.closest("table").querySelector("th:nth-child(6)").textContent = locked ? "Priority" : "Override";
 
   if (countTag) {
     countTag.textContent = `${appeals.length} appeal${appeals.length === 1 ? "" : "s"}`;
@@ -5336,7 +5504,7 @@ function renderS4OverridesTable() {
   if (!appeals.length) {
     tbody.innerHTML = `
       <tr>
-        <td colspan="7" class="muted-cell">No appeals collected. Generate final results to keep the initial allocation, or go straight to rosters.</td>
+        <td colspan="7" class="muted-cell">No appeals in the queue. Generate the final result to confirm the original allocation. Exporting rosters alone does not confirm it.</td>
       </tr>
     `;
     if (metaEl) metaEl.textContent = "0 appeals queued";
@@ -5348,8 +5516,8 @@ function renderS4OverridesTable() {
     stuCounts[a.student_id] = (stuCounts[a.student_id] || 0) + 1;
   });
 
-  const forcedAppr = appeals.filter((a) => a.override === "force_approve").length;
-  const forcedRej = appeals.filter((a) => a.override === "force_reject").length;
+  const forcedAppr = locked ? 0 : appeals.filter((a) => a.override === "force_approve").length;
+  const forcedRej = locked ? 0 : appeals.filter((a) => a.override === "force_reject").length;
   const distinctStu = new Set(appeals.map((a) => a.student_id)).size;
   const forcedNote =
     forcedAppr || forcedRej ? `, ${forcedAppr} force approve, ${forcedRej} force reject` : "";
@@ -5374,11 +5542,11 @@ function renderS4OverridesTable() {
           <td>${moveHtml}</td>
           <td class="num">${meritCell}</td>
           <td>
-            <select class="select s2-override-select" aria-label="Override for ${escapeHtml(ap.name)}" data-override-idx="${idx}">
+              ${locked ? "Academic merit" : `<select class="select s2-override-select" aria-label="Override for ${escapeHtml(ap.name)}" data-override-idx="${idx}">
               <option value="auto" ${ap.override === "auto" || !ap.override ? "selected" : ""}>Auto</option>
               <option value="force_approve" ${ap.override === "force_approve" ? "selected" : ""}>Force approve</option>
               <option value="force_reject" ${ap.override === "force_reject" ? "selected" : ""}>Force reject</option>
-            </select>
+              </select>`}
           </td>
           <td class="s2-reason-cell">${escapeHtml(ap.note || "")}</td>
         </tr>
@@ -5611,7 +5779,7 @@ async function handleS2LoadSample() {
 function appealInputs() {
   const s = state.stage2;
   return {
-    appeals: s.appeals,
+    appeals: officialAppeals() ? s.appeals.map(ap => ({ ...ap, override: "auto", math_override: "auto" })) : s.appeals,
     block_swap_mode: s.blockSwapMode,
     appeal_priority_mode: s.appealPriorityMode,
     class_caps_override: s.capsOverride,
@@ -5679,7 +5847,11 @@ async function handleS2RunOptimize() {
     $("btnS2ToggleSetup").hidden = false;
     setS2SetupCollapsed(true);
     renderStage2Results();
-    if (state.activeStage === "stage-4") $("s2ResultsSection").scrollIntoView({ block: "start" });
+    if (state.activeStage === "stage-4") {
+      $("s2ResultsHeading").setAttribute("aria-description", `${res.appeal_audit.length} appeal decisions`);
+      $("s2ResultsHeading").focus({ preventScroll: true });
+      $("s2ResultsSection").scrollIntoView({ block: "start" });
+    }
     updateHeaderStatus();
     syncUrlState();
   } catch (err) {
@@ -5729,7 +5901,7 @@ function renderStage2Results() {
       <span class="kpi-item__detail">${sm.non_appealing_subjects_kept}/${sm.non_appealing_students} subjects unchanged</span>
     </div>
     <div class="kpi-item">
-      <span class="kpi-item__label">Silent block shifts</span>
+      <span class="kpi-item__label">Block moves only</span>
       <span class="kpi-item__value">${sm.silent_block_shifts_students}</span>
       <span class="kpi-item__detail">${sm.silent_block_shifts_slots} period slot${sm.silent_block_shifts_slots === 1 ? "" : "s"} moved</span>
     </div>
@@ -5739,9 +5911,9 @@ function renderStage2Results() {
       <span class="kpi-item__detail">${topDeltaStr} seats (${sm.round1_topk_pct}% to ${sm.final_topk_pct}%)</span>
     </div>
     <div class="kpi-item">
-      <span class="kpi-item__label">Appellant envy</span>
+      <span class="kpi-item__label">Appeal merit conflicts</span>
       <span class="kpi-item__value">${sm.appellant_envy_count}</span>
-      <span class="kpi-item__detail">${res.appeal_priority_mode === "merit_priority" ? "Zero envy verified" : "Audited swap-outs"}</span>
+      <span class="kpi-item__detail">${res.appeal_priority_mode === "merit_priority" ? "Merit checked" : "Audited swap-outs"}</span>
     </div>
   `;
 
@@ -5749,6 +5921,12 @@ function renderStage2Results() {
   const allCnt = (res.appeal_audit || []).length;
   const grantCnt = (res.appeal_audit || []).filter((a) => a.granted).length;
   const declCnt = allCnt - grantCnt;
+  $("s2KpiRow").hidden = !allCnt;
+  $("s2PanelAudit").querySelector(".filter-bar").hidden = !allCnt;
+  $("s2AuditBody").closest(".table-wrap").hidden = !allCnt;
+  $("emptyAudit").hidden = Boolean(allCnt);
+  $("emptyAudit").textContent = allCnt ? "" :
+    `${appealWindow() && !state.stage2.lastPull ? "No appeals loaded. Pull requests from Review appeals." : "No appeals received."} Allocations unchanged for ${studentCount(res.students.length - (sm.total_changed_students || 0))}.`;
   $("btnS2FilterAll").textContent = `All (${allCnt})`;
   $("btnS2FilterGranted").textContent = `Granted (${grantCnt})`;
   $("btnS2FilterDeclined").textContent = `Declined (${declCnt})`;
@@ -5777,6 +5955,11 @@ function renderS2AuditTable() {
   const res = state.stage2.results;
   if (!res) return;
   const f = state.stage2.auditFilter;
+  if (!res.appeal_audit?.length) {
+    $("s2AuditBody").replaceChildren();
+    $("s2AuditCount").textContent = "";
+    return;
+  }
   const q = ($("s2AuditSearch").value || "").trim().toLowerCase();
 
   const rows = (res.appeal_audit || []).filter((item) => {
@@ -6244,6 +6427,11 @@ function setPortalTarget(target) {
     $("s3PortalAppealStats").textContent = "Refresh to load appeal counts.";
     updatePublishStatus();
   }
+  if (changed) {
+    state.stage2.lastPull = null;
+    state.stage5.receipt = null;
+    resetNotices();
+  }
   state.portal.target = next;
   if (changed) renderSchoolRelease();
   const isFb = state.portal.target === "firebase";
@@ -6516,10 +6704,12 @@ function renderSchoolRelease() {
   $("releaseHeading").textContent = scheduled ? "Appeals" : !annual ? "Release Round 1 & accept appeals" :
     mock ? "Mock allocation" : "July allocation and appeals";
   $("btnPortalPublishRound1").hidden = scheduled;
+  $("s3AnnouncementInput").closest(".field").hidden = scheduled;
+  $("releaseHeading").parentElement.hidden = scheduled;
   $("btnPortalPublishRound1").textContent = !annual ? "Publish Round 1" :
     mock ? "Publish mock results" : "Publish July allocation";
   $("btnPortalPullStage2").textContent = annual ? "Pull appeals" : "Pull portal appeals";
-  $("btnPortalPublishFinal").textContent = annual ? "Publish confirmed allocation" : "Publish final result";
+
   $("portalS2DeadlineInput").closest(".field").hidden = scheduled || mock;
   $("btnPortalClear").disabled = annual;
 }
@@ -6624,7 +6814,7 @@ function applyPortalConfigToForm(cfg) {
   if ($("portalM2CapInput")) {
     $("portalM2CapInput").value = String(parseMathCapInput(ps.m2Cap, state.m2Cap ?? DEFAULT_MATH_CAP));
   }
-  syncAnnouncementInputs(ps.announcement || "");
+  // Notices come from the selected portal and milestone, never a local settings file.
 
   const tags = [];
   if (fb.projectId) {
@@ -6830,9 +7020,7 @@ function renderPortalStatus(data, statusTarget = state.portal.target) {
   if (data.config && data.config.stage) {
     loadDeadlines(data.config);
   }
-  if (data.config && typeof data.config.announcement === "string" && !$("portalAnnouncementInput").value) {
-    syncAnnouncementInputs(data.config.announcement);
-  }
+  showNoticeForPhase(data);
   renderSchoolRelease();
   refreshPortalBridgeUI();
   const s3StatsEl = $("s3PortalAppealStats");
@@ -7100,6 +7288,7 @@ async function handlePortalClear() {
 }
 
 function refreshPortalBridgeUI() {
+  showAppealWindow();
   syncPortalSubjectsField();
   updatePortalSubjectDriftBadge();
   renderPortalRosterControls();
@@ -7151,15 +7340,19 @@ function refreshPortalBridgeUI() {
   const s5Src = getStage5ActiveSource();
   $("finalClassReports").hidden = !s5Src?.payload?.selection_version || s5Src.kind !== "final";
   const blocker = finalPublishBlocker(s5Src);
+  $("btnPortalPublishFinal").textContent = isCurrentSourcePublished() || phase === "completed"
+    ? "Review republication" : "Review & publish";
   $("finalClassReports").disabled = Boolean(blocker);
   if ($("btnPortalPublishFinal")) $("btnPortalPublishFinal").disabled = state.portal.publishing || Boolean(blocker);
   if ($("bridgeS2PubMeta")) {
     $("bridgeS2PubMeta").classList.toggle("field__helper--error", Boolean(blocker && s5Src));
-    if (blocker) {
+    if (!s5Src && (isRound1Outdated() || isFinalOutdated())) {
+      $("bridgeS2PubMeta").textContent = "";
+    } else if (blocker) {
       $("bridgeS2PubMeta").textContent = blocker;
     } else if (s5Src.kind === "final") {
       const sm = s5Src.payload.summary || {};
-      $("bridgeS2PubMeta").textContent = `${s5Src.payload.students.length} students · ${sm.total_appeals} decisions · ${sm.granted_appeals} granted`;
+      $("bridgeS2PubMeta").textContent = `${studentCount(s5Src.payload.students.length)} · ${sm.total_appeals} decision${sm.total_appeals === 1 ? "" : "s"} · ${sm.granted_appeals} granted`;
     } else {
       $("bridgeS2PubMeta").textContent = `${s5Src.payload.students.length} students (Round 1, no appeals)`;
     }
@@ -7341,25 +7534,41 @@ async function handlePortalPushRosterAndConfig() {
 }
 
 async function handlePortalPullStage1() {
+  if (state.cohort || state.order || state.results || state.stage2.baseline || state.stage5.savedUpload ||
+      state.f4Repeaters.length || Object.keys(state.excludedMap).length) {
+    const action = await dialogChoice($("replaceChoices"));
+    if (action === "save") {
+      $("btnWorkfile").click();
+      await manageWorkfile(null);
+      return;
+    }
+    if (action !== "replace") return;
+  }
   clearAlert();
   clearPortalFeedback();
   try {
+    const snapshot = JSON.stringify(captureWork());
+    const target = state.portal.target;
     const stage1Offered = getStage1OfferedSubjects();
     const subjList = stage1Offered !== null ? stage1Offered : splitCsvList($("portalSubjectsInput").value);
     const res = await portalApiPost("/api/portal/pull-stage1", {
       subjects: subjList.length > 0 ? subjList : null,
       save_backup: true,
     });
+    if (target !== state.portal.target || snapshot !== JSON.stringify(captureWork())) {
+      throw new Error("The workbench changed while loading. Your current work was kept. Pull choices again.");
+    }
     const hadOrder = Boolean(state.order && state.order.active);
     const pulledCohort = {
       ...res.cohort,
       portal_pull: {
+        target, schoolYear: state.portal.status?.config?.schoolYear || $("portalYearInput").value,
         submitted_count: Number(res.submitted_count || 0),
         total_roster: Number(res.total_roster || 0),
         missing_count: Number(res.missing_count || 0),
       },
     };
-    if (!applyCohort(pulledCohort)) return;
+    applyCohort(pulledCohort, { confirmed: true });
     refreshPortalBridgeUI();
     await handlePortalRefreshStatus(true);
 
@@ -7401,8 +7610,6 @@ async function handlePortalPublishRound1(event) {
   const flip = openAppeals ? "stage2_open" : "round1_published";
   if (!direct && !$("portalS2DeadlineInput").closest(".field").hidden && !validScheduleDate("portalS2DeadlineInput")) return;
   const deadlineIso = scheduleIso("portalS2DeadlineInput");
-  const announce = ($("s3AnnouncementInput") ? $("s3AnnouncementInput").value : $("portalAnnouncementInput").value).trim();
-  syncAnnouncementInputs(announce);
   const btn = $(direct ? "publishTimetables" : "btnPortalPublishRound1");
   state.portal.publishing = true;
   const prevTxt = btn.textContent;
@@ -7411,6 +7618,11 @@ async function handlePortalPublishRound1(event) {
     btn.textContent = "Publishing…";
   }
   try {
+    const result = sc || bl;
+    const title = direct ? (officialCohort() ? "Review July allocation" : "Review mock results") : "Review initial allocation";
+    const announce = await reviewPublication(result, title, direct ? "" : $("s3AnnouncementInput").value, reqTarget);
+    if (announce === null) return;
+    if (isRound1Outdated() || (direct && result !== getActiveScenario())) throw new Error("Review the updated result first.");
     const payload = {
       ...(sc ? { scenario: sc } : { baseline: bl }),
       flip_stage: flip,
@@ -7442,13 +7654,14 @@ async function handlePortalPublishRound1(event) {
     const appealMessage = opens && Date.now() < Date.parse(opens)
       ? "Appeals open on " + scheduleTime(opens) + "."
       : "Appeals are open until the saved deadline.";
-    const stgMsg = direct && res.stage === "allocated" ? appealMessage :
+    const stgMsg = res.stage === "mock_results" ? "" : direct && res.stage === "allocated" ? appealMessage :
       PHASE_HELP[res.stage] || (flip === "stage2_open" ? "Students can now submit appeals." : "Portal set to Round 1 published.");
     const simHint = reqTarget === "simulator" ? " Switch to Live Firebase in Portal settings to publish online." : "";
     showPortalFeedback(
       res.stage === "mock_results" ? "Mock results published" : res.stage === "allocated" ? "July allocation published" : "Round 1 published",
-      `Published ${res.published_count} timetables to ${targetLabel}${rosterNote}. ${stgMsg}${simHint}`
+      `Published ${res.published_count} timetable${res.published_count === 1 ? "" : "s"} to ${targetLabel}${rosterNote}.${stgMsg ? " " + stgMsg.replace(/[.]+$/, "") + "." : ""}${simHint}`
     );
+    state.portal.noticeKey = "";
     await handlePortalRefreshStatus(true);
     updateHeaderStatus();
   } catch (err) {
@@ -7499,6 +7712,7 @@ async function handlePortalPullStage2() {
       state.stage2.appeals = mergedRes.merged;
     }
     if (task.edit) cancelS2Edit();
+    state.stage2.lastPull = validation.error_count ? null : Date.now();
     renderS2QueueTable();
     updateHeaderStatus();
     const errNote = validation.error_count ? ` (${validation.error_count} invalid row(s) skipped)` : "";
@@ -7524,6 +7738,8 @@ function finalPublishBlocker(src) {
   const phase = state.portal.status?.stage;
   if (PHASE_HELP[phase]) {
     if (!["allocated", "form_c", "completed"].includes(phase)) return "Publish the July allocation first.";
+    const w = appealWindow();
+    if (w && !w.closed) return `Confirm after appeals close on ${w.end}. Refresh after the deadline.`;
     if (src.kind !== "final" || !src.payload.merit_active || src.payload.appeal_priority_mode !== "merit_priority") {
       return "Open Finalise results and generate the allocation with academic merit priority to confirm appeals.";
     }
@@ -7568,8 +7784,6 @@ async function handlePortalPublishFinal() {
   const reqTarget = state.portal.target;
   const targetLabel = reqTarget === "firebase" ? "Live Firebase" : "local Simulator";
   const flip = $("portalFlipFinalCheck") && $("portalFlipFinalCheck").checked ? "final_published" : null;
-  const announce = ($("s5AnnouncementInput") ? $("s5AnnouncementInput").value : $("portalAnnouncementInput").value).trim();
-  syncAnnouncementInputs(announce);
   const btn = $("btnPortalPublishFinal");
   state.portal.publishing = true;
   const prevTxt = btn.textContent;
@@ -7578,6 +7792,13 @@ async function handlePortalPublishFinal() {
     btn.textContent = "Publishing…";
   }
   try {
+    const title = isCurrentSourcePublished() || state.portal.status?.stage === "completed"
+      ? "Review republication" : "Review confirmed allocation";
+    const announce = await reviewPublication(s5Src.payload, title, $("s5AnnouncementInput").value, reqTarget);
+    if (announce === null) return;
+    const reason = finalPublishBlocker(getStage5ActiveSource());
+    if (reason || s5Src.payload !== getStage5ActiveSource()?.payload) throw new Error(reason || "Review the updated result first.");
+    $("s5AnnouncementInput").value = announce;
     const body = {
       flip_stage: flip,
       announcement: announce,
@@ -7599,7 +7820,10 @@ async function handlePortalPublishFinal() {
     }
     body.queued_appeals = state.stage2.appeals.length;
     const res = await portalApiPost("/api/portal/publish-final", body);
-    if (reqTarget === state.portal.target) state.stage5.publishedSource = s5Src.payload;
+    if (reqTarget === state.portal.target) {
+      state.stage5.publishedSource = s5Src.payload;
+      state.stage5.receipt = `${targetLabel} · ${studentCount(res.published_count)} · ${scheduleTime(res.published_at)}`;
+    }
     if (reqTarget === "simulator") {
       broadcastPortalChange("final_published", { stage: flip });
     }
@@ -7609,8 +7833,9 @@ async function handlePortalPublishFinal() {
     const simHint = reqTarget === "simulator" ? " Switch to Live Firebase in Portal settings to publish online." : "";
     showPortalFeedback(
       "Final results published",
-      `Published ${res.published_count} timetables to ${targetLabel}${apNote}.${simHint}`
+      `Published ${res.published_count} timetable${res.published_count === 1 ? "" : "s"} to ${targetLabel}${apNote}.${simHint}`
     );
+    state.portal.noticeKey = "";
     await handlePortalRefreshStatus(true);
     renderStage5();
     updateHeaderStatus();
@@ -7923,6 +8148,8 @@ function updatePublishStatus() {
   const tag = $("s5PublishStatusTag");
   const current = isCurrentSourcePublished();
   tag.className = current ? "tag tag--success" : "tag";
+  $("releaseReceipt").hidden = !current || !state.stage5.receipt;
+  $("releaseReceipt").textContent = current ? state.stage5.receipt || "" : "";
   if (current) tag.textContent = "Published";
   else if (state.stage5.publishedSource) tag.textContent = "Different result published";
   else if (["final_published", "completed"].includes(state.portal.status?.stage)) tag.textContent = "Portal in final stage";
@@ -7960,10 +8187,10 @@ function renderStage5() {
   if (!src) {
     state.stage5._lastData = null;
     if (pill) {
-      pill.textContent = "No result loaded";
+      pill.textContent = outdated ? "Regeneration required" : "No result loaded";
       pill.className = "tag";
     }
-    if (meta) meta.innerHTML = `<span class="tag">No result loaded</span>`;
+    if (meta) meta.textContent = outdated ? "" : "No result loaded";
     if (emptyEl) emptyEl.hidden = outdated;
     if (panelEl) panelEl.hidden = true;
     refreshPortalBridgeUI();
@@ -7981,7 +8208,7 @@ function renderStage5() {
   if (meta) {
     const tags = [
       `<span class="tag ${src.kind === "final" ? "tag--success" : "tag--accent"}">${escapeHtml(src.label)}</span>`,
-      `<span class="tag">${data.students.length} students</span>`,
+      `<span class="tag">${studentCount(data.students.length)}</span>`,
       `<span class="tag">${data.groups.length} teaching groups</span>`,
       `<span class="tag">${escapeHtml(data.blockNames.join(", "))}</span>`,
     ];
@@ -8884,13 +9111,6 @@ function init() {
     $("s2" + id).addEventListener("change", e => setFinalMathCap(which, e.target.value));
   });
 
-  // Two-way sync banner notice inputs across Stage 1, Stage 3, and Stage 5
-  ["portalAnnouncementInput", "s3AnnouncementInput", "s5AnnouncementInput"].forEach((id) => {
-    const el = $(id);
-    if (!el) return;
-    el.addEventListener("input", () => syncAnnouncementInputs(el.value, id));
-  });
-
   $("btnModeCohort").addEventListener("click", () => setAllocationMode("cohort_satisfaction"));
   $("btnModeMerit").addEventListener("click", () => setAllocationMode("strict_merit"));
   $("scoringTargetSelect").addEventListener("change", (e) => {
@@ -9132,6 +9352,7 @@ function init() {
   $("btnPortalPullStage1").addEventListener("click", handlePortalPullStage1);
   $("btnPortalPublishRound1").addEventListener("click", handlePortalPublishRound1);
   $("btnPortalPullStage2").addEventListener("click", handlePortalPullStage2);
+  $("btnRefreshFinalStatus").addEventListener("click", () => handlePortalRefreshStatus(false));
   $("btnPortalPublishFinal").addEventListener("click", handlePortalPublishFinal);
   $("btnSimSeedStage1").addEventListener("click", () => handleSimSeedDemo("stage1"));
   $("btnSimSeedStage2").addEventListener("click", () => handleSimSeedDemo("stage2"));

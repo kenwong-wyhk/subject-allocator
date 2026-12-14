@@ -35,6 +35,9 @@ function portalConfig(raw) {
   const upcoming = scheduled && phase === "form_a" && now < toDateObj(raw.mockOpens).getTime();
   return {
     ...raw, phase, upcoming, mockPublished: raw.stage === "mock_results",
+    // A mock reminder must not reappear when official choices open automatically.
+    announcement: (raw.announcementPhase || raw.stage) === (phase === "form_c" && scheduled ? "allocated" : phase)
+      ? raw.announcement : "",
     stage: upcoming ? "closed" : SCHOOL_PHASES[phase][0],
     stage1Deadline: scheduled && phase === "form_b" ? raw.officialDeadline : raw.stage1Deadline,
   };

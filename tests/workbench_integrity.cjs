@@ -123,7 +123,7 @@ module.exports = async function workbenchIntegrity(page) {
   const buffer = await readFile(await file.path());
   await click("#btnProceedStage5");
   const publish = async () => {
-    const [reply] = await Promise.all([page.waitForResponse("**/api/portal/publish-final"), click("#btnPortalPublishFinal")]);
+    const [reply] = await Promise.all([page.waitForResponse("**/api/portal/publish-final"), click("#btnPortalPublishFinal").then(() => click("#confirmRelease"))]);
     const info = await reply.json();
     assert.equal(info.published_count, 120, info.error);
     assert.equal(info.appeals_notified, 14);

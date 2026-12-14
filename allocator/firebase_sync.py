@@ -687,7 +687,10 @@ def sanitize_public_config_doc(config: dict[str, Any]) -> dict[str, Any]:
                 doc[key] = FirestoreTimestamp(config[key]) if config[key] else None
         for key, value in cycle.calendar_dates(doc).items():
             doc[key] = FirestoreTimestamp(value)
-    if set(doc.keys()) - ALLOWED_PUBLIC_CONFIG_KEYS - SCHEDULE_KEYS:
+    if doc.get("mockOpens"):
+        phase = config.get("announcementPhase") or stage
+        doc["announcementPhase"] = phase if phase in cycle.PHASES else stage
+    if set(doc.keys()) - ALLOWED_PUBLIC_CONFIG_KEYS - SCHEDULE_KEYS - {"announcementPhase"}:
         raise PrivacyViolationError("Unexpected key in public config document.")
     assert_outbound_safe(doc, context="config/public")
     return doc
@@ -1867,6 +1870,9 @@ def push_portal_config(
             config = {key: previous[key] for key in opening_keys if key in previous} | config
         config = {**config, "stage": stage}
     clean_pub = sanitize_public_config_doc(config)
+    if config.get("annualSchedule"):
+        current_phase = cycle.current(clean_pub)["stage"]
+        clean_pub["announcementPhase"] = "allocated" if current_phase == "form_c" else current_phase
     old_offered = (
         normalize_offered_subjects((client.get_doc("config/public") or {}).get("offeredSubjects") or [])
         if isinstance(client, LocalPortalStore)
@@ -2250,6 +2256,7 @@ def fetch_submission_status(
         "stage": (pub_cfg or {}).get("stage", "closed"),
         "config": strip_for_json(pub_cfg) if pub_cfg else None,
         "total_roster": total_roster,
+        "roster_classes": {sid: str(st.get("class") or "Unassigned") for sid, st in roster_by_id.items()},
         "submitted_count": total_submitted,
         "pending_count": max(0, total_roster - total_submitted),
         "submitted_pct": round((total_submitted / total_roster) * 100.0, 1) if total_roster else 0.0,
@@ -2594,6 +2601,35 @@ def ensure_roster_for_students(
     return int(res.get("pushed_count") or 0)
 
 
+def _check_result_coverage(client, items, result, *, final=False, annual=False):
+    """Check actual portal membership and sanitised assignments before any writes."""
+    key = "finalAssignments" if final else "round1Assignments"
+    ids = set()
+    for _, doc in items:
+        sid = doc["studentId"]
+        if sid in ids:
+            raise ValueError(f"Duplicate timetable for {sid}. Check the student list.")
+        ids.add(sid)
+        slots = doc[key]
+        if (not slots or any(not slot["subject"] for slot in slots)
+                or annual and (len(slots) != 3 or len({slot["block"] for slot in slots if slot["block"]}) != 3)):
+            raise ValueError(f"Incomplete timetable for {sid}. Generate the allocation again.")
+
+    # A submitted subset is never the roster. Only recorded allocation exclusions
+    # (e.g. pupils repeating F3) remove students from the eligible cohort.
+    roster = set(client.list_doc_ids("students"))
+    excluded = {_clean_student_id(st.get("id_str") or st.get("id") or st.get("studentId"))
+                for st in result.get("excluded_students") or []}
+    if ids & excluded:
+        raise ValueError("An excluded student has a timetable. Check repeaters and exclusions.")
+    if annual and not roster:
+        raise ValueError("Load the school roster before publishing.")
+    missing = sorted(roster - excluded - ids)
+    if missing:
+        raise ValueError(f"Publication blocked. Missing results for {len(missing)} students "
+                         f"({', '.join(missing[:8])}). Check the roster and pull all choices before generating again.")
+
+
 def publish_round1_results(
     client: FirestoreRestClient | LocalPortalStore,
     scenario: dict[str, Any],
@@ -2621,17 +2657,18 @@ def publish_round1_results(
             raise ValueError("The school cycle requires three elective blocks.")
     destination = cycle.collection(config, "results")
 
-    roster_synced = (
-        ensure_roster_for_students(client, students, email_map=email_map, domain=school_domain)
-        if ensure_roster
-        else 0
-    )
-
     pub_ts = normalize_iso_timestamp(published_at or utc_now_iso())
     items: list[tuple[str, dict[str, Any]]] = []
     for st in students:
         clean_doc = sanitize_result_doc(st, is_final=False, published_at=pub_ts)
         items.append((f"{destination}/{clean_doc['studentId']}", clean_doc))
+
+    _check_result_coverage(client, items, scenario, annual=cycle.is_cycle(config))
+    roster_synced = (
+        ensure_roster_for_students(client, students, email_map=email_map, domain=school_domain)
+        if ensure_roster
+        else 0
+    )
 
     written = client.batch_write_docs(items)
 
@@ -2647,6 +2684,8 @@ def publish_round1_results(
         if existing_cfg is not None:
             old_offered = normalize_offered_subjects(existing_cfg.get("offeredSubjects") or [])
             existing_cfg["stage"] = flip_stage
+            if existing_cfg.get("mockOpens"):
+                existing_cfg.update(announcement="", announcementPhase=flip_stage)
             if scen_offered and not cycle.is_cycle(config):
                 existing_cfg["offeredSubjects"] = scen_offered
             if scen_m1_cap is not None:
@@ -2853,6 +2892,7 @@ def publish_final_results(
 
     if cycle.is_cycle(config):
         cycle.check_july_assignments(client, config, items)
+    _check_result_coverage(client, items, stage2_result, final=True, annual=cycle.is_cycle(config))
     roster_synced = (
         ensure_roster_for_students(client, students, email_map=email_map, domain=school_domain)
         if ensure_roster
@@ -2865,6 +2905,8 @@ def publish_final_results(
         existing_cfg = client.get_doc("config/public")
         if existing_cfg is not None:
             existing_cfg["stage"] = flip_stage
+            if existing_cfg.get("mockOpens"):
+                existing_cfg.update(announcement="", announcementPhase=flip_stage)
             client.patch_doc("config/public", sanitize_public_config_doc(existing_cfg))
         else:
             client.patch_doc(

@@ -59,6 +59,23 @@ class TestSelectionCycle(unittest.TestCase):
         scenario["selection_version"] = cohort["selection_version"]
         return scenario, order
 
+    def test_every_eligible_student_has_a_complete_result_before_writes(self):
+        for sid in ("260001", "260002", "260003"):
+            self.send(sid)
+        scenario, _ = self.allocate()
+        a, b, c = scenario["students"]
+        for rows, message in [
+            ([a, b], "Missing results"),
+            ([a, b, dict(c, id_str="269999")], "Missing results"),
+            ([a, b, b], "Duplicate timetable"),
+            ([a, b, dict(c, assignments=[])], "Incomplete timetable"),
+        ]:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                publish_round1_results(self.store, dict(scenario, students=rows))
+            self.assertFalse(self.store.list_docs(f"selection/{self.year}/mockResults"))
+            self.assertIsNone(self.store.get_doc("students/269999"))
+            self.assertEqual(self.store.get_doc("config/public")["stage"], "form_a")
+
     def test_custom_openings_and_resaving(self):
         schedule = dict(annualSchedule=True, schoolYear=self.year, offeredSubjects=self.subjects,
                         mockOpens="2026-10-12T08:15", stage1Deadline="2026-11-20T17:00",

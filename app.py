@@ -1362,6 +1362,8 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         block_swap_mode = str(body.get("block_swap_mode") or "allow_block_swaps")
         appeal_priority_mode = str(body.get("appeal_priority_mode") or "max_appeals")
         if baseline.get("selection_phase") in cycle.PHASES and baseline["selection_phase"] not in cycle.MOCK:
+            if any(a.get(k) not in (None, "", "auto") for a in appeals for k in ("override", "math_override")):
+                raise ValueError("Official appeals use academic merit. Reset manual overrides before generating.")
             cycle.check_order(baseline.get("order"), baseline["students"], baseline["subjects"])
             appeal_priority_mode = "merit_priority"
         class_caps_override = body.get("class_caps_override")
@@ -1785,6 +1787,7 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         if cycle.is_cycle(cur_cfg):
             if has_announce:
                 cur_cfg["announcement"] = str(body.get("announcement") or "").strip()[:600]
+                cur_cfg["announcementPhase"] = cur_cfg["stage"]
                 client.patch_doc("config/public", sanitize_public_config_doc(cur_cfg))
             return
         if extra_deadline is not None:

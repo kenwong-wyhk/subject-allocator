@@ -1545,16 +1545,6 @@
   background: transparent;
 }
 
-.scenario-card__footer {
-  min-height: 53px;
-  margin-top: auto;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  padding: var(--space-xs) var(--space-md) var(--space-sm);
-  border-top: var(--rule-hair) solid var(--color-rule);
-}
-
 .mode-toggle--three {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
@@ -3185,3 +3175,47 @@ html { scroll-padding-top: calc(var(--masthead-height, 5rem) + var(--space-md));
   .app-header { position: static; }
   html { scroll-padding-top: var(--space-sm); }
 }
+
+/* Desktop workbench: keep the appeal queue and publication checks in view. */
+.appeal-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+  align-items: center;
+}
+.appeal-bar .file-meta { margin-right: auto; }
+#appealSource[open] > .setup-grid { margin-top: var(--space-md); }
+#appealSource .setup-column[hidden] { display: none; }
+#appealSource .setup-grid:has(.setup-column[hidden]) { grid-template-columns: 1fr; }
+#manualAppeal .s2-builder { margin-block: var(--space-sm); }
+#s2PanelAudit #s2AuditSearch { min-width: 15rem; }
+#s2AuditBody td:nth-child(5) .tag,
+#s2ChangesBody td:first-child .tag,
+#s2StudentsBody .tag { white-space: nowrap; }
+#s2AuditBody td:nth-child(5) { min-width: 6.25rem; }
+#s2ChangesBody td:first-child { min-width: 7rem; }
+#s2ResultsHeading, #resultsHeading { scroll-margin-top: calc(var(--banner-height) + var(--space-md)); }
+.review-dialog {
+  width: min(38rem, 90vw);
+  max-height: 85vh;
+  border: var(--rule-hair) solid var(--color-rule);
+  border-radius: var(--radius-input);
+  color: var(--color-ink);
+  background: var(--color-surface);
+  padding: var(--space-xl);
+  margin: auto;
+}
+.review-dialog::backdrop { background: rgb(10 29 51 / 42%); }
+.review-dialog form { display: grid; gap: var(--space-md); }
+.review-dialog .table-wrap { max-height: 34vh; }
+.review-dialog .inline-controls { justify-content: flex-end; }
+#reviewProblem { color: var(--color-seal-deep); }
+#reviewProblem:empty { display: none; }
+#reviewNotice { min-height: 4rem; }
+
+#s2AppealsBand, #stage3Workspace .setup-panel:has(#appealSource) { gap: var(--space-sm); }
+#appealSource, #manualAppeal, #s2AppealsBand > .disclosure { padding-block: var(--space-xs); }
+#staffingRows tr:last-child th { border-bottom: 0; }
+#staffingForecast { gap: var(--space-sm); }
+#scenarioSummary { cursor: pointer; font-weight: 600; }
+#scenarioDetails[open] > summary { margin-bottom: var(--space-sm); }

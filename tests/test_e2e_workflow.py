@@ -752,6 +752,15 @@ class TestEndToEndAnnualWorkflow(unittest.TestCase):
 
         # Also push F4 repeaters to portal roster so they can view Round 1 / appeal in Stage 2
         push_roster(self.store, f4_repeaters)
+        rejected = self._post_expect_error("/api/portal/publish-round1", {
+            "target": "simulator", "scenario": sc_cw,
+        }, 400)
+        self.assertIn("Missing results for 3 students", rejected["error"])
+        self.assertFalse(self.store.list_docs("results"))
+        # The remaining round-trip fixture represents a different, fully covered
+        # roster. Keep its 44 allocations and contested appeal seats unchanged.
+        for sid in pending_ids:
+            self.store.delete_doc(f"students/{sid}")
         _, pub1_raw, _ = self._post_json("/api/portal/publish-round1", {
             "target": "simulator",
             "scenario": sc_cw,

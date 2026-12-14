@@ -194,17 +194,19 @@ async function exerciseStaff(page) {
 
   await click("#btnStage3");
   page.once("dialog", dialog => dialog.accept());
+  if (!await visible("#s2Round1Dropzone")) await click("#appealSource > summary");
   await page.setInputFiles("#s2Round1FileInput", {
     name: file.suggestedFilename(),
     mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     buffer: await readFile(await file.path()),
   });
+  if (!await visible("#s2BaselineMeta")) await click("#appealSource > summary");
   await wait('#s2BaselineMeta:has-text("Uploaded file")');
   await page.fill("#portalS2DeadlineInput", "2031-01-02");
   await page.fill("#portalS2DeadlineInputTime", "00:00");
   const [publish] = await Promise.all([
     page.waitForRequest("**/api/portal/publish-round1"),
-    click("#btnPortalPublishRound1"),
+    click("#btnPortalPublishRound1").then(() => click("#confirmRelease")),
   ]);
   const body = publish.postDataJSON();
   assert.ok(body.baseline && !body.scenario);
@@ -246,7 +248,7 @@ async function exerciseStaff(page) {
   assert.equal(await visible("#s5RosterPanel"), true);
   const [finalPublish] = await Promise.all([
     page.waitForRequest("**/api/portal/publish-final"),
-    click("#btnPortalPublishFinal"),
+    click("#btnPortalPublishFinal").then(() => click("#confirmRelease")),
   ]);
   assert.equal(finalPublish.postDataJSON().target, "simulator");
   await wait('#portalFeedbackTitle:has-text("Final results published")');

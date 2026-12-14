@@ -191,10 +191,11 @@
               </div>
             </div>
           </div>
+          <p class="field__helper">Save schedule updates dates, subjects, maths settings and the current notice. Save roster &amp; dates also uploads the student list and any selected file choices.</p>
           <p id="phaseHelp" class="field__helper" aria-live="polite"></p>
           <div class="portal-settings-row">
             <div class="field portal-field--grow">
-              <label class="field__label" for="portalAnnouncementInput">Banner notice (optional)</label>
+              <label class="field__label" for="portalAnnouncementInput">Notice for the current stage (optional)</label>
               <input id="portalAnnouncementInput" class="input" type="text" maxlength="600" placeholder="Submit choices before Friday 17:00">
             </div>
             <label class="portal-check">
@@ -689,7 +690,7 @@
           <div class="setup-grid">
             <!-- Left column: Master Marksheet / Allocation Order -->
             <div class="setup-column">
-              <h3>Academic priority (optional)</h3>
+              <h3 id="priorityHeading">Academic priority (optional)</h3>
               <label id="orderDropzone" class="dropzone" for="orderFileInput" title="Accepts Master Marksheet, Rank/Mark Matrix, or Ordered Lists per subject">
                 <span class="dropzone__copy">
                   <span class="dropzone__title">Drop marksheet or order file</span>
@@ -843,7 +844,7 @@
         <div class="results-topbar">
           <div>
             <div class="results-heading-row">
-              <h2 id="resultsHeading">Initial allocation</h2>
+              <h2 id="resultsHeading" tabindex="-1">Initial allocation</h2>
               <span id="resultsStaleTag" class="tag tag--backup" hidden>Inputs changed. Generate the allocation again.</span>
             </div>
             <p id="optimalityNote" class="optimality-note"></p>
@@ -853,15 +854,34 @@
             <button id="publishTimetables" class="btn btn--primary" type="button" hidden>Publish results</button>
             <button id="btnDownloadXlsx" type="button" class="btn">Excel (.xlsx)</button>
             <button id="btnDownloadZip" type="button" class="btn">CSV (.zip)</button>
-            <button id="btnDownloadStudentsCsv" type="button" class="btn btn--ghost">Students</button>
-            <button id="btnDownloadRostersCsv" type="button" class="btn btn--ghost">Rosters</button>
-            <button id="btnDownloadComparisonCsv" type="button" class="btn btn--ghost">Comparison</button>
+            <button id="btnDownloadStudentsCsv" type="button" class="btn btn--ghost">Students (.csv)</button>
+            <button id="btnDownloadRostersCsv" type="button" class="btn btn--ghost">Rosters (.csv)</button>
+            <button id="btnDownloadComparisonCsv" type="button" class="btn btn--ghost">Comparison (.csv)</button>
             <button id="btnProceedStage2" type="button" class="btn btn--primary">Next → Review appeals</button>
           </div>
         </div>
 
         <!-- Scenario Switcher -->
-        <div id="scenarioStrip" class="scenario-strip" role="group" aria-label="Scenarios"></div>
+        <section id="staffingForecast" class="setup-panel" aria-labelledby="staffingHeading" hidden>
+          <div class="setup-panel__bar">
+            <h3 id="staffingHeading">Staffing by subject</h3>
+            <span id="staffingTotal"></span>
+          </div>
+          <p class="field__helper">Demand counts primary choices, including two for students with an external third elective. Shortfall compares demand with seats before timetable clashes.</p>
+          <table class="data-table">
+            <thead><tr><th>Subject</th><th class="num">Demand</th><th class="num">Proposed classes</th><th class="num">Seats</th><th class="num">Allocated</th><th class="num">Shortfall</th></tr></thead>
+            <tbody id="staffingRows"></tbody>
+          </table>
+        </section>
+        <details id="scenarioDetails" open>
+          <summary id="scenarioSummary">Timetable options</summary>
+          <div id="scenarioStrip" class="scenario-strip" role="group" aria-label="Scenarios"></div>
+        </details>
+        <details class="disclosure">
+          <summary>How to read the results</summary>
+          <p>Primary choices are the first three school electives, or the first two for students with an external third elective. A second or later backup is at least two ranks below that group. Multiple backups counts students who use more than one.</p>
+          <p>A merit conflict means a lower-priority student received a place that a higher-priority student could have taken under the allocation rules.</p>
+        </details>
 
         <!-- View Tabs -->
         <div class="tab-bar" role="tablist" aria-label="Allocation views">
@@ -883,15 +903,15 @@
                     <th scope="col">Scenario</th>
                     <th scope="col">Scoring</th>
                     <th scope="col" class="num">Classes</th>
-                    <th scope="col" class="num" id="thCompFull">Full primary</th>
+                    <th scope="col" class="num" id="thCompFull">All primary choices</th>
                     <th scope="col" class="num" id="thCompTopK">Primary seats</th>
                     <th scope="col" class="num" id="thCompMiss">+1 miss</th>
-                    <th scope="col" class="num" id="thCompTail">+2+ tail</th>
+                    <th scope="col" class="num" id="thCompTail">2nd or later backup</th>
                     <th scope="col" class="num">Multi-miss</th>
                     <th scope="col" class="num">Worst</th>
                     <th scope="col" class="num">Rank sum</th>
                     <th scope="col" class="num" id="thCompCustomPts" hidden>Custom pts</th>
-                    <th scope="col" class="num">Envy</th>
+                    <th scope="col" class="num">Merit conflicts</th>
                   </tr>
                 </thead>
                 <tbody id="comparisonBody"></tbody>
@@ -948,7 +968,7 @@
 
           <div id="envyAuditPanel" class="sub-panel" hidden>
             <div class="s2-builder-head">
-              <h3>Justified envy</h3>
+              <h3>Merit conflicts</h3>
               <span class="merit-note">Switch priority mode to Strict merit to resolve.</span>
             </div>
             <div class="table-wrap">
@@ -1099,6 +1119,15 @@
           </div>
         </div>
 
+        <div class="appeal-bar">
+          <div id="s3PortalAppealStats" class="file-meta" aria-live="polite"></div>
+          <span id="bridgeS2PullMeta" class="field__helper">Needs Round 1 baseline</span>
+          <button id="btnS3RefreshPortal" type="button" class="btn btn--ghost btn--sm">Refresh</button>
+          <button id="btnPortalPullStage2" type="button" class="btn" disabled>Pull portal appeals</button>
+        </div>
+        <p id="appealTiming" class="field__helper" role="status" hidden></p>
+        <details class="disclosure" id="appealSource" open>
+          <summary>Allocation source and portal settings</summary>
         <div class="setup-grid">
           <!-- Left: Round 1 Baseline -->
           <div class="setup-column">
@@ -1163,7 +1192,7 @@
               </div>
             </div>
             <div class="field">
-              <label class="field__label" for="s3AnnouncementInput">Banner notice (optional)</label>
+              <label class="field__label" for="s3AnnouncementInput">Notice sent with the initial allocation</label>
               <input id="s3AnnouncementInput" class="input" type="text" maxlength="600" placeholder="Review Round 1 results and submit any appeal before deadline">
             </div>
             <label class="portal-check">
@@ -1172,17 +1201,10 @@
             </label>
             <div class="inline-controls">
               <button id="btnPortalPublishRound1" type="button" class="btn" disabled>Publish Round 1</button>
-              <button id="btnS3RefreshPortal" type="button" class="btn btn--ghost btn--sm">Refresh</button>
-            </div>
-            <div id="s3PortalAppealStats" class="file-meta" aria-live="polite">
-              <span class="tag">0 portal appeals</span>
-            </div>
-            <div class="inline-controls">
-              <button id="btnPortalPullStage2" type="button" class="btn" disabled>Pull portal appeals</button>
-              <span id="bridgeS2PullMeta" class="field__helper">Needs Round 1 baseline</span>
             </div>
           </div>
         </div>
+        </details>
       </section>
 
       <!-- Stage 3 Empty State -->
@@ -1206,6 +1228,8 @@
           </div>
         </div>
 
+        <details id="manualAppeal" class="disclosure">
+          <summary>Add or edit an appeal</summary>
         <div class="s2-builder">
           <div class="s2-builder__row">
             <div class="field s2-field--search">
@@ -1268,6 +1292,7 @@
           </div>
         </div>
 
+        </details>
         <!-- Spreadsheet Upload & Paste Disclosure -->
         <details class="disclosure">
           <summary>Import spreadsheet or paste</summary>
@@ -1372,13 +1397,15 @@
           <div id="s4BaselineMeta" class="file-meta" aria-live="polite"></div>
         </div>
 
+        <p id="rulesTiming" class="field__helper" hidden></p>
+        <p class="field__helper">Block moves keep the same subjects but allow a different timetable. A merit conflict means a lower-priority request displaced a higher-priority one.</p>
         <div id="s2SetupContent">
           <div class="setup-grid">
             <div class="setup-column">
               <div class="field">
                 <span class="field__label">Block swap rule</span>
                 <div class="mode-toggle" role="group" aria-label="Block swap rule">
-                  <button id="btnS2SwapAllow" type="button" class="mode-toggle__btn" aria-pressed="true" title="Non-appealing students keep exact subjects; blocks shift only when needed">Allow silent block swaps</button>
+                  <button id="btnS2SwapAllow" type="button" class="mode-toggle__btn" aria-pressed="true" title="Non-appealing students keep exact subjects; blocks shift only when needed">Allow block moves</button>
                   <button id="btnS2SwapStrict" type="button" class="mode-toggle__btn" aria-pressed="false" title="Non-appealing students stay locked in exact Round 1 blocks">Strict block lock</button>
                 </div>
               </div>
@@ -1478,7 +1505,7 @@
 
           <div class="config-band">
             <div class="s2-builder-head">
-              <h3>Per-appeal overrides</h3>
+              <h3 id="decisionRuleHeading">Per-appeal overrides</h3>
               <span id="s4OverrideCountTag" class="tag">0 appeals</span>
             </div>
             <div class="table-wrap">
@@ -1501,7 +1528,7 @@
             <div class="run-footer">
               <span id="s4OverrideMeta" class="run-footer__meta" aria-live="polite">0 appeals queued</span>
               <div class="run-footer__actions">
-                <button id="btnS4SkipToRosters" type="button" class="btn btn--ghost" hidden>Skip to rosters</button>
+                <button id="btnS4SkipToRosters" type="button" class="btn btn--ghost" hidden>Export rosters only</button>
                 <button id="btnS2RunOptimize" type="button" class="btn btn--primary">Generate final result</button>
               </div>
             </div>
@@ -1526,19 +1553,20 @@
       <section id="s2ResultsSection" class="results-section" aria-labelledby="s2ResultsHeading" hidden>
         <div class="results-topbar">
           <div>
-            <h2 id="s2ResultsHeading">Final allocation &amp; appeal outcomes</h2>
+            <h2 id="s2ResultsHeading" tabindex="-1">Final allocation &amp; appeal outcomes</h2>
             <p id="s2SolveNote" class="optimality-note"></p>
           </div>
           <div class="export-bar">
-            <button id="btnS2DownloadXlsx" type="button" class="btn">Full audit (.xlsx)</button>
-            <button id="btnS2DownloadZip" type="button" class="btn">Audit CSVs (.zip)</button>
-            <button id="btnS2DownloadAuditCsv" type="button" class="btn btn--ghost">Audit</button>
-            <button id="btnS2DownloadChangesCsv" type="button" class="btn btn--ghost">Changes</button>
-            <button id="btnS2DownloadStudentsCsv" type="button" class="btn btn--ghost">Final students</button>
+            <button id="btnS2DownloadXlsx" aria-describedby="s4Privacy" type="button" class="btn">Full audit (.xlsx)</button>
+            <button id="btnS2DownloadZip" aria-describedby="s4Privacy" type="button" class="btn">Audit CSVs (.zip)</button>
+            <button id="btnS2DownloadAuditCsv" aria-describedby="s4Privacy" type="button" class="btn btn--ghost">Audit (.csv)</button>
+            <button id="btnS2DownloadChangesCsv" type="button" class="btn btn--ghost">Changes (.csv)</button>
+            <button id="btnS2DownloadStudentsCsv" type="button" class="btn btn--ghost">Final students (.csv)</button>
             <button id="btnProceedStage5" type="button" class="btn btn--primary">Next → Publish &amp; export</button>
           </div>
         </div>
 
+        <p id="s4Privacy" class="field__helper"><strong>Committee only.</strong> Audit files can contain marks, rankings and appeal notes. Share class reports with form teachers.</p>
         <div id="s2KpiRow" class="kpi-row"></div>
 
         <div class="tab-bar" role="tablist" aria-label="Appeal result views">
@@ -1550,6 +1578,7 @@
 
         <!-- Tab 1: Appeal Outcome Audit -->
         <div id="s2PanelAudit" role="tabpanel" aria-labelledby="s2TabAudit">
+          <p id="emptyAudit" class="field__helper" hidden></p>
           <div class="filter-bar">
             <div class="filter-bar__controls">
               <div class="mode-toggle mode-toggle--three" role="group" aria-label="Filter appeal outcomes">
@@ -1559,7 +1588,7 @@
               </div>
               <div class="field">
                 <label class="field__label" for="s2AuditSearch">Search</label>
-                <input id="s2AuditSearch" class="input" type="search" placeholder="Student, subject, or reason">
+                <input id="s2AuditSearch" class="input" type="search" placeholder="Search appeals">
               </div>
             </div>
             <span id="s2AuditCount" class="filter-bar__count"></span>
@@ -1763,8 +1792,13 @@
 
           <div class="setup-column">
             <h3>Publish final result</h3>
+            <div class="inline-controls">
+              <p id="finalTiming" class="field__helper" hidden></p>
+              <button id="btnRefreshFinalStatus" type="button" class="btn btn--ghost btn--sm" hidden>Refresh appeal status</button>
+            </div>
+            <p id="releaseReceipt" class="field__helper" role="status" hidden></p>
             <div class="field">
-              <label class="field__label" for="s5AnnouncementInput">Student notice (optional)</label>
+              <label class="field__label" for="s5AnnouncementInput">Notice sent with confirmed results</label>
               <input id="s5AnnouncementInput" class="input" type="text" maxlength="600" placeholder="Final subject allocations are now confirmed">
             </div>
             <label class="portal-check">
@@ -1900,6 +1934,35 @@
   <!-- ================================================================= -->
   <!-- PORTAL SETTINGS MODAL (<dialog>)                                  -->
   <!-- ================================================================= -->
+  <dialog id="releaseReview" class="review-dialog" aria-labelledby="reviewTitle">
+    <form method="dialog">
+      <h2 id="reviewTitle">Review publication</h2>
+      <p id="reviewContext"></p>
+      <div id="reviewCoverage" class="table-wrap"></div>
+      <p id="reviewProblem" role="status"></p>
+      <label class="field" for="reviewNotice">
+        <span class="field__label">Student notice for this release (optional)</span>
+        <textarea class="textarea" id="reviewNotice" maxlength="600" rows="2" placeholder="Leave blank to publish without a notice"></textarea>
+      </label>
+      <div class="inline-controls">
+        <button value="cancel" class="btn" autofocus>Cancel</button>
+        <button id="confirmRelease" value="publish" class="btn btn--primary">Publish</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="replaceChoices" class="review-dialog" aria-labelledby="replaceHeading">
+    <form method="dialog">
+      <h2 id="replaceHeading">Replace the current choices?</h2>
+      <p>Pulling choices replaces the current cohort and clears its marksheet, repeaters, exclusions, allocations and appeals. Save a workfile first to keep this work.</p>
+      <div class="inline-controls">
+        <button value="cancel" class="btn" autofocus>Cancel</button>
+        <button value="save" class="btn">Save workfile</button>
+        <button value="replace" class="btn btn--danger">Replace choices</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="workfileDialog" class="portal-dialog workfile-dialog" aria-labelledby="workfileHeading" aria-describedby="workfileHelp">
     <div class="portal-dialog__inner">
       <div class="portal-dialog__head">
