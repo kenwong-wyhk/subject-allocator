@@ -74,7 +74,7 @@ class TestHttpServer(unittest.TestCase):
             b'placeholder="Phy, Chem, Bio, Econ, BAFS, Geog, Hist, C.Hist, ICT"',
             body,
         )
-        self.assertIn(b'id="portalExt4Input" class="input" type="text" value="VA, Music, ERS, PE"', body)
+        self.assertIn(b'id="portalExt4Input" class="input" type="text" value="Music, ERS, PE"', body)
 
         status, css, ctype = self._get("/css/app.css")
         self.assertEqual(status, 200)

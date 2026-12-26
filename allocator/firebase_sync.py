@@ -71,8 +71,8 @@ STAGE_LABELS = {
 DEFAULT_OFFERED_SUBJECTS = [
     "Phy", "Chem", "Bio", "Econ", "BAFS", "Geog", "Hist", "C.Hist", "ICT",
 ]
-DEFAULT_EXTERNAL_3RD_OPTIONS = ["Music", "ERS", "PE"]
-DEFAULT_EXTERNAL_4TH_OPTIONS = ["VA", "Music", "ERS", "PE"]
+DEFAULT_EXTERNAL_3RD_OPTIONS = list(cycle.EXTERNAL_THIRD)
+DEFAULT_EXTERNAL_4TH_OPTIONS = list(cycle.EXTERNAL_FOURTH)
 VALID_MATH_MODULES = ("", "M1", "M2", "M1>M2", "M2>M1", "Neither", "Prefer M1", "Prefer M2")
 
 # Strictly whitelisted outbound Firestore document schemas
@@ -633,7 +633,7 @@ def sanitize_public_config_doc(config: dict[str, Any]) -> dict[str, Any]:
     if raw_ext3 is None:
         raw_ext3 = config.get("external_3rd_options")
     ext3_opts = (
-        [str(s).strip()[:48] for s in raw_ext3 if str(s).strip()]
+        [str(s).strip()[:48] for s in raw_ext3 if str(s).strip() and not cycle.is_visual_arts(s)]
         if raw_ext3 is not None
         else list(DEFAULT_EXTERNAL_3RD_OPTIONS)
     )
@@ -642,7 +642,7 @@ def sanitize_public_config_doc(config: dict[str, Any]) -> dict[str, Any]:
     if raw_ext4 is None:
         raw_ext4 = config.get("external_4th_options")
     ext4_opts = (
-        [str(s).strip()[:48] for s in raw_ext4 if str(s).strip()]
+        [str(s).strip()[:48] for s in raw_ext4 if str(s).strip() and not cycle.is_visual_arts(s)]
         if raw_ext4 is not None
         else list(DEFAULT_EXTERNAL_4TH_OPTIONS)
     )
@@ -1596,6 +1596,8 @@ class LocalPortalStore:
         stu = self._require_student(student_id, email=email)
         pub = self._check_window("stage1_open", "stage1Deadline")
         subjects = normalize_offered_subjects(pub.get("offeredSubjects") or [])
+        if any(cycle.is_visual_arts(s) for s in subjects):
+            raise ValueError("Ask your teacher to update the list of school electives before submitting.")
         m = len(subjects)
         int_ranks = validate_choice_submission(payload, subjects)
 
@@ -1708,6 +1710,8 @@ class LocalPortalStore:
         backup_s = str(payload.get("backupAdd") or "").strip()[:80] or None
         drop_2 = str(payload.get("dropSubject2") or "").strip()[:80] or None
         add_2 = str(payload.get("addSubject2") or "").strip()[:80] or None
+        if any(cycle.is_visual_arts(s) for s in (add_s, backup_s, add_2)):
+            raise ValueError("Visual Arts is not currently offered.")
         raw_math_ap = str(payload.get("mathAppeal") or "").strip()[:40]
         note = str(payload.get("note") or "").strip()
 
@@ -2248,6 +2252,16 @@ def fetch_submission_status(
         class_rows.append(row)
 
     extra_ids = sorted(sid for sid in sub_by_id if sid not in roster_by_id)
+    va_review = []
+    for sid in [*submitted_ids, *extra_ids]:
+        sub = sub_by_id[sid]
+        for slot in ("3rd", "4th"):
+            if cycle.is_visual_arts(sub.get("external" + slot)):
+                st = roster_by_id.get(sid, {})
+                va_review.append({
+                    "studentId": sid, "class": st.get("class"), "num": st.get("num"),
+                    "name": st.get("name"), "slot": slot,
+                })
     total_roster = len(roster_by_id)
     total_submitted = len(submitted_ids)
 
@@ -2262,6 +2276,7 @@ def fetch_submission_status(
         "submitted_pct": round((total_submitted / total_roster) * 100.0, 1) if total_roster else 0.0,
         "by_class": class_rows,
         "missing_students": missing_students,
+        "va_review": va_review,
         "submitted_ids": submitted_ids,
         "extra_submission_ids": extra_ids,
         "appeals_count": len(appeals),
@@ -2391,7 +2406,7 @@ def pull_stage1_submissions(
             invalid_subs.append({"studentId": sid, "reason": "Not found in portal roster"})
             continue
         try:
-            cycle.validate_combination(pub_cfg, sub.get("external3rd"), sub.get("external4th"))
+            cycle.validate_combination(pub_cfg, sub.get("external3rd"), sub.get("external4th"), historical=True)
         except ValueError as exc:
             invalid_subs.append({"studentId": sid, "reason": str(exc)})
             continue
@@ -2967,6 +2982,12 @@ def parse_firebase_config_input(raw: Any) -> dict[str, str]:
     return cleaned
 
 
+def _remove_retired_external_options(settings: dict[str, Any]) -> None:
+    for key in ("external3rdOptions", "external4thOptions"):
+        if isinstance(settings.get(key), list):
+            settings[key] = [s for s in settings[key] if not cycle.is_visual_arts(s)]
+
+
 def load_local_portal_config(config_path: Path) -> dict[str, Any]:
     """Read local `.portal_config.json` safely with defaults."""
     default: dict[str, Any] = {
@@ -3003,6 +3024,7 @@ def load_local_portal_config(config_path: Path) -> dict[str, Any]:
             ] or [DEFAULT_BOOTSTRAP_ADMIN]
         if isinstance(loaded.get("portalSettings"), dict):
             out["portalSettings"].update(loaded["portalSettings"])
+            _remove_retired_external_options(out["portalSettings"])
         if loaded.get("hostingUrl"):
             out["hostingUrl"] = str(loaded["hostingUrl"]).strip()
         return out
@@ -3035,6 +3057,7 @@ def save_local_portal_config(
     if isinstance(payload.get("portalSettings"), dict):
         ps = dict(current["portalSettings"])
         ps.update(payload["portalSettings"])
+        _remove_retired_external_options(ps)
         current["portalSettings"] = ps
     if "hostingUrl" in payload:
         current["hostingUrl"] = str(payload["hostingUrl"] or "").strip()

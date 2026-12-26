@@ -1,0 +1,140 @@
+
+/* The teacher workbench is desktop-only. Keep the paper and controls in view together. */
+#s1GuidelinesPanel {
+  --guide-line: 1px solid var(--color-rule);
+  --guide-height: clamp(500px, 100vh - 280px, 1100px);
+  font-size: var(--text-sm);
+}
+.guide-bar, .guide-line, .guide-tools, .guide-tools label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+}
+.guide-bar {
+  padding-bottom: var(--space-md);
+}
+.guide-bar h2, #guideDialog h2 {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: var(--text-lg);
+  color: var(--color-field);
+}
+#guideYear { width: auto; margin-inline: 8px; }
+#guideState { margin-left: auto; }
+#guideState, #guideSource, .guide-edit p, #guideReference, .guide-subject span {
+  color: var(--color-muted);
+}
+#guideNotice {
+  background: var(--color-accent-wash);
+  padding: var(--space-sm) var(--space-md);
+  margin-bottom: var(--space-sm);
+  overflow-wrap: anywhere;
+}
+.guide-split {
+  display: grid;
+  grid-template-columns: minmax(420px, 40%) minmax(0, 1fr);
+  gap: var(--space-md);
+}
+.guide-edit, .guide-preview {
+  height: var(--guide-height);
+  border: var(--guide-line);
+  background: var(--color-surface);
+  border-radius: var(--radius-card);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+}
+#guideFields, #guidePages { overflow: auto; flex: 1; }
+#guideFields { scrollbar-gutter: stable; }
+#guideFields details { border-bottom: var(--guide-line); }
+#guideFields summary {
+  padding: 14px var(--space-md);
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--color-field);
+  cursor: pointer;
+}
+#guideFields summary:hover, #guideFields details[open] summary { background: var(--color-paper-2); }
+#guideFields details > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding: var(--space-md);
+  gap: var(--space-sm);
+}
+#guideFields table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
+#guideFields th, #guideFields td {
+  padding: 8px 4px;
+  border-bottom: var(--guide-line);
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+#guideFields thead { color: var(--color-muted); }
+#guideFields th { font-weight: 600; }
+.guide-line { justify-content: space-between; }
+.guide-field, .guide-event { display: grid; gap: 8px; min-width: 0; }
+.guide-event + .guide-event { padding-top: 14px; border-top: var(--guide-line); }
+.guide-field span { font-weight: 600; }
+.guide-datetime, .guide-subject { display: grid; gap: 8px; align-items: start; }
+.guide-datetime { grid-template-columns: minmax(0, 1fr) 144px 72px; }
+.guide-subject { grid-template-columns: minmax(0, 1fr) 60px 70px; }
+#guideFields .input, #guideFields .textarea { min-width: 0; padding-inline: 8px; }
+#guideFields .textarea { min-height: 60px; resize: vertical; padding-block: 8px; line-height: 1.45; font-family: var(--font-body); }
+#guideFields h4 { font-size: var(--text-md); color: var(--color-field); }
+.guide-review {
+  border-top: var(--guide-line);
+  padding: var(--space-sm) var(--space-md);
+  max-height: 45%;
+  overflow: auto;
+}
+.guide-review label { display: flex; align-items: start; gap: 8px; cursor: pointer; }
+#guideReview { flex: none; margin-top: 3px; accent-color: var(--color-accent); }
+#guideChecks { margin-top: var(--space-xs); color: var(--color-seal-deep); }
+#guideChecks summary { cursor: pointer; font-weight: 600; }
+#guideChecks ul { padding-left: 20px; list-style: disc; }
+#guideChecks.is-clear { color: var(--color-success); }
+#guideChecks.is-clear summary { list-style: none; cursor: default; }
+.guide-tools { padding: 10px var(--space-sm); border-bottom: var(--guide-line); }
+.guide-tools .select { font-size: var(--text-sm); }
+#guideMode { margin-left: auto; }
+#guidePages {
+  position: relative;
+  display: block;
+  padding: 16px;
+  background: var(--color-paper-3);
+}
+#guidePages svg {
+  display: block;
+  width: var(--page-width, 100%);
+  max-width: none;
+  margin: 0 auto;
+  background: white;
+  border: var(--guide-line);
+  white-space: pre;
+}
+#guidePages svg + svg { margin-top: 16px; }
+#guideDialog {
+  width: min(860px, 90vw);
+  max-height: 82vh;
+  overflow-y: auto;
+  margin: auto;
+  border: var(--guide-line);
+  border-radius: var(--radius-card);
+  padding: var(--space-lg);
+  background: var(--color-surface);
+  color: var(--color-ink);
+}
+#guideDialog::backdrop { background: rgb(6 25 46 / 42%); }
+#guideDialog .guide-line { border-bottom: var(--guide-line); padding-block: var(--space-xs); }
+#guideDialog p, #guideDialog fieldset { margin-block: var(--space-md); }
+#guideDialog legend { font-weight: 600; }
+#guideDialog fieldset { border: 0; }
+.guide-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-md); }
+.guide-two label { padding: 12px; border: var(--guide-line); cursor: pointer; }
+.guide-two label:has(:checked) { background: var(--color-accent-wash); border-color: var(--color-accent); }
+.guide-two span { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 1200px) {
+  #collectionTabs .tab-btn { padding-inline: 9px; }
+  .guide-tools { gap: 4px; padding-inline: 8px; }
+  .guide-tools .btn { padding-inline: 10px; }
+}

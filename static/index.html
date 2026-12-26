@@ -9,6 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600&family=Spectral:wght@600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="css/app.css">
+  <link rel="stylesheet" href="css/guidelines.css">
 </head>
 <body>
   <header class="app-header">
@@ -70,8 +71,45 @@
           <button id="btnS1Repeaters" class="tab-btn" type="button" role="tab" aria-controls="s1RepeatersPanel" aria-selected="false" tabindex="-1">Repeaters &amp; exclusions<span id="s1AdjustmentCount"></span></button>
           <button id="btnS1Offerings" class="tab-btn" type="button" role="tab" aria-controls="s1OfferingsPanel" aria-selected="false" tabindex="-1">Class offerings</button>
           <button id="btnReviewDemand" class="tab-btn" type="button" role="tab" aria-controls="s1PreviewSection" aria-selected="false" tabindex="-1">Demand summary</button>
+          <button id="btnGuidelines" class="tab-btn" type="button" role="tab" aria-controls="s1GuidelinesPanel" aria-selected="false" tabindex="-1">Student guidelines</button>
         </div>
       </div>
+
+      <section id="s1GuidelinesPanel" role="tabpanel" aria-labelledby="btnGuidelines" hidden>
+        <p id="guideLoading" role="status">Loading guidelines…</p>
+        <div id="guideWorkbench" hidden>
+          <div class="guide-bar">
+            <h2>F.4 subject selection</h2>
+            <select aria-label="Selection year" id="guideYear" class="select"></select>
+            <span id="guideSource"></span>
+            <span id="guideState" role="status"></span>
+            <button type="button" class="btn btn--sm btn--ghost" id="guideHistory">History</button>
+            <button type="button" class="btn btn--sm" id="guideSave">Save locally</button>
+            <button type="button" class="btn btn--sm btn--primary" id="guideSync">Save &amp; sync</button>
+          </div>
+          <p role="status" id="guideNotice" hidden></p>
+          <div class="guide-split">
+            <div class="guide-edit">
+              <div id="guideFields"></div>
+              <div class="guide-review">
+                <label><input id="guideReview" type="checkbox"> I’ve checked the dates, wording and timetable for this year.</label>
+                <details id="guideChecks"><summary></summary><ul></ul></details>
+              </div>
+            </div>
+            <section class="guide-preview" aria-label="Guideline preview">
+              <div class="guide-tools">
+                <label>Page <select class="select select--sm" id="guidePage"><option>1</option><option>2</option></select> of 2</label>
+                <select class="select select--sm" aria-label="Preview size" id="guideZoom"><option value="100">Fit width</option><option value="125">125%</option><option value="150">150%</option></select>
+                <select class="select select--sm" aria-label="Download type" id="guideMode"><option value="draft">Draft</option><option value="final" disabled>Final</option></select>
+                <button class="btn btn--sm" id="guideWord" type="button" disabled>Word</button>
+                <button class="btn btn--sm" id="guidePdf" type="button" disabled>PDF</button>
+              </div>
+              <div id="guidePages" tabindex="0" role="region" aria-label="Two A4 pages"></div>
+            </section>
+          </div>
+        </div>
+        <dialog id="guideDialog" aria-labelledby="guideDialogTitle"></dialog>
+      </section>
 
       <section id="s1FilePanel" class="setup-panel choices-source" role="tabpanel" aria-labelledby="btnSourceFile" hidden>
         <h2>Import student choices</h2>
@@ -206,6 +244,7 @@
 
           <!-- Live Progress KPIs -->
           <div id="portalKpiRow" class="kpi-row kpi-row--five"></div>
+          <details id="portalVaReview" class="disclosure" hidden></details>
 
           <!-- Per-Class Progress + Missing Students -->
           <div class="portal-progress-grid">
@@ -487,7 +526,7 @@
             </div>
             <div class="field field--flex">
               <label class="field__label" for="portalExt4Input">External 4th</label>
-              <input id="portalExt4Input" class="input" type="text" value="VA, Music, ERS, PE">
+              <input id="portalExt4Input" class="input" type="text" value="Music, ERS, PE">
             </div>
           </div>
 
@@ -542,6 +581,7 @@
 
         <!-- Populated choice & demand summary -->
         <div id="s1DemandContent" class="source-pane" hidden>
+          <details id="cohortVaReview" class="disclosure" hidden></details>
           <div id="s1ChoiceKpiRow" class="kpi-row kpi-row--five"></div>
 
           <div class="s1-demand-grid">

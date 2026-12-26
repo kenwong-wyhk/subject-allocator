@@ -78,7 +78,18 @@ module.exports = async function annualSelection(page, advance) {
   await page.waitForSelector('#globalAlertMessage:has-text("could not confirm")');
   assert.equal(writes, 1);
   assert.ok(await page.isHidden("#portalFeedbackBox"));
+  // A retired external option should prompt review only for affected receipts.
+  await page.route("**/api/portal/status", async route => {
+    const response = await route.fetch();
+    const status = await response.json();
+    status.va_review = [{ studentId: "260001", class: "3A", num: 1, name: "Student 1", slot: "4th" }];
+    await route.fulfill({ response, json: status });
+  }, { times: 1 });
   await action("portal/status", () => click("#btnPortalRefreshStatus"));
+  await click("#portalVaReview summary");
+  assert.match(await page.innerText("#portalVaReview li"), /3A.*Student 1.*260001.*4th/);
+  await action("portal/status", () => click("#btnPortalRefreshStatus"));
+  await page.waitForSelector("#portalVaReview", { state: "hidden" });
   assert.deepEqual(await dates(), entered);
   await page.unroute("**/api/portal/push-config");
   await page.fill("#portalAnnouncementInput", "Submit mock choices by Friday");
@@ -196,9 +207,10 @@ module.exports = async function annualSelection(page, advance) {
   await student.selectOption("#electiveCombination", "fourth");
   await checkPrimary(3);
   assert.deepEqual(await ranking(), original);
-  await student.selectOption("#ext4Select", "VA");
+  assert.equal(await student.locator('#ext4Select option[value="VA"]').count(), 0);
+  await student.selectOption("#ext4Select", "ERS");
   await submit();
-  assert.match(await student.innerText("#s1ReceiptMeta"), /VA/);
+  assert.match(await student.innerText("#s1ReceiptMeta"), /ERS/);
   // A reset is local until the next submission. Preserve the saved receipt.
   await student.click("#btnResetDefaultOrder");
   await checkReset(originalMath);
@@ -206,7 +218,7 @@ module.exports = async function annualSelection(page, advance) {
   await student.reload();
   await student.waitForSelector("#electiveCombination");
   await checkReset(originalMath);
-  assert.match(await student.innerText("#s1ReceiptMeta"), /VA/);
+  assert.match(await student.innerText("#s1ReceiptMeta"), /ERS/);
   for (const id of ["260002", "260003"]) {
     const reply = await page.request.post("/api/student-portal/submit-stage1", {
       data: { student_id: id, phase: "form_a", schoolYear, parentDiscussed: true,
@@ -320,9 +332,12 @@ module.exports = async function annualSelection(page, advance) {
   await view.waitForSelector("#resultsPanel");
   assert.ok(await view.isHidden("#appealPanel"));
   assert.match(await view.innerText("#phaseGuidance"), /Appeals open on 15 Jul.*14:30 HKT/);
+  assert.doesNotMatch(await view.innerText("#phaseGuidance"), /discuss/i);
   await advance("2027-07-15T14:30:00+08:00");
   await view.evaluate(() => window.dispatchEvent(new Event("focus")));
   await view.waitForSelector("#appealPanel");
+  assert.doesNotMatch(await view.innerText("#phaseGuidance"), /discuss/i);
+  assert.match(await view.innerText("#phaseGuidance"), /submit an appeal/);
   await click("#btnStage4");
   await action("stage2/solve", () => click("#btnS2RunOptimize"));
   await click("#btnProceedStage5");

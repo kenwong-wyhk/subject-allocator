@@ -1262,15 +1262,15 @@ class TestFirebaseProjectConfigAndRules(unittest.TestCase):
         self.assertIn("d.note is string", rules)
         self.assertIn("d.note.trim().size() > 0", rules)
         self.assertIn("d.note.size() <= 300", rules)
-        # Dynamic validation against publicConfig().offeredSubjects (no hardcoded 10 or 'VA')
+        # Dynamic ranks, with retirement also enforced against stale settings.
         self.assertIn("let offered = publicConfig().offeredSubjects;", rules)
         self.assertIn("d.ranks.size() == offered.size()", rules)
         self.assertIn("function isOfferedAppealAdd(val, offered)", rules)
         self.assertIn("isOfferedAppealAdd(d.addSubject, offered)", rules)
         self.assertIn("d.backupAdd in offered", rules)
         self.assertIn("isOfferedAppealAdd(d.addSubject2, offered)", rules)
-        self.assertNotIn("'VA'", rules)
-        self.assertNotIn('"VA"', rules)
+        self.assertIn("!offered.hasAny(['VA', 'Visual Arts', 'Visual Art'])", rules)
+        self.assertIn("offeredSubjects.removeAll(['VA', 'Visual Arts', 'Visual Art'])", rules)
 
         # Verify each sensitive collection enforces `allow list: if isTeacher();`
         for col_match in (
@@ -1544,10 +1544,10 @@ console.log("NODE_PRIMARY_HIGHLIGHT_OK");
 
         store.student_submit_stage1(
             "260001",
-            {"ranks": [1, 2, 3, 4, 5], "external3rd": "None", "external4th": "VA"},
+            {"ranks": [1, 2, 3, 4, 5], "external3rd": "None", "external4th": "ERS"},
         )
         logs = sorted(store.list_docs("auditLogs"), key=lambda x: x["createdAt"])
-        self.assertIn("Top 3 in-school: Phy, Chem, Bio | Ext4: VA", logs[-1]["summary"])
+        self.assertIn("Top 3 in-school: Phy, Chem, Bio | Ext4: ERS", logs[-1]["summary"])
 
         # 2. Static markup, CSS classes, and interactive event wiring checks
         stu_html = (REPO_ROOT / "firebase" / "public" / "index.html").read_text(encoding="utf-8")
@@ -1637,7 +1637,7 @@ class TestOfferedSubjectsExclusionSync(unittest.TestCase):
 
         try:
             # 1. Fresh server startup leaves LocalPortalStore empty until explicitly seeded;
-            # default portalSettings.offeredSubjects excludes VA while keeping VA in External 4th
+            # New settings exclude VA from both main and external options.
             self.assertFalse(store.is_initialized)
             cfg_empty = get_json("/api/portal/config")
             self.assertEqual(cfg_empty["simulatorRosterCount"], 0)
@@ -1645,8 +1645,8 @@ class TestOfferedSubjectsExclusionSync(unittest.TestCase):
             self.assertEqual(cfg_empty["portalSettings"]["offeredSubjects"], self.OFFERED_9)
             self.assertEqual(DEFAULT_OFFERED_SUBJECTS, self.OFFERED_9)
             self.assertNotIn("VA", cfg_empty["portalSettings"]["offeredSubjects"])
-            self.assertIn("VA", cfg_empty["portalSettings"]["external4thOptions"])
-            self.assertEqual(DEFAULT_EXTERNAL_4TH_OPTIONS, ["VA", "Music", "ERS", "PE"])
+            self.assertNotIn("VA", cfg_empty["portalSettings"]["external4thOptions"])
+            self.assertEqual(DEFAULT_EXTERNAL_4TH_OPTIONS, ["Music", "ERS", "PE"])
             self.assertEqual(
                 sanitize_public_config_doc({"stage": "stage1_open"})["offeredSubjects"],
                 self.OFFERED_9,
@@ -1663,13 +1663,13 @@ class TestOfferedSubjectsExclusionSync(unittest.TestCase):
             self.assertEqual(cfg_resp["simulatorOfferedSubjects"], self.OFFERED_9)
             self.assertNotIn("VA", cfg_resp["simulatorOfferedSubjects"])
 
-            # /api/student-portal/me excludes VA from offeredSubjects by default, keeping VA in External 4th
+            # Student settings also exclude VA from external options.
             picker = get_json("/api/student-portal/roster-picker")
             st0 = picker["students"][0]
             sid = st0["studentId"]
             me_default = get_json(f"/api/student-portal/me?student_id={sid}")
             self.assertEqual(me_default["config"]["offeredSubjects"], self.OFFERED_9)
-            self.assertIn("VA", me_default["config"]["external4thOptions"])
+            self.assertNotIn("VA", me_default["config"]["external4thOptions"])
 
             # Save a dummy Firebase config to ensure local-offered-subjects NEVER attempts remote network calls
             post_json(
@@ -1680,7 +1680,8 @@ class TestOfferedSubjectsExclusionSync(unittest.TestCase):
                 },
             )
 
-            # 2. Explicitly enable VA = 1, then submit a 10-subject ranking where VA is 2nd
+            # 2. Simulate an old ten-subject list. New choices must be blocked
+            # while a previously saved ranking remains readable.
             status_en, en_res = post_json(
                 "/api/portal/local-offered-subjects",
                 {"offeredSubjects": self.ALL_10},
@@ -1688,10 +1689,16 @@ class TestOfferedSubjectsExclusionSync(unittest.TestCase):
             self.assertEqual(status_en, 200)
             self.assertEqual(en_res["offeredSubjects"], self.ALL_10)
             old_ranks = [3, 5, 10, 1, 6, 7, 8, 9, 4, 2]  # Econ=1, VA=2, Phy=3, ..., Bio=10
-            post_json(
-                "/api/student-portal/submit-stage1",
-                {"student_id": sid, "email": st0["email"], "ranks": old_ranks, "mathModule": "M1"},
-            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                post_json(
+                    "/api/student-portal/submit-stage1",
+                    {"student_id": sid, "email": st0["email"], "ranks": old_ranks, "mathModule": "M1"},
+                )
+            self.assertEqual(ctx.exception.code, 400)
+            ctx.exception.close()
+            store.patch_doc(f"submissions/{sid}", {
+                "studentId": sid, "email": st0["email"], "ranks": old_ranks, "mathModule": "M1",
+            })
 
             # 3. Setting VA = 0 via /api/portal/local-offered-subjects updates local store & shifts relative ranks
             status, sync_res = post_json(
@@ -1764,14 +1771,14 @@ class TestOfferedSubjectsExclusionSync(unittest.TestCase):
             self.assertEqual(seeded["submitted_count"], len(orig["students"]))
             self.assertEqual(seeded["config"]["offeredSubjects"], self.OFFERED_9)
 
-            # Student submits an updated 9-subject ranking with VA as External 4th
+            # Student submits an updated 9-subject ranking with ERS as External 4th
             first_stu = orig["students"][0]
             post_json(
                 "/api/student-portal/submit-stage1",
                 {
                     "student_id": first_stu["id_str"],
                     "ranks": [2, 4, 9, 1, 5, 6, 7, 8, 3],
-                    "external4th": "VA",
+                    "external4th": "ERS",
                 },
             )
 
@@ -1785,7 +1792,7 @@ class TestOfferedSubjectsExclusionSync(unittest.TestCase):
             self.assertEqual(cohort9["subjects"], self.OFFERED_9)
             self.assertNotIn("VA", cohort9["subjects"])
             self.assertEqual(cohort9["validation"]["error_count"], 0)
-            self.assertIn("VA", cohort9["students"][0]["external_4th"])
+            self.assertIn("ERS", cohort9["students"][0]["external_4th"])
 
             order9 = parse_allocation_order(
                 order_bytes,
@@ -1826,7 +1833,7 @@ class TestOfferedSubjectsExclusionSync(unittest.TestCase):
             push_portal_config(store2, {"schoolYear": "2026-2027", "offeredSubjects": self.ALL_10, "stage": "stage1_open"})
             push_roster(store2, orig["students"][:6])
             for st in orig["students"][:6]:
-                store2.student_submit_stage1(st["id_str"], {"ranks": st["ranks"]})
+                store2.patch_doc(f"submissions/{st['id_str']}", {"studentId": st["id_str"], "ranks": st["ranks"]})
             pulled_filtered = pull_stage1_submissions(store2, subjects=self.OFFERED_9)
             self.assertEqual(pulled_filtered["submitted_count"], 6)
             self.assertEqual(pulled_filtered["cohort"]["subjects"], self.OFFERED_9)
@@ -1923,7 +1930,7 @@ assert.equal(classifyRankRow(2, top2Info.primaryCount).isPrimary, true);
 assert.equal(classifyRankRow(3, top2Info.primaryCount).isReserve, true);
 
 // 4. Stage 2 appeal Add dropdown excludes 0-class VA and student's held Round 1 subjects
-const appealFull = getAppealAddOptions(offered9, ["Phy", "Chem", "Bio"], false);
+const appealFull = getAppealAddOptions(all10, ["Phy", "Chem", "Bio"], false);
 assert.ok(!appealFull.subjects.includes("VA"));
 assert.ok(!appealFull.subjects.includes("Phy"));
 assert.deepEqual(appealFull.subjects, ["Econ", "BAFS", "Geog", "Hist", "C.Hist", "ICT"]);

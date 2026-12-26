@@ -361,7 +361,7 @@ function getStage1OfferedSubjects() {
   if (!Array.isArray(state.subjectsConfig) || state.subjectsConfig.length === 0) {
     return null;
   }
-  return deriveOfferedSubjects(state.subjectsConfig, []);
+  return deriveOfferedSubjects(state.subjectsConfig, []).filter(s => !isDefaultZeroClassSubject(s));
 }
 
 function broadcastPortalChange(reason = "update", extra = {}) {
@@ -624,6 +624,26 @@ function closePortalSettingsModal() {
   if ($("btnStagePortal")) $("btnStagePortal").setAttribute("aria-expanded", "false");
 }
 
+let guidelines;
+async function showGuidelines() {
+  try {
+    const { createGuidelines } = await import("./guidelines.js");
+    if (!state.portal.loadedOnce) await loadPortalLocalConfig();
+    guidelines ??= createGuidelines({
+      context: () => ({
+        target: state.portal.target,
+        project_id: state.portal.target === "firebase" ? state.portal.localConfig?.firebaseConfig?.projectId : "",
+        year: state.portal.status?.config?.schoolYear || $("portalYearInput").value.trim() || "2026-2027",
+      }),
+      getPortalRequestAuth, escapeHtml, openPortal: () => selectCollectionTab("btnSourcePortal", true),
+    });
+    await guidelines.open();
+  } catch (err) {
+    $("guideLoading").textContent = err.message;
+    $("guideLoading").hidden = false;
+  }
+}
+
 function selectCollectionTab(id, focus = false) {
   for (const tab of $("collectionTabs").querySelectorAll('[role="tab"]')) {
     const selected = tab.id === id;
@@ -632,6 +652,7 @@ function selectCollectionTab(id, focus = false) {
     $(tab.getAttribute("aria-controls")).hidden = !selected;
   }
   if (focus) $(id).focus();
+  if (id === "btnGuidelines") showGuidelines();
   if (id === "btnSourcePortal") {
     refreshPortalBridgeUI();
     if (!state.portal.loadedOnce) {
@@ -2261,6 +2282,12 @@ function handleSaveF4Repeater() {
   const ext4Raw = $("f4Ext4Input").value.trim();
   const ext3 = ext3Raw ? ext3Raw.split(/[,;]+/).map((x) => x.trim()).filter(Boolean) : [];
   const ext4 = ext4Raw ? ext4Raw.split(/[,;]+/).map((x) => x.trim()).filter(Boolean) : [];
+  if (ext3.some(isDefaultZeroClassSubject) || ext4.some(isDefaultZeroClassSubject)) {
+    helper.classList.add("field__helper--error");
+    helper.textContent = "Visual Arts is no longer available. Choose another external elective.";
+    $(ext3.some(isDefaultZeroClassSubject) ? "f4Ext3Input" : "f4Ext4Input").focus();
+    return;
+  }
   const f4Math = $("f4MathModuleSelect")
     ? normalizeMathChoiceClient($("f4MathModuleSelect").value)
     : "";
@@ -2764,11 +2791,28 @@ function renderS1OfferingsSummaryMeta() {
     `<span class="tag">${seatTxt} seats</span>`,
     `<span class="tag">M1 ${state.m1Cap}, M2 ${state.m2Cap}</span>`,
   ];
-  tags.push('<span class="tag">VA · external fourth elective only</span>');
   if (offSubjs.length > 0) {
     tags.push(`<span class="tag tag--off">${escapeHtml(offSubjs.join(", "))} off</span>`);
   }
   el.innerHTML = tags.join("");
+}
+
+function renderVaReview(container, rows = []) {
+  container.hidden = rows.length === 0;
+  container.replaceChildren();
+  if (container.hidden) return;
+  const summary = document.createElement("summary");
+  summary.textContent = `Review ${rows.length} saved Visual Arts choice${rows.length === 1 ? "" : "s"}`;
+  const hint = document.createElement("p");
+  hint.textContent = "Visual Arts is no longer offered. These choices are unchanged. Check with each student before allocating.";
+  const list = document.createElement("ul");
+  for (const row of rows) {
+    const item = document.createElement("li");
+    item.textContent = [row.class, row.num && `#${row.num}`, row.name, row.studentId, `External ${row.slot}`]
+      .filter(Boolean).join(" · ");
+    list.append(item);
+  }
+  container.append(summary, hint, list);
 }
 
 function renderS1DemandSummary() {
@@ -2809,6 +2853,7 @@ function renderS1DemandSummary() {
   let m2Bak = 0;
   const ext3Counts = {};
   const ext4Counts = {};
+  const vaReview = [];
   let ext3Students = 0;
   let ext4Students = 0;
 
@@ -2826,6 +2871,11 @@ function renderS1DemandSummary() {
     }
     const e3 = Array.isArray(st.external_3rd) ? st.external_3rd.filter(Boolean) : [];
     const e4 = Array.isArray(st.external_4th) ? st.external_4th.filter(Boolean) : [];
+    for (const [slot, choices] of [["3rd", e3], ["4th", e4]]) {
+      if (choices.some(isDefaultZeroClassSubject)) {
+        vaReview.push({ ...st, studentId: st.id_str, slot });
+      }
+    }
     if (e3.length > 0) {
       ext3Students += 1;
       e3.forEach((s) => { ext3Counts[s] = (ext3Counts[s] || 0) + 1; });
@@ -2838,6 +2888,7 @@ function renderS1DemandSummary() {
 
   const maxSeats = state.subjectsConfig.reduce((acc, sc) => acc + sc.max_classes * sc.max_class_size, 0);
   const offSubjs = state.subjectsConfig.filter((sc) => sc.max_classes === 0 && !isDefaultZeroClassSubject(sc.subject)).map((sc) => sc.subject);
+  renderVaReview($("cohortVaReview"), vaReview);
   const kpiEl = $("s1ChoiceKpiRow");
   if (kpiEl) {
     const seatDetail = maxSeats < neededSeats ? `Short ${neededSeats - maxSeats}` : `${maxSeats - neededSeats} spare`;
@@ -6420,6 +6471,7 @@ function setPortalTarget(target) {
     state.stage5.publishedSource = null;
     clearPortalFeedback();
     $("portalKpiRow").replaceChildren();
+    renderVaReview($("portalVaReview"));
     $("portalMissingBody").replaceChildren();
     $("portalMissingCountTag").hidden = true;
     $("btnPortalCopyMissingEmails").disabled = true;
@@ -6433,6 +6485,7 @@ function setPortalTarget(target) {
     resetNotices();
   }
   state.portal.target = next;
+  if (changed && guidelines && !$("s1GuidelinesPanel").hidden) showGuidelines();
   if (changed) renderSchoolRelease();
   const isFb = state.portal.target === "firebase";
   $("btnPortalTargetSim").setAttribute("aria-pressed", String(!isFb));
@@ -6776,6 +6829,7 @@ function collectPortalSettingsFromForm() {
 function applyPortalConfigToForm(cfg) {
   if (!cfg) return;
   state.portal.localConfig = cfg;
+  if (guidelines && !$("s1GuidelinesPanel").hidden) showGuidelines();
   const fb = cfg.firebaseConfig || {};
   if (Object.keys(fb).length > 0) {
     $("portalConfigInput").value = JSON.stringify(fb, null, 2);
@@ -6802,10 +6856,10 @@ function applyPortalConfigToForm(cfg) {
     $("portalSubjectsInput").value = DEFAULT_OFFERED_SUBJECTS.join(", ");
   }
   if (Array.isArray(ps.external3rdOptions)) {
-    $("portalExt3Input").value = ps.external3rdOptions.join(", ");
+    $("portalExt3Input").value = ps.external3rdOptions.filter(s => !isDefaultZeroClassSubject(s)).join(", ");
   }
   if (Array.isArray(ps.external4thOptions)) {
-    $("portalExt4Input").value = ps.external4thOptions.join(", ");
+    $("portalExt4Input").value = ps.external4thOptions.filter(s => !isDefaultZeroClassSubject(s)).join(", ");
   }
   $("portalAskMathCheck").checked = ps.askMathModule !== false;
   if ($("portalM1CapInput")) {
@@ -7060,6 +7114,7 @@ function renderPortalStatus(data, statusTarget = state.portal.target) {
     </div>
   `;
 
+  renderVaReview($("portalVaReview"), data.va_review);
   const classBody = $("portalClassProgressBody");
   if (!data.by_class || data.by_class.length === 0) {
     classBody.innerHTML = `<tr><td colspan="4" class="muted-cell">No roster loaded.</td></tr>`;
@@ -9089,7 +9144,7 @@ function init() {
       setMathCapSynced("m1", DEFAULT_MATH_CAP);
       setMathCapSynced("m2", DEFAULT_MATH_CAP);
       $("portalExt3Input").value = "Music, ERS, PE";
-      $("portalExt4Input").value = "VA, Music, ERS, PE";
+      $("portalExt4Input").value = "Music, ERS, PE";
       renderBlockNameInputs();
     }
     if (state.results) setStage1ResultsStale(true);
@@ -9386,6 +9441,9 @@ function init() {
   setActiveStage(state.activeStage, false);
   initDeadlines();
   initWorkfiles();
+  if (new URLSearchParams(window.location.search).get("tab") === "guidelines") {
+    selectCollectionTab("btnGuidelines");
+  }
   if (state.portal.openOnInit) {
     state.portal.openOnInit = false;
     openPortalSettingsModal();

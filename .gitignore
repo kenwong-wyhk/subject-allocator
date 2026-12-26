@@ -13,6 +13,7 @@ __pycache__/
 .hallmark/*.png
 allocation_output/
 portal_backups/
+guideline_archive/
 *.allocator.json
 Committee_*_Audit_*.xlsx
 .portal_config.json

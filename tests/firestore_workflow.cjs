@@ -88,11 +88,11 @@ module.exports = async function firestoreWorkflow(page, host, annualConfig) {
   await open("#stage1Panel");
   await page.selectOption("#mathModuleSelect", "M1");
   await page.selectOption("#ext3Select", "Music");
-  await page.selectOption("#ext4Select", "VA");
+  await page.selectOption("#ext4Select", "ERS");
   await page.locator('.rank-row[data-index="0"]').dragTo(page.locator('.rank-row[data-index="1"]'));
   await open("#stage1Panel");
   assert.equal(await page.inputValue("#mathModuleSelect"), "M1");
-  assert.equal(await page.inputValue("#ext4Select"), "VA");
+  assert.equal(await page.inputValue("#ext4Select"), "ERS");
   assert.ok(!await page.isChecked("#s1ParentDiscussedCheck"));
   await page.check("#s1ParentDiscussedCheck");
   await save("#btnSubmitStage1", "#stage1Panel");
@@ -110,7 +110,7 @@ module.exports = async function firestoreWorkflow(page, host, annualConfig) {
       try {
         await sdk.setDoc(sdk.doc(db, "submissions", target), {
           studentId: target, email, ranks: Array.from({ length: n }, (_, i) => n - i),
-          mathModule: "M1>M2", external3rd: "Music", external4th: "VA", parentDiscussed: true,
+          mathModule: "M1>M2", external3rd: "Music", external4th: "ERS", parentDiscussed: true,
           submittedAt: sdk.serverTimestamp(), updatedAt: sdk.serverTimestamp(), ...overrides,
         });
         return "ok";
@@ -130,7 +130,8 @@ module.exports = async function firestoreWorkflow(page, host, annualConfig) {
   for (const last of [0, 19, 21, 19.5, "20", null]) {
     assert.equal(await submit(20, { ranks: [...valid.slice(0, -1), last] }), "permission-denied");
   }
-  for (const override of [{ parentDiscussed: false }, { mathModule: "Other" }, { extra: 1 }]) {
+  for (const override of [{ parentDiscussed: false }, { mathModule: "Other" }, { extra: 1 },
+    { external3rd: "VA" }, { external4th: "VA" }]) {
     assert.equal(await submit(20, override), "permission-denied");
   }
   assert.equal(await submit(19), "permission-denied");
@@ -183,6 +184,45 @@ module.exports = async function firestoreWorkflow(page, host, annualConfig) {
     const legacy = { ...annualConfig };
     delete legacy.announcementPhase;
     permissions.legacy = await attempt(() => sdk.setDoc(ref, legacy));
+
+    // Annual drafts are private to the committee. A stale write, a skipped
+    // revision, or a partial commit must never damage the existing snapshot.
+    const year = annualConfig.schoolYear;
+    const head = (client, y = year) => sdk.doc(client, "guidelines", y);
+    const history = client => sdk.collection(head(client), "versions");
+    const revision = (client, n) => sdk.doc(history(client), String(n));
+    const save = (client, version, patch = {}, pathYear = year, differentCopy = false) => attempt(() => {
+      const batch = sdk.writeBatch(client);
+      const data = { version, savedAt: sdk.serverTimestamp(), payload: JSON.stringify({ note: "Draft " + version }), ...patch };
+      const current = head(client, pathYear);
+      batch.set(current, data);
+      batch.set(sdk.doc(current, "versions", String(version)), differentCopy ? { ...data, payload: "{}" } : data);
+      return batch.commit();
+    });
+    const guides = {
+      studentWrite: await save(db, 1),
+      wrongYear: await save(teacher, 1, {}, "2026-2028"),
+      first: await save(teacher, 1),
+      studentHead: await attempt(() => sdk.getDocFromServer(head(db))),
+      studentHistory: await attempt(() => sdk.getDocsFromServer(history(db))),
+      studentRevision: await attempt(() => sdk.getDocFromServer(revision(db, 1))),
+      editHistory: await attempt(() => sdk.updateDoc(revision(teacher, 1), { payload: "{}" })),
+      deleteHistory: await attempt(() => sdk.deleteDoc(revision(teacher, 1))),
+      deleteHead: await attempt(() => sdk.deleteDoc(head(teacher))),
+      skipped: await save(teacher, 3),
+      stale: await save(teacher, 1),
+      oversized: await save(teacher, 2, { payload: "x".repeat(125001) }),
+      backdated: await save(teacher, 2, { savedAt: new Date(0) }),
+      invalidType: await save(teacher, 2, { payload: {} }),
+      extraField: await save(teacher, 2, { marks: 99 }),
+      mismatch: await save(teacher, 2, {}, year, true),
+      headOnly: await attempt(() => sdk.setDoc(head(teacher), { version: 2, savedAt: sdk.serverTimestamp(), payload: "{}" })),
+      versionOnly: await attempt(() => sdk.setDoc(revision(teacher, 2), { version: 2, savedAt: sdk.serverTimestamp(), payload: "{}" })),
+      second: await save(teacher, 2),
+      saved: (await sdk.getDocFromServer(head(teacher))).data().version,
+      original: (await sdk.getDocFromServer(revision(teacher, 1))).data().payload,
+      count: (await sdk.getDocsFromServer(history(teacher))).size,
+    };
     const saveHistory = ranks => attempt(() => sdk.setDoc(sdk.doc(teacher, "submissions", other), {
       studentId: other, email: "s" + other + "@wahyan.edu.hk", ranks, submittedAt: sdk.serverTimestamp(),
     }));
@@ -194,7 +234,7 @@ module.exports = async function firestoreWorkflow(page, host, annualConfig) {
       await attempt(() => sdk.getDocs(sdk.collection(db, "submissions"))),
     ];
     await sdk.terminate(teacher);
-    return { results, permissions, sameDates, savedPhase: saved.announcementPhase };
+    return { results, permissions, sameDates, savedPhase: saved.announcementPhase, guides };
   }, { host, staff, id, annualConfig });
   assert.deepEqual(teacherResults.permissions, {
     desktop: "ok", beforeMockPublication: "ok", mockResults: "ok", officialChoices: "ok",
@@ -204,6 +244,15 @@ module.exports = async function firestoreWorkflow(page, host, annualConfig) {
   });
   assert.equal(teacherResults.savedPhase, "completed");
   assert.ok(teacherResults.sameDates);
+  const denied = "permission-denied";
+  assert.deepEqual(teacherResults.guides, {
+    studentWrite: denied, wrongYear: denied, first: "ok", studentHead: denied, studentHistory: denied,
+    studentRevision: denied, editHistory: denied, deleteHistory: denied, deleteHead: denied, skipped: denied,
+    stale: denied, oversized: denied, backdated: denied, invalidType: denied, extraField: denied,
+    mismatch: denied, headOnly: denied, versionOnly: denied, second: "ok", saved: 2,
+    original: JSON.stringify({ note: "Draft 1" }), count: 2,
+  });
+  console.log("Teacher-only guideline history and conflict protection passed.");
   assert.deepEqual(teacherResults.results, ["ok", "ok", "permission-denied", "permission-denied", "permission-denied"]);
   console.log("Teacher notice permissions, legacy settings and all six dates passed.");
 
@@ -242,6 +291,7 @@ module.exports = async function firestoreWorkflow(page, host, annualConfig) {
     const at = minutes => new Date(Date.now() + minutes * 60000);
     return write("config/public", {
       ...seed.config, stage, mockOpens: at(upcoming && stage === "form_a" ? 5 : -60), stage1Deadline: at(may ? -35 : 10),
+      external4thOptions: ["VA", "Music", "ERS", "PE"], // Previous year's settings
       officialOpens: at(may ? -15 : 20), officialDeadline: at(expired ? -5 : 30), stage2Deadline: at(60),
       ...(stage === "allocated" ? { appealOpens: at(upcoming ? 10 : -2) } : {}),
     });
@@ -289,11 +339,29 @@ module.exports = async function firestoreWorkflow(page, host, annualConfig) {
   assert.equal(await page.inputValue("#electiveCombination"), "main");
   assert.equal(await page.isChecked("#s1ParentDiscussedCheck"), false);
   await page.selectOption("#electiveCombination", "fourth");
-  await page.selectOption("#ext4Select", "VA");
+  assert.equal(await page.locator('#ext4Select option[value="VA"]').count(), 0);
+  await page.selectOption("#ext4Select", "ERS");
   await page.check("#s1ParentDiscussedCheck");
   await save("#btnSubmitStage1", "#stage1Panel");
+  const submitted = await readForm("formB");
+  assert.equal(submitted.fields.external4th.stringValue, "ERS");
+  // Replay a receipt predating retirement and check that the student can
+  // still see it, but cannot make a new VA selection in this window.
+  const rejected = await page.evaluate(async ({ prefix, id }) => {
+    const { sdk, db } = window.emulatorTest;
+    const ref = sdk.doc(db, prefix + "formB", id);
+    try {
+      await sdk.updateDoc(ref, { external4th: "VA", updatedAt: sdk.serverTimestamp() });
+      return "allowed";
+    } catch (err) { return err.code; }
+  }, { prefix, id });
+  assert.equal(rejected, "permission-denied");
+  assert.deepEqual(await readForm("formB"), submitted);
+  const legacy = await api.patch(base + prefix + "formB/" + id, {
+    headers, data: { fields: { ...submitted.fields, external4th: value("VA") } }, maxRedirects: 0,
+  });
+  assert.ok(legacy.ok(), await legacy.text());
   const may = await readForm("formB");
-  assert.equal(may.fields.external4th.stringValue, "VA");
   assert.deepEqual(await readForm("formA"), mock);
   await schedule("mock_results", true, true);
   const blocked = await page.evaluate(async ({ prefix, id }) => {
@@ -311,6 +379,8 @@ module.exports = async function firestoreWorkflow(page, host, annualConfig) {
   await configure("amendment");
   await open("#stage1Panel");
   assert.equal(await page.inputValue("#ext4Select"), "VA");
+  assert.equal(await page.locator('#ext4Select option[value="VA"]:disabled').count(), 1);
+  assert.match(await page.innerText("#s1ReceiptMeta"), /VA/);
   assert.equal(await page.isChecked("#s1ParentDiscussedCheck"), false);
   await page.selectOption("#electiveCombination", "main");
   await page.check("#s1ParentDiscussedCheck");
@@ -333,7 +403,7 @@ module.exports = async function firestoreWorkflow(page, host, annualConfig) {
     return [
       await submit(prefix + "formB", {}),
       await submit(prefix + "amendments", { external3rd: "VA" }),
-      await submit(prefix + "amendments", { external3rd: "Music", external4th: "VA" }),
+      await submit(prefix + "amendments", { external3rd: "Music", external4th: "PE" }),
       await submit("selection/2030-2031/amendments", {}),
     ];
   }, { prefix, id });

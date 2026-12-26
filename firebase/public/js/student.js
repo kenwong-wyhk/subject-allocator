@@ -16,8 +16,8 @@ const SCHOOL_PHASES = {
   mock_results: ["round1_published", "Mock results", "This timetable uses mid-year results. It does not reserve places."],
   form_b: ["stage1_open", "Official choices"],
   amendment: ["stage1_open", "Amend choices", "Your existing ranking remains valid unless you submit a change."],
-  allocated: ["round1_published", "July allocation", "Discuss your timetable with your parents and form teacher."],
-  form_c: ["stage2_open", "July allocation and appeals", "Discuss the result with your parents and form teacher. If you need a change, submit an appeal below. Your current allocation stands until a change is confirmed."],
+  allocated: ["round1_published", "July allocation", "Check your allocated subjects below."],
+  form_c: ["stage2_open", "July allocation and appeals", "If you need a change, submit an appeal below. Your current allocation stands until a change is confirmed."],
   completed: ["final_published", "Confirmed allocation", "The school has completed its review of subject changes."],
 };
 
@@ -1001,6 +1001,10 @@ function renderWorkspace(options = {}) {
   const phase = cfg.upcoming ? ["closed", "Mock choices", "You can rank your subjects from " + formatScheduleTime(cfg.mockOpens) + "."] : SCHOOL_PHASES[cfg.phase];
   $("stageBannerTitle").textContent = phase?.[1] || STAGE_TITLES[stage] || STAGE_TITLES.closed;
   const missingOriginal = cfg.phase === "amendment" && !state.submission;
+  // Numeric ranks in older files refer to the original list. Never drop an
+  // entry on the client and silently shift the meaning of a student's ranks.
+  const retiredMain = stage === "stage1_open" && normalizeOfferedSubjects(cfg.offeredSubjects).some(isVisualArts);
+  if (retiredMain) pillEl.textContent = "Locked";
   if ($("phaseGuidance")) {
     $("phaseGuidance").hidden = !phase?.[2];
     $("phaseGuidance").textContent = missingOriginal
@@ -1017,6 +1021,10 @@ function renderWorkspace(options = {}) {
     }
   }
 
+  if (retiredMain) {
+    $("phaseGuidance").hidden = false;
+    $("phaseGuidance").textContent = "Ask your teacher to update the list of school electives before submitting.";
+  }
   const ann = String(cfg.announcement || "").trim();
   $("stageAnnouncement").textContent = ann;
   $("stageAnnouncement").hidden = !ann;
@@ -1031,12 +1039,12 @@ function renderWorkspace(options = {}) {
 
   // Panel visibility
   $("closedPanel").hidden = stage !== "closed";
-  $("stage1Panel").hidden = stage !== "stage1_open" || missingOriginal;
+  $("stage1Panel").hidden = stage !== "stage1_open" || missingOriginal || retiredMain;
   const showMock = ["form_b", "amendment"].includes(cfg.phase) && Boolean(state.result);
   $("resultsPanel").hidden = !showMock && !["round1_published", "stage2_open", "final_published"].includes(stage);
   $("appealPanel").hidden = stage !== "stage2_open";
 
-  if (stage === "stage1_open") {
+  if (stage === "stage1_open" && !retiredMain) {
     renderStage1Ranker(options.stage1Refresh || {});
   }
   if (!$("resultsPanel").hidden) {
@@ -1047,13 +1055,17 @@ function renderWorkspace(options = {}) {
   }
 
   state.lastOfferedSubjects = normalizeOfferedSubjects(cfg.offeredSubjects);
-  renderReadonlyStage1Receipt(stage);
+  renderReadonlyStage1Receipt(retiredMain ? "closed" : stage);
   setOnlyView("studentWorkspace");
 }
 
 // ---------------------------------------------------------------------------
 // Stage 1: Error-Proof Preference Ranker & Dynamic Primary/Reserve Highlight
 // ---------------------------------------------------------------------------
+
+function isVisualArts(subject) {
+  return ["va", "visualart", "visualarts"].includes(String(subject).toLowerCase().replace(/[^a-z0-9]/g, ""));
+}
 
 export function normalizeExternalChoice(rawVal) {
   const txt = String(rawVal ?? "").trim();
@@ -1213,7 +1225,7 @@ export function getAppealAddOptions(offeredSubjects, heldSubjects = [], hasFreeB
       .map((s) => String(s ?? "").trim().toLowerCase())
       .filter(Boolean)
   );
-  const subjects = offered.filter((s) => !heldLower.has(s.toLowerCase()));
+  const subjects = offered.filter((s) => !isVisualArts(s) && !heldLower.has(s.toLowerCase()));
   return {
     subjects,
     includeExternal3rd: !hasFreeBlock,
@@ -1501,6 +1513,24 @@ function validateRankOrder() {
 
 let dragSourceIdx = null;
 
+const EXTERNAL_SUBJECTS = ["Music", "ERS", "PE"];
+
+function renderExternalSelect(select, configured, saved, draft, expired) {
+  // Older portal settings and drafts can contain retired options. A saved
+  // choice is shown read-only until the student explicitly replaces it.
+  const allowed = EXTERNAL_SUBJECTS.filter(s => !Array.isArray(configured) || configured.includes(s));
+  const current = draft === undefined ? saved : normalizeExternalChoice(draft);
+  select.replaceChildren(new Option("None", ""));
+  if (saved && !allowed.includes(saved)) {
+    const previous = new Option(`${saved} (no longer available)`, saved);
+    previous.disabled = true;
+    select.add(previous);
+  }
+  for (const subject of allowed) select.add(new Option(subject, subject));
+  select.value = !current || allowed.includes(current) ? current : saved;
+  select.disabled = expired;
+}
+
 function renderStage1Ranker({
   preserveInProgress = false,
   prevOffered = null,
@@ -1536,34 +1566,13 @@ function renderStage1Ranker({
   mathSel.value = allowsMath(nextMath) ? nextMath : allowsMath(savedMath) ? savedMath : "";
   mathSel.disabled = expired;
 
-  const ext3Opts = Array.isArray(cfg.external3rdOptions) ? [...cfg.external3rdOptions] : ["Music", "ERS", "PE"];
   const savedExt3 = normalizeExternalChoice(state.submission && state.submission.external3rd);
-  const activeExt3 =
-    prevOptions && prevOptions.external3rd !== undefined
-      ? normalizeExternalChoice(prevOptions.external3rd)
-      : savedExt3;
-  if (savedExt3 && !ext3Opts.includes(savedExt3)) ext3Opts.push(savedExt3);
-  $("ext3Select").innerHTML =
-    `<option value="">None</option>` +
-    ext3Opts.map((o) => `<option value="${escapeHtml(o)}">${escapeHtml(o)}</option>`).join("");
-  $("ext3Select").value = !activeExt3 || ext3Opts.includes(activeExt3) ? activeExt3 : savedExt3;
-  $("ext3Select").disabled = expired;
-
-  const ext4Opts = Array.isArray(cfg.external4thOptions) ? [...cfg.external4thOptions] : ["VA", "Music", "ERS", "PE"];
   const savedExt4 = normalizeExternalChoice(state.submission && state.submission.external4th);
-  const activeExt4 =
-    prevOptions && prevOptions.external4th !== undefined
-      ? normalizeExternalChoice(prevOptions.external4th)
-      : savedExt4;
-  if (savedExt4 && !ext4Opts.includes(savedExt4)) ext4Opts.push(savedExt4);
-  $("ext4Select").innerHTML =
-    `<option value="">None</option>` +
-    ext4Opts.map((o) => `<option value="${escapeHtml(o)}">${escapeHtml(o)}</option>`).join("");
-  $("ext4Select").value = !activeExt4 || ext4Opts.includes(activeExt4) ? activeExt4 : savedExt4;
+  renderExternalSelect($("ext3Select"), cfg.external3rdOptions, savedExt3, prevOptions?.external3rd, expired);
+  renderExternalSelect($("ext4Select"), cfg.external4thOptions, savedExt4, prevOptions?.external4th, expired);
   if (getCurrentExternal3rd() && getCurrentExternal3rd() === getCurrentExternal4th()) {
     $("ext4Select").value = "";
   }
-  $("ext4Select").disabled = expired;
   showCombination(expired, prevOptions?.pendingCombination);
 
   // Compact saved receipt strip
@@ -1856,6 +1865,10 @@ async function handleSubmitStage1() {
   }
   const ext3 = normalizeExternalChoice($("ext3Select").value);
   const ext4 = normalizeExternalChoice($("ext4Select").value);
+  if ([ext3, ext4].some(subject => subject && !EXTERNAL_SUBJECTS.includes(subject))) {
+    showAlert("Check your electives", "Your saved external elective is no longer available. Choose another subject or change your combination before submitting.");
+    return;
+  }
   if (state.config.phase) {
     const combination = $("electiveCombination")?.value;
     if (!combination || Boolean(ext3) !== (combination === "third") || Boolean(ext4) !== (combination === "fourth")) {

@@ -20,7 +20,12 @@ PHASES = {
 CHOICES = ("form_a", "form_b", "amendment")
 MOCK = ("form_a", "mock_results")
 EXTERNAL_THIRD = ("Music", "ERS", "PE")
-EXTERNAL_FOURTH = ("VA", *EXTERNAL_THIRD)
+EXTERNAL_FOURTH = EXTERNAL_THIRD
+
+
+def is_visual_arts(subject):
+    """Recognise retired subject names in older settings, files and receipts."""
+    return re.sub(r"[^a-z0-9]", "", str(subject or "").lower()) in ("va", "visualart", "visualarts")
 
 
 def now():
@@ -119,20 +124,25 @@ def validate_config(config):
         return
     collection(config, "submissions")
     offered = config["offeredSubjects"]
-    if len(offered) < 3 or any(s.lower() in ("va", "visual art", "visual arts", "music", "ers", "pe") for s in offered):
-        raise ValueError("Offer at least three main electives. VA, Music, ERS and PE are external.")
+    if len(offered) < 3 or any(is_visual_arts(s) or s.lower() in ("music", "ers", "pe") for s in offered):
+        raise ValueError("Offer at least three main electives. Visual Arts is unavailable. Music, ERS and PE are external.")
     if (set(config["external3rdOptions"]) - set(EXTERNAL_THIRD)
             or set(config["external4thOptions"]) - set(EXTERNAL_FOURTH)):
-        raise ValueError("Use Music, ERS or PE as third or fourth. VA is available as a fourth elective only.")
+        raise ValueError("Use Music, ERS or PE as the external third or fourth elective.")
 
 
-def validate_combination(config, third, fourth):
+def validate_combination(config, third, fourth, *, historical=False):
+    # Only reads of earlier receipts may retain a retired choice.
+    if not historical and (is_visual_arts(third) or is_visual_arts(fourth)):
+        raise ValueError("Visual Arts is no longer available. Choose a different elective.")
     if not is_cycle(config):
         return
     if third and fourth:
         raise ValueError("Choose one external elective at most, as either the third or fourth elective.")
+    if historical and (is_visual_arts(third) or is_visual_arts(fourth)):
+        return
     if third and (third not in EXTERNAL_THIRD or third not in config["external3rdOptions"]):
-        raise ValueError("Select an available external third elective. VA is fourth only.")
+        raise ValueError("Select an available external third elective.")
     if fourth and (fourth not in EXTERNAL_FOURTH or fourth not in config["external4thOptions"]):
         raise ValueError("Select an available external fourth elective.")
 

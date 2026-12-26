@@ -21,7 +21,7 @@ module.exports = async function studentRecovery(page) {
   await page.evaluate(() => localStorage.clear());
   await open();
   const initial = await selection();
-  const inputs = [["mathModuleSelect", "M2"], ["ext3Select", "Music"], ["ext4Select", "VA"]];
+  const inputs = [["mathModuleSelect", "M2"], ["ext3Select", "Music"], ["ext4Select", "ERS"]];
   const reloadDraft = async () => {
     const desired = await selection();
     await page.reload();

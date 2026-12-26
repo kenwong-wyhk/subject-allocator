@@ -88,7 +88,7 @@ def _build_synthetic_cohort(
     rng = random.Random(seed)
     classes = ["3W", "3Y", "3H", "3K"]
     ext3_cycle = ["Music", "ERS", "PE"]
-    ext4_cycle = ["Music", "ERS", "PE", "VA"]
+    ext4_cycle = ["Music", "ERS", "PE"]
     math_cycle = ["M1", "M2", "Prefer M1", "Prefer M2", "Neither", ""]
 
     profiles = [
@@ -572,8 +572,12 @@ class TestEndToEndAnnualWorkflow(unittest.TestCase):
             "stage": "stage1_open",
         })
         push_roster(ext_in_store, nl_parsed["students"][:2])
-        ext_in_store.student_submit_stage1(meta[0]["id_str"], {"ranks": list(range(1, 11)), "external3rd": "VA"})
-        ext_in_store.student_submit_stage1(meta[1]["id_str"], {"ranks": list(range(1, 11)), "external3rd": ""})
+        # Recreate a historical receipt directly. New VA selections are blocked.
+        legacy_path = "submissions/" + meta[0]["id_str"]
+        ext_in_store.patch_doc(legacy_path, {"studentId": meta[0]["id_str"], "ranks": list(range(1, 11)), "external3rd": "VA"})
+        ext_in_store.patch_doc("submissions/" + meta[1]["id_str"], {
+            "studentId": meta[1]["id_str"], "ranks": list(range(1, 11)), "external3rd": "",
+        })
         in_pull = pull_stage1_submissions(ext_in_store, backup_dir=None)
         self.assertEqual(in_pull["cohort"]["reduced_load_students"], 1)
         self.assertEqual(in_pull["cohort"]["required_in_school_seats"], 5)

@@ -1,5 +1,6 @@
 """Exercise the annual workflow with a synthetic roster and a contested seat."""
 
+import base64
 import unittest
 from io import BytesIO
 from unittest.mock import patch
@@ -197,26 +198,53 @@ class TestSelectionCycle(unittest.TestCase):
                     self.assertNotIn(label, str(rows))
 
     def test_subject_combinations_and_order(self):
-        for invalid in (dict(external3rd="VA"), dict(external3rd="PE", external4th="VA"),
+        for invalid in (dict(external3rd="VA"), dict(external4th="VA"), dict(external3rd="PE", external4th="ERS"),
                         dict(external4th="Other"), dict(parentDiscussed=False), dict(phase="form_b")):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 self.send(**invalid)
-        self.send(external4th="VA")
+        self.send(external4th="ERS")
         self.send("260002", external3rd="Music")
         self.send("260003")
         rows = pull_stage1_submissions(self.store)["cohort"]["students"]
-        self.assertEqual(rows[0]["external_4th"], ["VA"])
+        self.assertEqual(rows[0]["external_4th"], ["ERS"])
         self.assertEqual(rows[1]["external_3rd"], ["Music"])
         with self.assertRaisesRegex(ValueError, "subject order"):
             self.open_phase("form_b", offeredSubjects=self.subjects[::-1])
         with self.assertRaisesRegex(ValueError, "external"):
             self.open_phase("form_b", offeredSubjects=self.subjects + ["VA"])
 
+    def test_retired_choice_kept_for_review_and_backup(self):
+        for phase, form in (("form_a", "formA"), ("form_b", "formB")):
+            self.open_phase(phase)
+            self.send()
+            path = f"selection/{self.year}/{form}/260001"
+            self.store.patch_doc(path, {**self.store.get_doc(path), "external4th": "VA"})
+            before = self.store.get_doc(path)
+            legacy = {**self.cfg, "external4thOptions": ["VA", "Music", "PE"]}
+            self.store.patch_doc("config/public", legacy)
+            for retired in ("VA", "Visual Arts", "V.A."):
+                with self.assertRaisesRegex(ValueError, "no longer available"):
+                    self.send(external4th=retired)
+            self.open_phase(phase, external4thOptions=legacy["external4thOptions"])
+            self.assertEqual(self.cfg["external4thOptions"], ["Music", "PE"])
+            status = fetch_submission_status(self.store)
+            self.assertEqual(status["submitted_count"], 1)
+            self.assertEqual(status["va_review"], [{
+                "studentId": "260001", "class": "3A", "num": 1, "name": "Student 1", "slot": "4th",
+            }])
+            pulled = pull_stage1_submissions(self.store)
+            self.assertEqual(pulled["invalid_submissions"], [])
+            self.assertEqual(pulled["cohort"]["students"][0]["external_4th"], ["VA"])
+            self.assertIn(b"VA", base64.b64decode(pulled["backup_csv_base64"]))
+            self.assertEqual(self.store.get_doc(path), before)
+            self.send(external4th="Music")
+            self.assertEqual(fetch_submission_status(self.store)["va_review"], [])
+
     def test_amendments_and_academic_years(self):
         self.send(external3rd="ERS")
         self.open_phase("form_b")
         self.assertEqual(fetch_submission_status(self.store)["submitted_count"], 0)
-        self.send(external4th="VA")
+        self.send(external4th="ERS")
         self.send("260002", external3rd="Music")
         before = self.store.get_doc("selection/2026-2027/formB/260001")
         self.open_phase("amendment")
@@ -250,7 +278,7 @@ class TestSelectionCycle(unittest.TestCase):
                 publish_round1_results(self.store, {**scenario, **wrong})
         self.assertEqual(self.store.list_docs("selection/2026-2027/results"), [])
         self.open_phase("amendment")
-        self.send(external4th="VA")
+        self.send(external4th="ERS")
         with self.assertRaisesRegex(ValueError, "current online form"):
             publish_round1_results(self.store, scenario)
         scenario, order = self.allocate()

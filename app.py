@@ -816,7 +816,9 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         try:
-            if path == "/api/parse":
+            if path.startswith("/api/guidelines/"):
+                self._handle_guideline(path.removeprefix("/api/guidelines/"))
+            elif path == "/api/parse":
                 self._handle_parse_choices()
             elif path == "/api/parse-order":
                 self._handle_parse_order()
@@ -1533,6 +1535,94 @@ class SubjectAllocatorHandler(BaseHTTPRequestHandler):
             school_year=school_year,
             source_label=str(source_label) if source_label else None,
         )
+
+    def _handle_guideline(self, action: str) -> None:
+        from allocator import guideline_store as store, guidelines as guide
+
+        if self.headers.get_content_type() != "application/json":
+            raise ValueError("Expected JSON.")
+        body = self._read_json_body()
+        year = body.get("year")
+        previous = guide.school_year(guide.start_year(year) - 1)
+        target = body.get("target", "simulator")
+        if target not in ("firebase", "simulator"):
+            raise ValueError("Invalid portal target.")
+        archive = self._portal_config_path().parent / "guideline_archive"
+        if target == "firebase":
+            project = (load_local_portal_config(self._portal_config_path()).get("firebaseConfig") or {}).get("projectId")
+            if not project or not re.fullmatch(r"[a-z0-9-]{1,63}", project) or body.get("project_id") != project:
+                raise ValueError("Check the project in Portal settings and reopen Student guidelines.")
+            archive /= "firebase-" + project
+        else:
+            archive /= "simulator"
+
+        def remote():
+            # Only use the configured project and the teacher's bearer token.
+            return self._resolve_portal_client({"target": target})
+
+        def read(storage, key, version=None):
+            record = store.load_guideline(storage, key, version)
+            if record:
+                record["draft"] = guide.current_wording(guide.validate_draft(record["draft"]))
+            return record
+
+        if action in ("open", "shared"):
+            storage = archive if action == "open" else remote()
+            current = read(storage, year)
+            prior = read(storage, previous) if not current and previous >= "2000-2001" else None
+            result = {"current": current, "years": store.list_years(storage)}
+            if not current:
+                result["initial"] = guide.new_draft(year, prior["draft"] if prior else None)
+                result["carried"] = bool(prior)
+            self._send_json(result)
+        elif action == "context":
+            client = remote()
+            cfg = client.get_doc("config/public") or {}
+            blocks = guide.confirmed_blocks(client, year) if body.get("blocks") else []
+            result = {"portal": guide.portal_snapshot(cfg, year), "blocks": blocks}
+            if blocks and "draft" in body:
+                draft = guide.validate_draft(body["draft"])
+                guide.replace_blocks(draft, blocks, year)
+                result["timetable"] = draft["timetable"]
+            self._send_json(result)
+        elif action in ("history", "version"):
+            storage = remote() if body.get("shared") is True else archive
+            if action == "history":
+                self._send_json({"versions": store.list_versions(storage, year)})
+            else:
+                self._send_json({"current": read(storage, year, body.get("version"))})
+        elif action in ("save", "sync"):
+            draft = guide.validate_draft(body.get("draft"))
+            local = action == "save"
+            result = store.save_guideline(archive if local else remote(), year, draft, body.get("version"),
+                                          **({"cloud_version": body.get("cloudVersion")} if local else {}))
+            if result["current"]:
+                guide.validate_draft(result["current"]["draft"])
+            self._send_json(result)
+        elif action in ("preview", "export"):
+            from allocator import guideline_export as render
+            draft = body.get("draft")
+            is_draft = body.get("final") is not True
+            data, issues = guide.content(year, draft, is_draft)
+            if action == "preview":
+                layout = render.build_preview(data)
+                self._send_json({"layout": layout, "checks": issues})
+                return
+            fmt = body.get("format")
+            if fmt not in ("pdf", "docx"):
+                raise ValueError("Choose Word or PDF.")
+            if not is_draft:
+                if issues:
+                    raise ValueError(" ".join(issues))
+                actual = guide.portal_snapshot(remote().get_doc("config/public"), year)
+                if actual != draft["portal"] or not actual["saved"]:
+                    raise ValueError("Portal settings changed. Refresh and check the guideline before exporting.")
+            suffix = "_Draft" if is_draft else ""
+            mime = "application/pdf" if fmt == "pdf" else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            binary = render.build_pdf(data) if fmt == "pdf" else render.build_docx(data)
+            self._send_bytes(binary, mime, f"F4_Guidelines_{year}{suffix}.{fmt}")
+        else:
+            self._send_json({"error": "Unknown guideline action."}, status=HTTPStatus.NOT_FOUND)
 
     # --- Teacher Firebase Sync & Student Simulator handlers ---
 

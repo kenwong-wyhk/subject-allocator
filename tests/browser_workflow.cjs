@@ -31,7 +31,7 @@ async function exerciseStaff(page) {
   const collection = page.getByRole("tablist", { name: "Collect choices" });
   const tabs = collection.getByRole("tab");
   assert.deepEqual(await tabs.allTextContents(), [
-    "Student portal", "Import file", "Repeaters & exclusions", "Class offerings", "Demand summary",
+    "Student portal", "Import file", "Repeaters & exclusions", "Class offerings", "Demand summary", "Student guidelines",
   ]);
   const checkTab = async index => {
     const tab = tabs.nth(index);
@@ -45,7 +45,7 @@ async function exerciseStaff(page) {
   await page.fill("#officialDeadline", "2027-05-21");
   await page.fill("#officialDeadlineTime", "23:59");
   await tabs.first().focus();
-  for (const [key, index] of [["ArrowRight", 1], ["ArrowRight", 2], ["End", 4], ["ArrowLeft", 3], ["Home", 0], ["ArrowLeft", 4], ["ArrowRight", 0]]) {
+  for (const [key, index] of [["ArrowRight", 1], ["ArrowRight", 2], ["End", 5], ["ArrowLeft", 4], ["Home", 0], ["ArrowLeft", 5], ["ArrowRight", 0]]) {
     await page.keyboard.press(key);
     await checkTab(index);
     assert.equal(await tabs.nth(index).evaluate(el => document.activeElement === el), true);
@@ -381,6 +381,7 @@ with tempfile.TemporaryDirectory() as root:
       await year.clock.setFixedTime(new Date(datetime));
     });
     await year.close();
+    await require("./guidelines.cjs")(await context.newPage());
     if (process.env.FIRESTORE_EMULATOR_HOST) {
       await require("./firestore_workflow.cjs")(await context.newPage(), process.env.FIRESTORE_EMULATOR_HOST, annualConfig);
     }

@@ -9,6 +9,10 @@ rules_version = '2';
 // and individual submission events in /auditLogs.
 // Scheduled notices may include announcementPhase, the display phase for
 // the message. This field never controls submission or appeal permissions.
+// /guidelines/{year} is the committee's latest guideline. Each revision is
+// also created at /guidelines/{year}/versions/{version} in the same commit.
+// Required fields: version (positive int), savedAt (server timestamp),
+// payload (bounded JSON text containing only the editable guideline fields).
 //
 // Guarantees:
 // 1. Every request requires a verified Google Auth ID token (`email_verified == true`).
@@ -31,27 +35,31 @@ service cloud.firestore {
         && request.auth.token.email is string;
     }
 
+    function listedTeacher() {
+      let emails = get(/databases/$(database)/documents/config/admins).data.emails;
+      return emails is list
+        && (request.auth.token.email in emails || request.auth.token.email.lower() in emails);
+    }
+
     function isTeacher() {
       return isSignedIn() && (
-        request.auth.token.email == 'kenwong@wahyan.edu.hk'
-        || request.auth.token.email.lower() == 'kenwong@wahyan.edu.hk'
-        || (
-          exists(/databases/$(database)/documents/config/admins)
-          && get(/databases/$(database)/documents/config/admins).data.emails is list
-          && (
-            request.auth.token.email in get(/databases/$(database)/documents/config/admins).data.emails
-            || request.auth.token.email.lower() in get(/databases/$(database)/documents/config/admins).data.emails
-          )
-        )
+        request.auth.token.email.lower() == 'kenwong@wahyan.edu.hk'
+        || (exists(/databases/$(database)/documents/config/admins) && listedTeacher())
       );
     }
 
     function studentDomainOk() {
       return isSignedIn() && (
-        request.auth.token.email.matches('.*@wahyan\\.edu\\.hk$')
-        || request.auth.token.email.lower().matches('.*@wahyan\\.edu\\.hk$')
+        request.auth.token.email.lower().matches('.*@wahyan\\.edu\\.hk$')
         || isTeacher()
       );
+    }
+
+    function studentEmailMatches(studentId) {
+      let email = request.auth.token.email.lower();
+      let rosterEmail = get(/databases/$(database)/documents/students/$(studentId)).data.get('email', null);
+      return (rosterEmail is string && rosterEmail.lower() == email)
+        || email == ('s' + studentId.lower() + '@wahyan.edu.hk');
     }
 
     function isOwnStudent(studentId) {
@@ -60,17 +68,7 @@ service cloud.firestore {
         && studentId.size() > 0
         && studentId.size() <= 32
         && exists(/databases/$(database)/documents/students/$(studentId))
-        && (
-          (
-            get(/databases/$(database)/documents/students/$(studentId)).data.email is string
-            && (
-              get(/databases/$(database)/documents/students/$(studentId)).data.email == request.auth.token.email
-              || get(/databases/$(database)/documents/students/$(studentId)).data.email.lower() == request.auth.token.email.lower()
-            )
-          )
-          || request.auth.token.email == ('s' + studentId + '@wahyan.edu.hk')
-          || request.auth.token.email.lower() == ('s' + studentId.lower() + '@wahyan.edu.hk')
-        );
+        && studentEmailMatches(studentId);
     }
 
     function publicConfigExists() {
@@ -108,10 +106,8 @@ service cloud.firestore {
       let allowed = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
                      11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
       let padded = ranks.concat(allowed);
-      return ranks is list
-        && m >= 1 && m <= 20
-        && ranks.size() == m
-        && ranks.toSet() == allowed[0:m].toSet()
+      // isValidSubmission has already checked type and bounds. m is ranks.size().
+      return ranks.toSet() == allowed[0:m].toSet()
         && padded[0] is int && padded[1] is int
         && padded[2] is int && padded[3] is int
         && padded[4] is int && padded[5] is int
@@ -169,6 +165,11 @@ service cloud.firestore {
       let offered = publicConfig().offeredSubjects;
       return offered is list
         && d.ranks.size() == offered.size()
+        && !offered.hasAny(['VA', 'Visual Arts', 'Visual Art'])
+        // Older configurations can still list retired options. Keep existing
+        // receipts readable while rejecting new selections in every round.
+        && d.get('external3rd', '') in ['', 'Music', 'ERS', 'PE']
+        && d.get('external4th', '') in ['', 'Music', 'ERS', 'PE']
         && 'parentDiscussed' in d && d.parentDiscussed == true
         && d.email.lower() == request.auth.token.email.lower()
         && (d.submittedAt == request.time
@@ -222,7 +223,7 @@ service cloud.firestore {
 
     function isValidAppeal(studentId) {
       let d = request.resource.data;
-      let offered = publicConfig().offeredSubjects;
+      let offered = publicConfig().offeredSubjects.removeAll(['VA', 'Visual Arts', 'Visual Art']);
       let hasDrop = ('dropSubject' in d) && d.dropSubject is string && d.dropSubject.size() > 0;
       let hasAdd = ('addSubject' in d) && d.addSubject is string && d.addSubject.size() > 0;
       let hasMath = ('mathAppeal' in d) && d.mathAppeal is string && d.mathAppeal.size() > 0;
@@ -344,6 +345,36 @@ service cloud.firestore {
     // Teacher admin allowlist (NEVER readable or writable by students)
     match /config/admins {
       allow read, write: if isTeacher();
+    }
+
+    // Only teachers can access a draft, including its revision history.
+    function validGuideline(year, d) {
+      return year.matches('20[0-9]{2}-[0-9]{4}')
+        && int(year[5:9]) == int(year[0:4]) + 1
+        && d.keys().hasOnly(['version', 'savedAt', 'payload'])
+        && d.version is int && d.version > 0 && d.version <= 2147483647
+        && d.savedAt == request.time
+        && d.payload is string && d.payload.size() >= 2 && d.payload.toUtf8().size() <= 125000;
+    }
+
+    match /guidelines/{year} {
+      function advancesTo(next) {
+        let d = request.resource.data;
+        let path = /databases/$(database)/documents/guidelines/$(year)/versions/$(string(next));
+        return validGuideline(year, d) && d.version == next
+          && !exists(path) && getAfter(path).data == d;
+      }
+      allow read: if isTeacher();
+      allow create: if isTeacher() && advancesTo(1);
+      allow update: if isTeacher() && advancesTo(resource.data.version + 1);
+
+      match /versions/{version} {
+        allow read: if isTeacher();
+        allow create: if isTeacher()
+          && validGuideline(year, request.resource.data)
+          && version == string(request.resource.data.version)
+          && getAfter(/databases/$(database)/documents/guidelines/$(year)).data == request.resource.data;
+      }
     }
 
     // In the scheduled cycle, official choices can open before or after a mock

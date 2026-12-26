@@ -22,6 +22,7 @@ The local server defaults to `127.0.0.1:8765`. It assumes one trusted operator a
 | Access control and submission periods | [firestore.rules](firebase/firestore.rules) — `isTeacher`, `isOwnStudent`, `choiceWindow`, `changeWindow` |
 | Desktop interface and local endpoints | [Teacher HTML](static/index.html), [app.js](static/js/app.js) and [app.py](app.py) — `SubjectAllocatorHandler` |
 | Calendar, synchronisation and publication | [selection_cycle.py](allocator/selection_cycle.py) and [firebase_sync.py](allocator/firebase_sync.py) — `current`, `publication_target`, `_check_result_coverage` |
+| Student guidelines | [Editor](static/js/guidelines.js), [annual content and checks](allocator/guidelines.py), [revision storage](allocator/guideline_store.py) and [two-page Word and PDF layout](allocator/guideline_export.py) |
 | File formats and allocation | [Parsers](allocator/parsers.py), [initial solver](allocator/solver.py), [appeals solver](allocator/appeals.py), [saved results](allocator/publication.py) and [exports](allocator/exporter.py) |
 | Batch processing | [cli.py](cli.py) |
 
@@ -29,6 +30,7 @@ The local server defaults to `127.0.0.1:8765`. It assumes one trusted operator a
 
 | Operation | Local POST endpoints |
 | --- | --- |
+| Prepare student guidelines | `/api/guidelines/` with `open`, `shared`, `context`, `preview`, `save`, `sync`, `history`, `version` or `export` |
 | Generate and review a timetable | `/api/portal/pull-stage1` → `/api/parse-order` → `/api/solve` → `/api/portal/status` |
 | Publish a mock or July allocation | `/api/portal/publish-round1` |
 | Process and confirm appeals | `/api/portal/pull-stage2` → `/api/stage2/solve` → `/api/portal/status` → `/api/portal/publish-final` |
@@ -46,10 +48,20 @@ Portal requests distinguish the local simulator from live Firebase through the `
 | July | Approved academic marks or ranks determine the initial allocation. Class reports are available for form teachers. | Students view their allocation and can appeal during the scheduled period. |
 | After appeals close | **3. Review appeals** collects requests, **4. Finalise results** calculates outcomes and **5. Publish & export** checks coverage before release. | Students see the confirmed timetable and their own appeal outcome. |
 
+### Preparing the annual handout
+
+Open **1. Collect choices → Student guidelines** and select the year in which the students are in F.3. The two-page preview shows their F.4 entry year separately.
+
+1. **Portal dates** reads the saved schedule in Hong Kong time. Change dates in **Student portal**. Editing the guideline never changes a collection window.
+2. **School events** covers the talk, mock result, July allocation, confirmed result and any additional events. Each new year starts with blank event dates. Policy wording, contact details and timetable periods carry forward.
+3. **Reference timetable** uses the previous cohort’s confirmed elective blocks when available. The supplied school timetable is the starting point for the first year without results. Check the reference year and periods before confirming.
+4. **Save locally** keeps revisions in `guideline_archive/` beside the local portal configuration. **Save & sync** also writes to the selected simulator or teacher-only Firebase archive. Local and Firebase projects have separate histories. If two versions differ, compare them and choose the changes to keep.
+5. Download a **Draft** at any time while it fits two A4 pages. Confirm the annual details and choose **Final** for distribution. The workbench checks the saved dates again before creating the editable Word document or PDF.
+
 ### Allocation rules
 
 - Published allocations and official appeals follow academic merit. The ICT formula is **4 × Computer Literacy + English + Mathematics**. Mathematics priority applies to M1 and M2.
-- Students may take three school electives, two school electives plus an external third, or three school electives plus an external fourth. Music, ERS and PE can be third or fourth. Visual Arts is external fourth only.
+- Students may take three school electives, two school electives plus an external third, or three school electives plus an external fourth. Music, ERS and PE can be third or fourth. Existing Visual Arts receipts remain available for teacher review. New choices exclude Visual Arts.
 - Publication requires a complete result for every eligible student. The review shows missing results and explicit exclusions by class. Missing marks do not automatically exclude a student.
 - A saved Final audit workbook with intact decision history supports republication. CSV imports in **Publish & export** support roster export only.
 
@@ -61,6 +73,7 @@ Students sign in with verified school Google accounts. Firestore rules require a
 | --- | --- |
 | `config/public` | School year, published milestone, subjects, dates and notice |
 | `config/admins` | Committee email addresses in addition to the teacher account defined in `isTeacher()` |
+| `guidelines/{year}` and `guidelines/{year}/versions/{version}` | Teacher-only guideline and append-only revision history, saved together |
 | `students/{studentId}` | Roster shared across phases, with student IDs stored as strings |
 | `selection/{year}/settings/subjects` | Fixed subject order for an academic year such as `2026-2027`. The positions in `ranks` follow this order. |
 | `selection/{year}/{form}/{studentId}` | Separate mock and official rankings in `formA` and `formB` |
