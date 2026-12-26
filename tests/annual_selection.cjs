@@ -86,6 +86,7 @@ module.exports = async function annualSelection(page, advance) {
   await page.waitForSelector('#portalFeedbackTitle:has-text("Simulator schedule saved")');
   assert.deepEqual(await dates(), entered);
   assert.equal(opened.config.stage, "form_a");
+  assert.equal(opened.config.announcementPhase, "form_a");
   assert.match(opened.config.mockOpens, /^2026-10-12T00:15/);
   assert.match(opened.config.officialOpens, /^2027-04-28T07:30/);
   assert.match(opened.config.appealOpens, /^2027-07-15T06:30/);
@@ -396,4 +397,5 @@ module.exports = async function annualSelection(page, advance) {
   await page.waitForFunction(() => document.getElementById("officialDeadline").value === "2027-05-22");
   assert.equal(await page.inputValue("#appealOpens"), "");
   console.log("School cycle from the desktop controls through merit allocation and confirmation passed.");
+  return opened.config;
 };

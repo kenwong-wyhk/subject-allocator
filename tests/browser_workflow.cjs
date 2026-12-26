@@ -374,7 +374,7 @@ with tempfile.TemporaryDirectory() as root:
     year.on("weberror", err => { console.error(err.message); errors.push(err.message); });
     await year.route("**/*", route => new URL(route.request().url()).origin === baseURL &&
       route.request().postDataJSON()?.target !== "firebase" ? route.continue() : route.abort());
-    await require("./annual_selection.cjs")(await year.newPage(), async datetime => {
+    const annualConfig = await require("./annual_selection.cjs")(await year.newPage(), async datetime => {
       const advanced = new Promise(resolve => lines.once("line", resolve));
       server.stdin.write(datetime + "\n");
       assert.equal(await advanced, "advanced");
@@ -382,7 +382,7 @@ with tempfile.TemporaryDirectory() as root:
     });
     await year.close();
     if (process.env.FIRESTORE_EMULATOR_HOST) {
-      await require("./firestore_workflow.cjs")(await context.newPage(), process.env.FIRESTORE_EMULATOR_HOST);
+      await require("./firestore_workflow.cjs")(await context.newPage(), process.env.FIRESTORE_EMULATOR_HOST, annualConfig);
     }
     assert.deepEqual(errors, []);
     console.log("Staff and student browser checks passed.");

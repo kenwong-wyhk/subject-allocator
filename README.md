@@ -129,7 +129,7 @@ The six schedule fields are `mockOpens`, `stage1Deadline`, `officialOpens`, `off
 
 **Keep committee data local.** The portal exchanges roster details, preferences, individual results, appeals and audit events. Keep marks, academic ranks, cut-offs, solver diagnostics, full audits, `*.allocator.json` and `portal_backups/` off the hub. Pulling choices saves a local CSV backup. Distribute only the relevant class workbook to each form teacher.
 
-> **Known issue for teacher sync at `d3884af`.** The annual settings writer includes `announcementPhase`, which the checked-in `config/public` rules omit from the allowed fields. A teacher write with that field was rejected in the Firestore emulator. This can affect schedule saves and publication updates. Before enabling these writes in a new deployment, reconcile the writer and rules and test with a teacher identity. A hub link needs no settings write.
+The optional `announcementPhase` in `config/public` controls when the student portal displays a teacher notice. It normally matches the stored milestone. Official choices can use `form_b` while the stored milestone is still `form_a` or `mock_results`. Appeals share the `allocated` notice. This field grants no submission rights. A hub link needs no settings write.
 
 ## Hosting under a school URL
 

@@ -2,7 +2,7 @@
 // and loopback guard are intentional. Never load a deployed portal configuration.
 const assert = require("node:assert/strict");
 
-module.exports = async function firestoreWorkflow(page, host) {
+module.exports = async function firestoreWorkflow(page, host, annualConfig) {
   assert.match(host, /^127\.0\.0\.1:\d{1,5}$/);
   const project = "demo-subject-allocator";
   const origin = "http://" + host;
@@ -142,7 +142,7 @@ module.exports = async function firestoreWorkflow(page, host) {
   // client, with a synthetic staff address only in this demo project's roster.
   await configure("closed");
   assert.equal(await submit(9), "permission-denied");
-  const teacherResults = await page.evaluate(async ({ host, staff, id }) => {
+  const teacherResults = await page.evaluate(async ({ host, staff, id, annualConfig }) => {
     const { sdk, db, createApp } = window.emulatorTest;
     const teacher = sdk.getFirestore(createApp("qa-teacher"));
     sdk.connectFirestoreEmulator(teacher, "127.0.0.1", Number(host.split(":")[1]), {
@@ -158,6 +158,31 @@ module.exports = async function firestoreWorkflow(page, host) {
         return error.code;
       }
     };
+    // Replay the actual desktop schedule with a teacher identity. Fixture writes
+    // via the emulator owner bypass rules and cannot catch missing allowed fields.
+    const dates = ["mockOpens", "stage1Deadline", "officialOpens", "officialDeadline", "appealOpens", "stage2Deadline"];
+    for (const key of dates) annualConfig[key] = new Date(annualConfig[key]);
+    const ref = sdk.doc(teacher, "config", "public");
+    const saveConfig = patch => attempt(() => sdk.setDoc(ref, { ...annualConfig, ...patch }));
+    const permissions = {
+      desktop: await saveConfig({}),
+      beforeMockPublication: await saveConfig({ announcementPhase: "form_b" }),
+      mockResults: await saveConfig({ stage: "mock_results", announcementPhase: "mock_results" }),
+      officialChoices: await saveConfig({ stage: "mock_results", announcementPhase: "form_b" }),
+      allocation: await saveConfig({ stage: "allocated", announcementPhase: "allocated" }),
+      confirmed: await saveConfig({ stage: "completed", announcementPhase: "completed" }),
+      unknown: await saveConfig({ announcementPhase: "other" }),
+      wrongType: await saveConfig({ announcementPhase: 42 }),
+      unscheduled: await saveConfig({ mockOpens: null }),
+      mismatched: await saveConfig({ stage: "completed", announcementPhase: "form_b" }),
+      extraField: await saveConfig({ unexpected: true }),
+      student: await attempt(() => sdk.setDoc(sdk.doc(db, "config", "public"), annualConfig)),
+    };
+    const saved = (await sdk.getDocFromServer(ref)).data();
+    const sameDates = dates.every(key => saved[key]?.toMillis() === annualConfig[key].getTime());
+    const legacy = { ...annualConfig };
+    delete legacy.announcementPhase;
+    permissions.legacy = await attempt(() => sdk.setDoc(ref, legacy));
     const saveHistory = ranks => attempt(() => sdk.setDoc(sdk.doc(teacher, "submissions", other), {
       studentId: other, email: "s" + other + "@wahyan.edu.hk", ranks, submittedAt: sdk.serverTimestamp(),
     }));
@@ -169,9 +194,18 @@ module.exports = async function firestoreWorkflow(page, host) {
       await attempt(() => sdk.getDocs(sdk.collection(db, "submissions"))),
     ];
     await sdk.terminate(teacher);
-    return results;
-  }, { host, staff, id });
-  assert.deepEqual(teacherResults, ["ok", "ok", "permission-denied", "permission-denied", "permission-denied"]);
+    return { results, permissions, sameDates, savedPhase: saved.announcementPhase };
+  }, { host, staff, id, annualConfig });
+  assert.deepEqual(teacherResults.permissions, {
+    desktop: "ok", beforeMockPublication: "ok", mockResults: "ok", officialChoices: "ok",
+    allocation: "ok", confirmed: "ok", legacy: "ok",
+    unknown: "permission-denied", wrongType: "permission-denied", mismatched: "permission-denied",
+    unscheduled: "permission-denied", extraField: "permission-denied", student: "permission-denied",
+  });
+  assert.equal(teacherResults.savedPhase, "completed");
+  assert.ok(teacherResults.sameDates);
+  assert.deepEqual(teacherResults.results, ["ok", "ok", "permission-denied", "permission-denied", "permission-denied"]);
+  console.log("Teacher notice permissions, legacy settings and all six dates passed.");
 
   await configure("stage2_open");
   await open("#appealPanel");

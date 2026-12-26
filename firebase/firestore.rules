@@ -7,6 +7,8 @@ rules_version = '2';
 // and timestamps. Teachers can import the same fields from historical cohorts.
 // Public settings live in /config/public, administrator emails in /config/admins
 // and individual submission events in /auditLogs.
+// Scheduled notices may include announcementPhase, the display phase for
+// the message. This field never controls submission or appeal permissions.
 //
 // Guarantees:
 // 1. Every request requires a verified Google Auth ID token (`email_verified == true`).
@@ -344,6 +346,18 @@ service cloud.firestore {
       allow read, write: if isTeacher();
     }
 
+    // In the scheduled cycle, official choices can open before or after a mock
+    // publication. Appeals share the July allocation's notice.
+    function validAnnouncementPhase(d) {
+      return !('announcementPhase' in d) || (
+        d.get('mockOpens', null) is timestamp
+        && d.announcementPhase is string
+        && ((d.stage in ['form_a', 'mock_results', 'allocated', 'completed']
+             && d.announcementPhase == d.stage)
+          || (d.stage in ['form_a', 'mock_results'] && d.announcementPhase == 'form_b'))
+      );
+    }
+
     // Public portal settings (safe configuration only; zero marks/ranks)
     match /config/public {
       allow get: if studentDomainOk();
@@ -361,8 +375,9 @@ service cloud.firestore {
           'mockOpens', 'officialOpens', 'officialDeadline', 'appealOpens',
           'stage1Deadline',
           'stage2Deadline',
-          'announcement'
+          'announcement', 'announcementPhase'
         ])
+        && validAnnouncementPhase(request.resource.data)
         && (!('m1Cap' in request.resource.data)
           || request.resource.data.m1Cap == null
           || (request.resource.data.m1Cap is int && request.resource.data.m1Cap >= 0 && request.resource.data.m1Cap <= 500))
