@@ -111,5 +111,3 @@ The [annual browser scenario](tests/annual_selection.cjs) covers the calendar an
 cd firebase
 firebase emulators:exec --only firestore --project demo-subject-allocator "node ../tests/browser_workflow.cjs"
 ```
-
-## School web app hub and server integration
